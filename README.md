@@ -1,11 +1,12 @@
 # AI Storage Hygiene & Semantic Triage Engine
 
-Windows-first, multi-drive storage triage project. **Phase 3 complete**: safety
+Windows-first, multi-drive storage triage project. **Phase 4 complete**: safety
 guardrails, an Infisical-first config schema, synthetic multi-drive fixtures, the
 WAL-mode SQLite inventory store, a read-only multi-drive scanner, deterministic
-duplicate grouping plus canonical/ephemeral rules, and a secret-safe dossier builder
-with folder rollups and bounded redacted snippets. There is no LLM client or file
-mover yet.
+duplicate grouping plus canonical/ephemeral rules, a secret-safe dossier builder with
+folder rollups and bounded redacted snippets, and a schema-enforced OpenAI-compatible
+LLM triage client with fail-closed verdicts, budgets, and resumable batches. There is
+no file mover or review console yet.
 
 Canonical roadmap: `docs/handoffs/ai-storage-triage-phased-roadmap-2026-11-25.md`
 (parent `C:\AI-Portals` docs tree).
@@ -30,6 +31,7 @@ triage_scanner.py          read-only multi-drive inventory and incremental resca
 triage_dedupe.py           size/partial/full SHA-256 staging and duplicate_groups
 triage_rules.py            canonical archive priority and ephemeral-cache rules
 triage_dossier.py          folder rollups, safe 512-byte snippets, bounded batches
+triage_llm.py              OpenAI-compatible client, strict verdict schema, budgets
 config/triage.config.json  thresholds, drive priority, deny-list, Infisical refs
 tests/helpers.py           synthetic C_mock / D_mock / E_mock fixture builder
 tests/test_guardrails.py   Phase 0 guardrail tests
@@ -37,6 +39,7 @@ tests/test_scanner.py      Phase 1 schema and scanner tests
 tests/test_dedupe.py       Phase 2 hashing and duplicate-group tests
 tests/test_rules.py        Phase 2 canonical/ephemeral/ambiguity rule tests
 tests/test_dossier.py      Phase 3 rollup, redaction, and batching tests
+tests/test_llm.py          Phase 4 verdict schema, budget, retry, and secret tests
 ```
 
 ## Inventory store
@@ -73,10 +76,33 @@ placeholders are never opened. Text is control-stripped and passed through
 dossiers into batches capped at 15 items and ~4,000 estimated tokens; a single
 oversized dossier is isolated and flagged instead of being split.
 
+## LLM triage
+
+`triage_llm.py` posts those batches to any OpenAI-compatible
+`/v1/chat/completions` endpoint (local Ollama, LM Studio, llama.cpp server, or a
+hosted API). Responses are parsed as `{"verdicts": [...]}` and validated against a
+strict contract: `target_id`, `verdict` (`keep|quarantine|review`), `confidence`
+(0.0–1.0), `category`, and a concise `reason`. Malformed JSON, missing or extra
+fields, unknown enums, and non-finite/out-of-range confidence **fail closed** to
+`review` with `0.0` confidence instead of being trusted.
+
+Every accepted item is written to `triage_decisions` with
+`decision_source = 'llm'`; operator decisions and concrete rule decisions are never
+overwritten. A group-level `quarantine` is downgraded to `review` because a group
+dossier does not identify which copy is canonical. Folder verdicts apply to the
+folder's member files.
+
+`llm_batches` records a prompt fingerprint, endpoint, item count, token usage,
+latency, attempts, and status. Request/token caps halt the run cleanly, and completed
+fingerprints are skipped on the next run. HTTP 429/5xx use exponential backoff, and a
+consecutive-failure circuit breaker stops a dead endpoint. The API key is read from
+an Infisical-injected environment variable, held in a redactor, and never written to
+SQLite or logs; `llm_batches.endpoint` stores only `scheme://host[:port]`.
+
 ## Verify
 
 ```powershell
-py -m unittest tests.test_guardrails tests.test_scanner tests.test_dedupe tests.test_rules tests.test_dossier -v
+py -m unittest tests.test_guardrails tests.test_scanner tests.test_dedupe tests.test_rules tests.test_dossier tests.test_llm -v
 git diff --check
 ```
 
@@ -84,5 +110,7 @@ git diff --check
 
 `config/triage.config.json` contains references only. The LLM API key is fetched from
 Infisical (`secrets.provider = "infisical"`, `api_key_secret_ref`); the base URL is read
-from the environment variable named by `llm.base_url_env`. `scan.roots` is empty so no
-live volume is scanned by default. `load_config()` rejects plaintext secret fields.
+from the environment variable named by `llm.base_url_env`. `llm.max_retries`,
+`llm.backoff_seconds`, and `llm.max_consecutive_failures` tune retry/circuit behaviour.
+`scan.roots` is empty so no live volume is scanned by default. `load_config()` rejects
+plaintext secret fields.

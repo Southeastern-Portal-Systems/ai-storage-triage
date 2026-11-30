@@ -692,6 +692,12 @@ def _target_hash(prefix: str, value: str) -> str:
     return f"{prefix}:{digest[:16]}"
 
 
+def folder_target_id(path: str) -> str:
+    """Return the deterministic dossier target id for a folder path."""
+
+    return _target_hash("folder", os.path.normcase(os.path.normpath(path)))
+
+
 def _display_path(path: str, redactor: guardrails.SecretRedactor | None) -> str:
     return _redact(clean_text(path), redactor)
 
@@ -720,7 +726,7 @@ def build_folder_dossier(
         )
 
     return {
-        "target_id": _target_hash("folder", os.path.normcase(rollup.path)),
+        "target_id": folder_target_id(rollup.path),
         "target_type": "folder",
         "path": _display_path(rollup.path, redactor),
         "name": _display_path(_basename(rollup.path), redactor),
@@ -890,6 +896,60 @@ def _group_file_ids(connection: sqlite3.Connection) -> set[int]:
         "WHERE d.verdict IN ('unassigned', 'review') AND d.status = 'pending'"
     ).fetchall()
     return {int(row["file_id"]) for row in rows}
+
+
+def folder_target_members(
+    connection: sqlite3.Connection,
+    *,
+    settings: DossierSettings | None = None,
+    now: datetime | None = None,
+) -> dict[str, tuple[int, ...]]:
+    """Map each folder-dossier target id to its active member file ids.
+
+    A file is attributed only to the **most specific** enclosing rollup, so a
+    ``node_modules`` tree nested under a stale project island is never counted in
+    both units.  The inventory is read only; no live directory is walked.
+    """
+
+    if connection.row_factory is None:
+        connection.row_factory = sqlite3.Row
+    rollups = collect_folder_rollups(connection, settings=settings, now=now)
+    if not rollups:
+        return {}
+
+    ordered = sorted(
+        (
+            (
+                folder_target_id(rollup.path),
+                guardrails.normalize_path(rollup.path).rstrip("\\/") + os.sep,
+                _depth(guardrails.normalize_path(rollup.path)),
+            )
+            for rollup in rollups
+        ),
+        key=lambda item: item[2],
+        reverse=True,
+    )
+    members: dict[str, list[int]] = {
+        target_id: [] for target_id, _prefix, _level in ordered
+    }
+    for row in connection.execute(
+        "SELECT file_id, abs_path, is_reparse FROM files WHERE status = 'active'"
+    ).fetchall():
+        if int(row["is_reparse"] or 0):
+            continue
+        blocked, _reason = guardrails.is_protected_path(row["abs_path"])
+        if blocked:
+            continue
+        normalized = guardrails.normalize_path(row["abs_path"])
+        for target_id, prefix, _level in ordered:
+            if normalized.startswith(prefix):
+                members[target_id].append(int(row["file_id"]))
+                break
+    return {
+        target_id: tuple(sorted(file_ids))
+        for target_id, file_ids in members.items()
+        if file_ids
+    }
 
 
 def build_dossiers(

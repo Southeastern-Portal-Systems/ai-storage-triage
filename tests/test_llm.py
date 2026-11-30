@@ -1,0 +1,716 @@
+"""Phase 4 tests: schema-enforced LLM triage, budgets, retries, and secret hygiene.
+
+Every HTTP response is recorded or synthesized in-process.  No test opens a socket,
+reads ``.env``, scans a live drive, or moves/deletes a file.  Fixtures live under
+``.runtime/test-tmp`` and SQLite databases are temporary files.
+"""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import triage_dossier as dossier
+import triage_guardrails as guardrails
+import triage_llm as llm
+import triage_schema as schema
+from tests.helpers import insert_file_row, insert_scan_run, utc_days_ago
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CONFIG_PATH = REPO_ROOT / "config" / "triage.config.json"
+FIXTURE_PARENT = REPO_ROOT / ".runtime" / "test-tmp"
+
+FAKE_KEY = "sk-test-placeholder-not-a-real-secret-1234567890"
+NOW_ISO = "2026-11-30T12:00:00.000000Z"
+
+
+class RecordedTransport:
+    """Deterministic transport that replays queued responses and records requests."""
+
+    def __init__(self, responses: list[llm.HttpResponse | Exception]) -> None:
+        self.responses = list(responses)
+        self.requests: list[llm.HttpRequest] = []
+
+    def __call__(self, request: llm.HttpRequest) -> llm.HttpResponse:
+        self.requests.append(request)
+        if not self.responses:
+            raise AssertionError("transport received more requests than expected")
+        item = self.responses.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+def verdict(
+    target_id: str,
+    *,
+    decision: str = "keep",
+    confidence: float = 0.9,
+    category: str = "active_project",
+    reason: str = "fixture evidence supports this verdict",
+) -> dict[str, object]:
+    return {
+        "target_id": target_id,
+        "verdict": decision,
+        "confidence": confidence,
+        "category": category,
+        "reason": reason,
+    }
+
+
+def chat_response(
+    content: object | None = None,
+    *,
+    verdicts: list[dict[str, object]] | None = None,
+    usage: dict[str, int] | None = None,
+    status: int = 200,
+    raw_body: bytes | None = None,
+) -> llm.HttpResponse:
+    if raw_body is not None:
+        return llm.HttpResponse(status=status, headers={}, body=raw_body)
+    if content is None:
+        content = json.dumps({"verdicts": verdicts or []})
+    payload: dict[str, object] = {"choices": [{"message": {"content": content}}]}
+    if usage is not None:
+        payload["usage"] = usage
+    return llm.HttpResponse(
+        status=status,
+        headers={"Content-Type": "application/json"},
+        body=json.dumps(payload).encode("utf-8"),
+    )
+
+
+class LlmTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        FIXTURE_PARENT.mkdir(parents=True, exist_ok=True)
+        self._temp = tempfile.TemporaryDirectory(prefix="triage-llm-", dir=FIXTURE_PARENT)
+        self.addCleanup(self._temp.cleanup)
+        self.root = Path(self._temp.name)
+        self.connection = schema.connect_database(self.root / "triage.sqlite3")
+        self.addCleanup(self.connection.close)
+        self.run_id = insert_scan_run(self.connection)
+        self.config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        self.environ = {
+            "TRIAGE_LLM_BASE_URL": "http://127.0.0.1:11434",
+            "TRIAGE_LLM_API_KEY": FAKE_KEY,
+        }
+
+    # -- helpers ---------------------------------------------------------
+
+    def add_file(self, name: str, *, mtime_utc: str | None = None) -> int:
+        return insert_file_row(
+            self.connection,
+            self.root / "fixtures" / name,
+            run_id=self.run_id,
+            size_bytes=128,
+            mtime_utc=mtime_utc or utc_days_ago(1),
+        )
+
+    def settings(self, **overrides: object) -> llm.LlmSettings:
+        values: dict[str, object] = {
+            "base_url": "http://127.0.0.1:11434",
+            "model": "fixture-model",
+            "api_key": FAKE_KEY,
+            "timeout_seconds": 5.0,
+            "max_requests_per_run": 10,
+            "max_tokens_per_run": 200_000,
+            "temperature": 0.0,
+            "max_retries": 2,
+            "backoff_seconds": 0.0,
+            "max_consecutive_failures": 3,
+        }
+        values.update(overrides)
+        return llm.LlmSettings(**values)  # type: ignore[arg-type]
+
+    def batch(self, index: int, file_ids: list[int]) -> dossier.DossierBatch:
+        items = tuple(
+            {
+                "target_id": f"file:{file_id}",
+                "target_type": "file",
+                "path": f"fixtures/file-{file_id}.txt",
+                "name": f"file-{file_id}.txt",
+                "extension": ".txt",
+                "size_bytes": 128,
+            }
+            for file_id in file_ids
+        )
+        return dossier.DossierBatch(
+            index=index, dossiers=items, estimated_tokens=64
+        )
+
+    def run_batches(
+        self,
+        batches: list[dossier.DossierBatch],
+        transport: RecordedTransport,
+        *,
+        sleeps: list[float] | None = None,
+        **overrides: object,
+    ) -> llm.TriageRunResult:
+        settings = self.settings(**overrides)
+
+        def record_sleep(delay: float) -> None:
+            if sleeps is not None:
+                sleeps.append(delay)
+
+        engine = llm.TriageClient(
+            settings,
+            transport=transport,
+            sleep=record_sleep,
+            clock=lambda: 0.0,
+        )
+        return llm.triage_batches(
+            self.connection, batches, settings=settings, client=engine
+        )
+
+    def decisions(self) -> dict[int, object]:
+        return {
+            int(row["file_id"]): row
+            for row in self.connection.execute(
+                "SELECT * FROM triage_decisions ORDER BY file_id"
+            ).fetchall()
+        }
+
+    def batch_rows(self) -> list[object]:
+        return self.connection.execute(
+            "SELECT * FROM llm_batches ORDER BY batch_id"
+        ).fetchall()
+
+    # -- configuration and secret resolution -----------------------------
+
+    def test_settings_resolve_infisical_references_from_injected_environment(self) -> None:
+        settings = llm.load_llm_settings(self.config, environ=self.environ)
+        self.assertEqual(settings.base_url, "http://127.0.0.1:11434")
+        self.assertEqual(settings.model, "llama3.1:8b")
+        self.assertEqual(settings.api_key, FAKE_KEY)
+        self.assertEqual(settings.endpoint_label, "http://127.0.0.1:11434")
+        self.assertNotIn(FAKE_KEY, repr(settings))
+        self.assertNotIn(FAKE_KEY, str(settings))
+        self.assertEqual(
+            llm.chat_completions_url(settings.base_url),
+            "http://127.0.0.1:11434/v1/chat/completions",
+        )
+
+        with self.assertRaises(llm.LlmConfigError):
+            llm.load_llm_settings(self.config, environ={})
+
+    def test_plaintext_or_credentialed_urls_are_rejected(self) -> None:
+        bad = json.loads(json.dumps(self.config))
+        bad["llm"]["api_key"] = FAKE_KEY
+        with self.assertRaises(guardrails.ConfigError):
+            llm.load_llm_settings(bad, environ=self.environ)
+
+        credentialed = dict(self.environ)
+        credentialed["TRIAGE_LLM_BASE_URL"] = "http://user:pass@example.invalid"
+        with self.assertRaises(llm.LlmConfigError):
+            llm.load_llm_settings(self.config, environ=credentialed)
+
+    def test_secret_is_resolved_through_an_injected_resolver(self) -> None:
+        calls: list[str] = []
+
+        def resolver(key: str) -> str:
+            calls.append(key)
+            return FAKE_KEY
+
+        settings = llm.load_llm_settings(
+            self.config,
+            environ={"TRIAGE_LLM_BASE_URL": "http://127.0.0.1:11434"},
+            secret_resolver=resolver,
+        )
+        self.assertEqual(calls, ["TRIAGE_LLM_API_KEY"])
+        self.assertEqual(settings.api_key, FAKE_KEY)
+
+    def test_from_config_entry_point_uses_injected_transport_only(self) -> None:
+        first = self.add_file("one.txt")
+        transport = RecordedTransport(
+            [chat_response(verdicts=[verdict(f"file:{first}")])]
+        )
+
+        result = llm.triage_from_config(
+            self.connection,
+            config=self.config,
+            environ=self.environ,
+            transport=transport,
+            sleep=lambda _delay: None,
+        )
+
+        self.assertEqual(result.batches_completed, 1)
+        self.assertEqual(len(transport.requests), 1)
+        self.assertEqual(self.decisions()[first]["decision_source"], "llm")
+
+    # -- happy path persistence ------------------------------------------
+
+    def test_valid_verdicts_persist_with_llm_source_and_batch_tokens(self) -> None:
+        first = self.add_file("one.txt")
+        second = self.add_file("two.txt")
+        transport = RecordedTransport(
+            [
+                chat_response(
+                    verdicts=[
+                        verdict(f"file:{first}", decision="keep", confidence=0.92),
+                        verdict(
+                            f"file:{second}",
+                            decision="quarantine",
+                            confidence=0.97,
+                            category="regenerable_build_artifact",
+                            reason="build output can be regenerated",
+                        ),
+                    ],
+                    usage={
+                        "prompt_tokens": 120,
+                        "completion_tokens": 30,
+                        "total_tokens": 150,
+                    },
+                )
+            ]
+        )
+
+        result = self.run_batches([self.batch(0, [first, second])], transport)
+
+        self.assertEqual(result.batches_completed, 1)
+        self.assertEqual(result.decisions_written, 2)
+        self.assertEqual(result.requests_used, 1)
+        self.assertEqual(result.tokens_used, 150)
+        self.assertIsNone(result.stopped_reason)
+
+        rows = self.decisions()
+        self.assertEqual(rows[first]["decision_source"], "llm")
+        self.assertEqual(rows[first]["verdict"], "keep")
+        self.assertAlmostEqual(rows[first]["confidence"], 0.92)
+        self.assertEqual(rows[second]["verdict"], "quarantine")
+        self.assertEqual(rows[second]["category"], "regenerable_build_artifact")
+        self.assertEqual(rows[second]["status"], "pending")
+
+        batch_rows = self.batch_rows()
+        self.assertEqual(len(batch_rows), 1)
+        self.assertEqual(batch_rows[0]["status"], "completed")
+        self.assertEqual(batch_rows[0]["prompt_tokens"], 120)
+        self.assertEqual(batch_rows[0]["completion_tokens"], 30)
+        self.assertEqual(batch_rows[0]["total_tokens"], 150)
+        self.assertEqual(batch_rows[0]["attempts"], 1)
+
+        request = transport.requests[0]
+        headers = dict(request.headers)
+        self.assertEqual(headers["Authorization"], f"Bearer {FAKE_KEY}")
+        self.assertIn("response_format", json.loads(request.body))
+
+    # -- fail-closed schema handling -------------------------------------
+
+    def test_malformed_json_fails_closed_for_every_target(self) -> None:
+        first = self.add_file("one.txt")
+        second = self.add_file("two.txt")
+        transport = RecordedTransport(
+            [chat_response(raw_body=b"this is not JSON at all")]
+        )
+
+        result = self.run_batches([self.batch(0, [first, second])], transport)
+
+        self.assertEqual(result.batches_completed, 1)
+        self.assertEqual(result.decisions_written, 2)
+        rows = self.decisions()
+        for file_id in (first, second):
+            self.assertEqual(rows[file_id]["verdict"], "review")
+            self.assertEqual(rows[file_id]["confidence"], 0.0)
+            self.assertEqual(rows[file_id]["decision_source"], "llm")
+        self.assertEqual(self.batch_rows()[0]["status"], "invalid")
+        self.assertFalse(any(item.valid for item in result.verdicts))
+
+    def test_invalid_items_fail_closed_individually(self) -> None:
+        ids = [self.add_file(f"file-{index}.txt") for index in range(4)]
+        transport = RecordedTransport(
+            [
+                chat_response(
+                    verdicts=[
+                        verdict(f"file:{ids[0]}", confidence=0.88),
+                        verdict(f"file:{ids[1]}", confidence=1.75),
+                        verdict(f"file:{ids[2]}", decision="delete"),
+                        {
+                            "target_id": f"file:{ids[3]}",
+                            "verdict": "keep",
+                            "confidence": 0.8,
+                            "category": "active_project",
+                        },
+                    ]
+                )
+            ]
+        )
+
+        result = self.run_batches([self.batch(0, ids)], transport)
+
+        rows = self.decisions()
+        self.assertEqual(rows[ids[0]]["verdict"], "keep")
+        self.assertAlmostEqual(rows[ids[0]]["confidence"], 0.88)
+        for file_id in ids[1:]:
+            self.assertEqual(rows[file_id]["verdict"], "review")
+            self.assertEqual(rows[file_id]["confidence"], 0.0)
+        self.assertEqual(result.decisions_written, 4)
+        self.assertEqual(sum(1 for item in result.verdicts if item.valid), 1)
+
+    def test_missing_and_unknown_targets_fail_closed_without_cross_contamination(self) -> None:
+        first = self.add_file("one.txt")
+        second = self.add_file("two.txt")
+        transport = RecordedTransport(
+            [
+                chat_response(
+                    verdicts=[
+                        verdict(f"file:{first}", decision="quarantine", confidence=0.99),
+                        verdict("file:999999", decision="quarantine", confidence=0.99),
+                    ]
+                )
+            ]
+        )
+
+        result = self.run_batches([self.batch(0, [first, second])], transport)
+
+        rows = self.decisions()
+        self.assertEqual(rows[first]["verdict"], "quarantine")
+        self.assertEqual(rows[second]["verdict"], "review")
+        self.assertEqual(rows[second]["confidence"], 0.0)
+        self.assertEqual(result.unresolved_targets, 0)
+
+    def test_extra_envelope_keys_and_unknown_item_fields_fail_closed(self) -> None:
+        first = self.add_file("one.txt")
+        transport = RecordedTransport(
+            [
+                chat_response(
+                    content=json.dumps(
+                        {
+                            "verdicts": [
+                                {
+                                    **verdict(f"file:{first}"),
+                                    "unexpected": "field",
+                                }
+                            ],
+                            "model": "unexpected",
+                        }
+                    )
+                )
+            ]
+        )
+
+        result = self.run_batches([self.batch(0, [first])], transport)
+
+        row = self.decisions()[first]
+        self.assertEqual(row["verdict"], "review")
+        self.assertEqual(row["confidence"], 0.0)
+        self.assertFalse(result.verdicts[0].valid)
+
+    # -- budgets and resume ----------------------------------------------
+
+    def test_request_budget_halts_cleanly_and_next_run_resumes(self) -> None:
+        first = self.add_file("one.txt")
+        second = self.add_file("two.txt")
+        batches = [self.batch(0, [first]), self.batch(1, [second])]
+
+        first_transport = RecordedTransport(
+            [chat_response(verdicts=[verdict(f"file:{first}")])]
+        )
+        first_run = self.run_batches(
+            batches, first_transport, max_requests_per_run=1
+        )
+        self.assertEqual(first_run.stopped_reason, "request_budget")
+        self.assertEqual(first_run.batches_completed, 1)
+        self.assertEqual(first_run.batches_skipped, 1)
+        self.assertEqual(len(first_transport.requests), 1)
+
+        statuses = {row["status"] for row in self.batch_rows()}
+        self.assertEqual(statuses, {"completed", "skipped_budget"})
+
+        second_transport = RecordedTransport(
+            [chat_response(verdicts=[verdict(f"file:{second}", decision="quarantine")])]
+        )
+        second_run = self.run_batches(
+            batches, second_transport, max_requests_per_run=1
+        )
+        self.assertEqual(second_run.stopped_reason, None)
+        self.assertEqual(second_run.batches_completed, 1)
+        self.assertEqual(second_run.batches_skipped, 1)
+        self.assertEqual(len(second_transport.requests), 1)
+        self.assertEqual(len(self.batch_rows()), 2)
+
+        rows = self.decisions()
+        self.assertEqual(rows[first]["verdict"], "keep")
+        self.assertEqual(rows[second]["verdict"], "quarantine")
+
+    def test_token_budget_halts_before_any_request(self) -> None:
+        first = self.add_file("one.txt")
+        transport = RecordedTransport([])
+
+        result = self.run_batches(
+            [self.batch(0, [first])], transport, max_tokens_per_run=5
+        )
+
+        self.assertEqual(result.stopped_reason, "token_budget")
+        self.assertEqual(result.requests_used, 0)
+        self.assertEqual(len(transport.requests), 0)
+        self.assertEqual(self.batch_rows()[0]["status"], "skipped_budget")
+        self.assertEqual(self.batch_rows()[0]["error"], "token_budget")
+        self.assertEqual(self.decisions(), {})
+
+    # -- retry, backoff, circuit breaker ---------------------------------
+
+    def test_429_and_5xx_retry_with_exponential_backoff(self) -> None:
+        first = self.add_file("one.txt")
+        sleeps: list[float] = []
+        transport = RecordedTransport(
+            [
+                llm.HttpResponse(status=429, headers={}, body=b"{}"),
+                llm.HttpResponse(status=503, headers={}, body=b"{}"),
+                chat_response(verdicts=[verdict(f"file:{first}")]),
+            ]
+        )
+
+        result = self.run_batches(
+            [self.batch(0, [first])],
+            transport,
+            sleeps=sleeps,
+            max_retries=2,
+            backoff_seconds=0.5,
+        )
+
+        self.assertEqual(sleeps, [0.5, 1.0])
+        self.assertEqual(result.requests_used, 3)
+        self.assertEqual(self.batch_rows()[0]["attempts"], 3)
+        self.assertEqual(self.batch_rows()[0]["status"], "completed")
+
+    def test_non_retryable_4xx_marks_batch_failed_without_retry(self) -> None:
+        first = self.add_file("one.txt")
+        transport = RecordedTransport(
+            [llm.HttpResponse(status=400, headers={}, body=b"bad request")]
+        )
+
+        result = self.run_batches(
+            [self.batch(0, [first])], transport, max_retries=3
+        )
+
+        self.assertEqual(len(transport.requests), 1)
+        self.assertEqual(result.batches_failed, 1)
+        self.assertEqual(result.decisions_written, 0)
+        self.assertEqual(self.batch_rows()[0]["status"], "failed")
+        self.assertEqual(self.batch_rows()[0]["error"], "LLM endpoint returned HTTP 400")
+
+    def test_consecutive_failures_open_the_circuit(self) -> None:
+        ids = [self.add_file("one.txt"), self.add_file("two.txt")]
+        transport = RecordedTransport(
+            [llm.HttpResponse(status=500, headers={}, body=b"{}")]
+        )
+
+        result = self.run_batches(
+            [self.batch(0, [ids[0]]), self.batch(1, [ids[1]])],
+            transport,
+            max_retries=0,
+            max_consecutive_failures=1,
+        )
+
+        self.assertEqual(result.stopped_reason, "circuit_open")
+        self.assertEqual(len(transport.requests), 1)
+        self.assertEqual(result.batches_failed, 1)
+        self.assertEqual(self.decisions(), {})
+
+    # -- secret hygiene --------------------------------------------------
+
+    def test_no_secret_in_logs_sqlite_or_llm_reason(self) -> None:
+        first = self.add_file("one.txt")
+        transport = RecordedTransport(
+            [
+                llm.HttpResponse(
+                    status=500,
+                    headers={},
+                    body=json.dumps({"error": f"server echoed {FAKE_KEY}"}).encode(),
+                ),
+                chat_response(
+                    verdicts=[
+                        verdict(
+                            f"file:{first}",
+                            reason=f"leaked api_key={FAKE_KEY} in model output",
+                        )
+                    ]
+                ),
+            ]
+        )
+
+        with self.assertLogs("triage_llm", level="WARNING") as captured:
+            result = self.run_batches(
+                [self.batch(0, [first]), self.batch(1, [first])],
+                transport,
+                max_retries=0,
+            )
+
+        self.assertEqual(result.batches_failed, 1)
+        self.assertEqual(result.batches_completed, 1)
+        self.assertNotIn(FAKE_KEY, "\n".join(captured.output))
+
+        texts: list[str] = []
+        for table in ("llm_batches", "triage_decisions"):
+            for row in self.connection.execute(f"SELECT * FROM {table}").fetchall():
+                texts.extend(str(value) for value in tuple(row) if value is not None)
+        joined = "\n".join(texts)
+        self.assertNotIn(FAKE_KEY, joined)
+        self.assertNotIn("user:pass", joined)
+        self.assertIn("[REDACTED]", self.decisions()[first]["reason"])
+
+        for request in transport.requests:
+            self.assertNotIn("user:pass", request.url)
+
+    def test_operator_decisions_are_never_overwritten(self) -> None:
+        first = self.add_file("one.txt")
+        self.connection.execute(
+            "INSERT INTO triage_decisions ("
+            "file_id, group_id, verdict, confidence, category, reason, "
+            "decision_source, status, created_at, updated_at"
+            ") VALUES (?, NULL, 'keep', 1.0, 'active_project', 'operator pinned', "
+            "'operator', 'pending', ?, ?)",
+            (first, NOW_ISO, NOW_ISO),
+        )
+        self.connection.commit()
+
+        transport = RecordedTransport(
+            [chat_response(verdicts=[verdict(f"file:{first}", decision="quarantine")])]
+        )
+        result = self.run_batches([self.batch(0, [first])], transport)
+
+        self.assertEqual(result.decisions_written, 0)
+        self.assertEqual(result.decisions_skipped, 1)
+        row = self.decisions()[first]
+        self.assertEqual(row["decision_source"], "operator")
+        self.assertEqual(row["verdict"], "keep")
+        self.assertEqual(row["reason"], "operator pinned")
+
+    # -- folder and duplicate-group targets ------------------------------
+
+    def test_group_quarantine_is_downgraded_to_review(self) -> None:
+        first = self.add_file("one.txt")
+        second = self.add_file("two.txt")
+        cursor = self.connection.execute(
+            "INSERT INTO duplicate_groups ("
+            "full_hash, size_bytes, file_count, reclaimable_bytes, created_at, updated_at"
+            ") VALUES ('f' || hex(randomblob(32)), 128, 2, 128, ?, ?)",
+            (NOW_ISO, NOW_ISO),
+        )
+        group_id = int(cursor.lastrowid or 0)
+        for file_id in (first, second):
+            self.connection.execute(
+                "INSERT INTO triage_decisions ("
+                "file_id, group_id, verdict, confidence, category, reason, "
+                "decision_source, status, created_at, updated_at"
+                ") VALUES (?, ?, 'unassigned', 0.0, NULL, 'ambiguous group', "
+                "'rule', 'pending', ?, ?)",
+                (file_id, group_id, NOW_ISO, NOW_ISO),
+            )
+        self.connection.commit()
+
+        group_batch = dossier.DossierBatch(
+            index=0,
+            dossiers=(
+                {
+                    "target_id": f"group:{group_id}",
+                    "target_type": "duplicate_group",
+                    "size_bytes": 128,
+                    "file_count": 2,
+                    "reclaimable_bytes": 128,
+                    "copies": [],
+                },
+            ),
+            estimated_tokens=64,
+        )
+        transport = RecordedTransport(
+            [
+                chat_response(
+                    verdicts=[
+                        verdict(
+                            f"group:{group_id}",
+                            decision="quarantine",
+                            confidence=0.96,
+                        )
+                    ]
+                )
+            ]
+        )
+
+        result = self.run_batches([group_batch], transport)
+
+        self.assertEqual(result.decisions_written, 2)
+        for file_id in (first, second):
+            row = self.decisions()[file_id]
+            self.assertEqual(row["decision_source"], "llm")
+            self.assertEqual(row["verdict"], "review")
+            self.assertIn("downgraded", row["reason"])
+
+    def test_folder_target_members_receive_folder_verdict(self) -> None:
+        stale = utc_days_ago(500)
+        folder = self.root / "fixtures" / "Old_Project"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "README.md").write_text("# old\n", encoding="utf-8")
+        (folder / "main.py").write_text("print('old')\n", encoding="utf-8")
+        first = self.add_file("Old_Project/README.md", mtime_utc=stale)
+        second = self.add_file("Old_Project/main.py", mtime_utc=stale)
+
+        built = dossier.build_dossiers(self.connection)
+        folder_items = [item for item in built if item["target_type"] == "folder"]
+        self.assertEqual(len(folder_items), 1)
+        target_id = folder_items[0]["target_id"]
+
+        folder_batch = dossier.DossierBatch(
+            index=0, dossiers=(folder_items[0],), estimated_tokens=128
+        )
+        transport = RecordedTransport(
+            [
+                chat_response(
+                    verdicts=[
+                        verdict(
+                            target_id,
+                            decision="quarantine",
+                            confidence=0.95,
+                            category="stale_installer_or_download",
+                            reason="untouched stale project island",
+                        )
+                    ]
+                )
+            ]
+        )
+
+        result = self.run_batches([folder_batch], transport)
+
+        self.assertEqual(result.decisions_written, 2)
+        rows = self.decisions()
+        for file_id in (first, second):
+            self.assertEqual(rows[file_id]["verdict"], "quarantine")
+            self.assertEqual(rows[file_id]["decision_source"], "llm")
+
+    # -- schema / idempotency --------------------------------------------
+
+    def test_llm_batches_schema_is_idempotent(self) -> None:
+        schema.verify_schema(self.connection)
+        tables = {
+            row["name"]
+            for row in self.connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        self.assertIn("llm_batches", tables)
+
+        args = dict(
+            prompt_hash="a" * 64,
+            model="fixture-model",
+            endpoint="http://127.0.0.1:11434",
+            item_count=1,
+            estimated_tokens=64,
+            status="pending",
+            now_iso=NOW_ISO,
+        )
+        llm._record_batch(self.connection, **args)
+        llm._record_batch(
+            self.connection, **{**args, "status": "completed", "attempts": 1}
+        )
+        self.connection.commit()
+
+        rows = self.batch_rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], "completed")
+        self.assertEqual(rows[0]["attempts"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

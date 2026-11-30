@@ -20,6 +20,9 @@
     "timeout_seconds": 60,
     "max_requests_per_run": 200,
     "max_tokens_per_run": 200000,
+    "max_retries": 3,
+    "backoff_seconds": 0.5,
+    "max_consecutive_failures": 5,
     "temperature": 0.0,
     "quarantine_min_confidence": 0.9,
     "review_below_confidence": 0.6

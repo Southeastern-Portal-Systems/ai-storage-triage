@@ -3,7 +3,9 @@
 Phase 1 persists exactly one row per observed directory entry (``files``) plus one
 row per inventory pass (``scan_runs``).  Phase 2 adds two purely additive tables:
 ``duplicate_groups`` (materialized exact-duplicate sets) and ``triage_decisions``
-(deterministic rule verdicts, later LLM/operator verdicts).  Hash columns are
+(deterministic rule verdicts, later LLM/operator verdicts).  Phase 4 adds
+``llm_batches``, which records one row per prompt fingerprint so budget-capped runs
+resume without re-sending completed work.  Hash columns are
 deliberately left ``NULL`` until Phase 2 computes them: per the project contract,
 ``NULL`` means "not computed or unknown", while ``0`` means a verified zero-byte
 value.
@@ -119,6 +121,37 @@ CREATE INDEX IF NOT EXISTS idx_triage_decisions_verdict
     ON triage_decisions(verdict, status);
 CREATE INDEX IF NOT EXISTS idx_triage_decisions_group
     ON triage_decisions(group_id);
+
+-- Phase 4 additive table.  ``prompt_hash`` fingerprints the endpoint, model, prompt,
+-- and dossier payload, so an interrupted (budget-capped) run can skip batches that
+-- already completed and retry only pending/failed ones.  ``endpoint`` is stored
+-- sanitized (scheme and host only; no userinfo, path, query, or credentials);
+-- ``error`` is redacted before insertion.
+CREATE TABLE IF NOT EXISTS llm_batches (
+    batch_id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    prompt_hash       TEXT    NOT NULL,
+    model             TEXT    NOT NULL,
+    endpoint          TEXT    NOT NULL DEFAULT '',
+    item_count        INTEGER NOT NULL DEFAULT 0 CHECK (item_count >= 0),
+    estimated_tokens  INTEGER NOT NULL DEFAULT 0 CHECK (estimated_tokens >= 0),
+    prompt_tokens     INTEGER CHECK (prompt_tokens IS NULL OR prompt_tokens >= 0),
+    completion_tokens INTEGER CHECK (completion_tokens IS NULL OR completion_tokens >= 0),
+    total_tokens      INTEGER CHECK (total_tokens IS NULL OR total_tokens >= 0),
+    latency_ms        INTEGER CHECK (latency_ms IS NULL OR latency_ms >= 0),
+    attempts          INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    status            TEXT    NOT NULL DEFAULT 'pending'
+        CHECK (status IN (
+            'pending', 'completed', 'failed', 'invalid',
+            'skipped_budget', 'skipped_circuit', 'skipped_completed'
+        )),
+    error             TEXT,
+    created_at        TEXT    NOT NULL,
+    finished_at       TEXT,
+    UNIQUE (prompt_hash, model)
+);
+
+CREATE INDEX IF NOT EXISTS idx_llm_batches_status
+    ON llm_batches(status, created_at);
 """
 
 
@@ -216,7 +249,14 @@ def verify_schema(connection: sqlite3.Connection) -> None:
             "SELECT name FROM sqlite_master WHERE type = 'table'"
         )
     }
-    missing = {"schema_meta", "scan_runs", "files", "duplicate_groups", "triage_decisions"} - tables
+    missing = {
+        "schema_meta",
+        "scan_runs",
+        "files",
+        "duplicate_groups",
+        "triage_decisions",
+        "llm_batches",
+    } - tables
     if missing:
         raise SchemaError(f"database is missing required tables: {sorted(missing)}")
     recorded = schema_version(connection)
