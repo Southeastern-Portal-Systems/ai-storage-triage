@@ -7,8 +7,10 @@ It inventories local and external volumes, finds duplicates and stale clutter, a
 local/API LLM for schema-validated verdicts, and can move approved items into a
 per-drive `_QUARANTINE\<batch_id>\` folder with a reversible SQLite manifest.
 
-Status: **Phase 1 complete** (scaffold, guardrails, config, fixtures, SQLite inventory
-schema, read-only multi-drive scanner). No dedupe, LLM client, or executor exists yet.
+Status: **Phase 2 complete** (scaffold, guardrails, config, fixtures, SQLite inventory
+schema, read-only multi-drive scanner, deterministic size/partial/full duplicate
+grouping, canonical archive and ephemeral-cache rules). No LLM client or executor
+exists yet.
 
 Canonical roadmap: `docs/handoffs/ai-storage-triage-phased-roadmap-2026-11-25.md`
 (in the parent `C:\AI-Portals` docs tree).
@@ -76,6 +78,7 @@ No `.bak`, `.orig`, or scratch files in the repo.
   ```powershell
   py -m unittest tests.test_guardrails -v
   py -m unittest tests.test_scanner -v
+  py -m unittest tests.test_dedupe tests.test_rules -v
   git diff --check
   ```
 
@@ -86,4 +89,8 @@ No `.bak`, `.orig`, or scratch files in the repo.
   zero-byte NULL hashes, hardlink inode sharing/single byte counting, and
   zero-write incremental rescans; only then commit
   `feat(scanner): add read-only multi-drive inventory and SQLite store`.
+- Phase 2 verification must prove unique-size files are never opened, partial hashes
+  gate full hashes, cross-drive duplicates follow `drive_priority`, every inode is
+  counted once, and ambiguous or stale items stay `unassigned`; only then commit
+  `feat(dedupe): add multi-stage hashing and canonical path rules`.
 - Do not push, tag, or create remotes without explicit operator approval.

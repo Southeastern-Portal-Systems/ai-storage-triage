@@ -47,6 +47,10 @@
       "rank": 90
     }
   ],
+  "dedupe": {
+    "partial_chunk_bytes": 65536,
+    "full_chunk_bytes": 1048576
+  },
   "deny_list": {
     "immutable": true,
     "components": [

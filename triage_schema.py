@@ -1,9 +1,12 @@
 """Idempotent SQLite store for the AI storage triage inventory.
 
 Phase 1 persists exactly one row per observed directory entry (``files``) plus one
-row per inventory pass (``scan_runs``).  Hash columns are deliberately left ``NULL``
-until Phase 2 computes them: per the project contract, ``NULL`` means "not computed
-or unknown", while ``0`` means a verified zero-byte value.
+row per inventory pass (``scan_runs``).  Phase 2 adds two purely additive tables:
+``duplicate_groups`` (materialized exact-duplicate sets) and ``triage_decisions``
+(deterministic rule verdicts, later LLM/operator verdicts).  Hash columns are
+deliberately left ``NULL`` until Phase 2 computes them: per the project contract,
+``NULL`` means "not computed or unknown", while ``0`` means a verified zero-byte
+value.
 
 The connection helper enables WAL journaling and foreign-key enforcement on every
 connection.  DDL is additive and idempotent so the module can be called from tests,
@@ -76,6 +79,46 @@ CREATE INDEX IF NOT EXISTS idx_files_scan_run     ON files(scan_run_id);
 CREATE UNIQUE INDEX IF NOT EXISTS ux_files_volume_rel_path
     ON files(drive_serial, rel_path)
     WHERE drive_serial IS NOT NULL;
+
+-- Phase 2 additive tables.  They are created on every connection, so a Phase 1
+-- database upgrades in place without a migration or a schema-version bump.
+CREATE TABLE IF NOT EXISTS duplicate_groups (
+    group_id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    full_hash         TEXT    NOT NULL UNIQUE,
+    size_bytes        INTEGER NOT NULL CHECK (size_bytes > 0),
+    file_count        INTEGER NOT NULL CHECK (file_count >= 2),
+    reclaimable_bytes INTEGER NOT NULL CHECK (reclaimable_bytes >= 0),
+    created_at        TEXT    NOT NULL,
+    updated_at        TEXT    NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_duplicate_groups_size
+    ON duplicate_groups(size_bytes);
+
+CREATE TABLE IF NOT EXISTS triage_decisions (
+    decision_id     INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_id         INTEGER NOT NULL UNIQUE
+        REFERENCES files(file_id) ON DELETE CASCADE,
+    group_id        INTEGER
+        REFERENCES duplicate_groups(group_id) ON DELETE SET NULL,
+    verdict         TEXT    NOT NULL
+        CHECK (verdict IN ('keep', 'quarantine', 'review', 'unassigned')),
+    confidence      REAL    NOT NULL DEFAULT 0.0
+        CHECK (confidence >= 0.0 AND confidence <= 1.0),
+    category        TEXT,
+    reason          TEXT    NOT NULL DEFAULT '',
+    decision_source TEXT    NOT NULL
+        CHECK (decision_source IN ('rule', 'llm', 'operator')),
+    status          TEXT    NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'applied', 'blocked_by_guardrail', 'dismissed')),
+    created_at      TEXT    NOT NULL,
+    updated_at      TEXT    NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_triage_decisions_verdict
+    ON triage_decisions(verdict, status);
+CREATE INDEX IF NOT EXISTS idx_triage_decisions_group
+    ON triage_decisions(group_id);
 """
 
 
@@ -95,6 +138,20 @@ def to_utc_iso(timestamp: float | int | None) -> str | None:
     if timestamp is None:
         return None
     return datetime.fromtimestamp(float(timestamp), timezone.utc).strftime(_UTC_FORMAT)
+
+
+def parse_utc_iso(value: str | None) -> datetime | None:
+    """Parse a stored UTC timestamp, returning ``None`` for unknown/invalid text."""
+
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
 
 
 def _is_memory(db_path: str | Path) -> bool:
@@ -159,7 +216,7 @@ def verify_schema(connection: sqlite3.Connection) -> None:
             "SELECT name FROM sqlite_master WHERE type = 'table'"
         )
     }
-    missing = {"schema_meta", "scan_runs", "files"} - tables
+    missing = {"schema_meta", "scan_runs", "files", "duplicate_groups", "triage_decisions"} - tables
     if missing:
         raise SchemaError(f"database is missing required tables: {sorted(missing)}")
     recorded = schema_version(connection)

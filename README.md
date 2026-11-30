@@ -1,9 +1,10 @@
 # AI Storage Hygiene & Semantic Triage Engine
 
-Windows-first, multi-drive storage triage project. **Phase 1 complete**: safety
+Windows-first, multi-drive storage triage project. **Phase 2 complete**: safety
 guardrails, an Infisical-first config schema, synthetic multi-drive fixtures, the
-WAL-mode SQLite inventory store, and a read-only multi-drive scanner. There is no
-dedupe, LLM client, or file mover yet.
+WAL-mode SQLite inventory store, a read-only multi-drive scanner, and deterministic
+duplicate grouping plus canonical/ephemeral rules. There is no LLM client or file
+mover yet.
 
 Canonical roadmap: `docs/handoffs/ai-storage-triage-phased-roadmap-2026-11-25.md`
 (parent `C:\AI-Portals` docs tree).
@@ -25,25 +26,36 @@ AGENTS.md                  operational and safety rules
 triage_guardrails.py       deny-list, reparse/cloud detection, safe walk, redaction
 triage_schema.py           idempotent SQLite DDL (WAL, foreign keys, indexes)
 triage_scanner.py          read-only multi-drive inventory and incremental rescans
+triage_dedupe.py           size/partial/full SHA-256 staging and duplicate_groups
+triage_rules.py            canonical archive priority and ephemeral-cache rules
 config/triage.config.json  thresholds, drive priority, deny-list, Infisical refs
 tests/helpers.py           synthetic C_mock / D_mock / E_mock fixture builder
 tests/test_guardrails.py   Phase 0 guardrail tests
 tests/test_scanner.py      Phase 1 schema and scanner tests
+tests/test_dedupe.py       Phase 2 hashing and duplicate-group tests
+tests/test_rules.py        Phase 2 canonical/ephemeral/ambiguity rule tests
 ```
 
 ## Inventory store
 
 `triage_schema.py` keeps runtime state in `.runtime/triage.sqlite3` (gitignored):
-`scan_runs` records each pass, `files` records one row per observed path, and hashes
-stay `NULL` until Phase 2 computes them. `triage_scanner.py` walks only configured
-roots, prunes the hard deny-list and reparse points, counts hardlinked bytes once via
-`(st_dev, st_ino)`, identifies volumes by Windows serial number, and skips unchanged
-rows on rescan. `scan_configured()` refuses to run while `scan.roots` is empty.
+`scan_runs` records each pass, `files` records one row per observed path, and
+`duplicate_groups` / `triage_decisions` hold Phase 2 output. `triage_scanner.py`
+walks only configured roots, prunes the hard deny-list and reparse points, counts
+hardlinked bytes once via `(st_dev, st_ino)`, identifies volumes by Windows serial
+number, and skips unchanged rows on rescan. `scan_configured()` refuses to run while
+`scan.roots` is empty.
+
+`triage_dedupe.py` hashes only size-collision candidates, then full-hashes only
+partial-hash collisions. `triage_rules.py` keeps canonical archive copies, quarantines
+known caches and lower-ranked clones, and leaves ambiguous or standalone stale items
+`unassigned` for the future LLM queue. Hardlinked paths are never treated as
+reclaimable duplicates.
 
 ## Verify
 
 ```powershell
-py -m unittest tests.test_guardrails tests.test_scanner -v
+py -m unittest tests.test_guardrails tests.test_scanner tests.test_dedupe tests.test_rules -v
 git diff --check
 ```
 

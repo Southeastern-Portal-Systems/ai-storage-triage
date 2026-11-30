@@ -15,15 +15,19 @@ from __future__ import annotations
 
 import contextlib
 import os
+import sqlite3
 import subprocess
 import tempfile
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 DUPLICATE_PAYLOAD = b"triage synthetic duplicate payload v1\n" * 8
 FAKE_ENV_PLACEHOLDER = "TRIAGE_FIXTURE_ONLY=placeholder-not-a-secret\n"
+
+_UTC_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _FIXTURE_PARENT = _REPO_ROOT / ".runtime" / "test-tmp"
@@ -208,6 +212,91 @@ def build_synthetic_drives(root: str | os.PathLike[str]) -> SyntheticDrives:
         env_file=env_file,
         stale_file=stale_file,
     )
+
+
+def utc_days_ago(days: float) -> str:
+    """Return a stored-format UTC timestamp ``days`` in the past."""
+
+    moment = datetime.now(timezone.utc) - timedelta(days=days)
+    return moment.strftime(_UTC_FORMAT)
+
+
+def insert_scan_run(connection: sqlite3.Connection) -> int:
+    """Insert a completed synthetic scan run and return its id."""
+
+    cursor = connection.execute(
+        "INSERT INTO scan_runs (started_at, finished_at, status) "
+        "VALUES (?, ?, 'completed')",
+        (
+            datetime.now(timezone.utc).strftime(_UTC_FORMAT),
+            datetime.now(timezone.utc).strftime(_UTC_FORMAT),
+        ),
+    )
+    connection.commit()
+    run_id = cursor.lastrowid
+    if run_id is None:
+        raise RuntimeError("SQLite did not return a scan run id")
+    return int(run_id)
+
+
+def insert_file_row(
+    connection: sqlite3.Connection,
+    abs_path: str | os.PathLike[str],
+    *,
+    run_id: int,
+    size_bytes: int | None = None,
+    inode_id: str | None = None,
+    mtime_utc: str | None = None,
+    full_hash: str | None = None,
+    partial_hash: str | None = None,
+    filename: str | None = None,
+    drive_serial: str | None = None,
+    rel_path: str | None = None,
+    status: str = "active",
+    nlink: int = 1,
+) -> int:
+    """Insert one synthetic inventory row without scanning a real directory.
+
+    The file does not need to exist on disk, but hashing tests should point
+    ``abs_path`` at a real temporary file.
+    """
+
+    path = os.path.abspath(os.fspath(abs_path))
+    name = filename or os.path.basename(path)
+    if size_bytes is None:
+        try:
+            size_bytes = os.stat(path, follow_symlinks=False).st_size
+        except OSError:
+            size_bytes = 0
+    cursor = connection.execute(
+        "INSERT INTO files ("
+        "drive_serial, drive_label, rel_path, abs_path, parent_dir, filename, ext, "
+        "size_bytes, mtime_utc, ctime_utc, inode_id, nlink, is_reparse, "
+        "partial_hash, full_hash, scan_run_id, status"
+        ") VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
+        (
+            drive_serial,
+            rel_path if rel_path is not None else path,
+            path,
+            os.path.dirname(path),
+            name,
+            os.path.splitext(name)[1].lower(),
+            size_bytes,
+            mtime_utc or datetime.now(timezone.utc).strftime(_UTC_FORMAT),
+            datetime.now(timezone.utc).strftime(_UTC_FORMAT),
+            inode_id,
+            max(1, int(nlink)),
+            partial_hash,
+            full_hash,
+            run_id,
+            status,
+        ),
+    )
+    connection.commit()
+    file_id = cursor.lastrowid
+    if file_id is None:
+        raise RuntimeError("SQLite did not return a file id")
+    return int(file_id)
 
 
 @contextlib.contextmanager
