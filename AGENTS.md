@@ -7,14 +7,17 @@ It inventories local and external volumes, finds duplicates and stale clutter, a
 local/API LLM for schema-validated verdicts, and can move approved items into a
 per-drive `_QUARANTINE\<batch_id>\` folder with a reversible SQLite manifest.
 
-Status: **Phase 5 complete** (scaffold, guardrails, config, fixtures, SQLite inventory
+Status: **Phase 6 complete** (scaffold, guardrails, config, fixtures, SQLite inventory
 schema, read-only multi-drive scanner, deterministic size/partial/full duplicate
 grouping, canonical archive and ephemeral-cache rules, secret-safe folder/file dossier
 builder with bounded redacted snippets and token-bounded batches, a schema-enforced
 OpenAI-compatible LLM triage client with fail-closed verdicts, request/token budgets,
-and resumable `llm_batches`, plus an atomic `_QUARANTINE` executor with same-volume
+and resumable `llm_batches`, an atomic `_QUARANTINE` executor with same-volume
 renames, verified cross-volume fallback, auditable `quarantine_actions`, one-command
-rollback, and an approval-gated purge. No review console exists yet.
+rollback, and an approval-gated purge, plus a loopback-only review console with an
+operator override queue and quarantine batch management). Live-drive onboarding is
+documented in `docs/ACCEPTANCE.md` and is operator-run; automated tests never scan a
+live volume.
 
 Canonical roadmap: `docs/handoffs/ai-storage-triage-phased-roadmap-2026-11-25.md`
 (in the parent `C:\AI-Portals` docs tree).
@@ -38,6 +41,17 @@ Canonical roadmap: `docs/handoffs/ai-storage-triage-phased-roadmap-2026-11-25.md
 - **No live-drive scans in tests.** All tests use synthetic trees under
   `tempfile.TemporaryDirectory()` or temp/in-memory SQLite. Never scan `C:\`, `D:\`, or
   any real volume during `unittest`.
+- **The review console is loopback-only.** `triage_server.create_server()` accepts only
+  `host="127.0.0.1"`. Do not add a `--host` flag, bind `0.0.0.0`, put the port behind a
+  reverse proxy, or expose it through Cloudflare. Every request checks the `Host`
+  header; writes require a loopback `Origin` and `application/json`.
+- **Console overrides do not move files.** The override endpoint only writes a pending
+  operator decision, re-checks the deny-list/reparse/cloud guards first, and refuses
+  applied decisions. Rollback endpoints default to a preview; a real restore requires
+  both `dry_run=false` and `confirm=true`.
+- **Frontend rendering is text-only.** `frontend/app.js` must use `createElement` and
+  `textContent`/text nodes for filenames, paths, reasons, and batch ids. Do not add
+  markup sinks or inline event handlers; the CSP forbids inline script.
 
 ## Secrets, Config, and Logging
 
@@ -65,7 +79,9 @@ Canonical roadmap: `docs/handoffs/ai-storage-triage-phased-roadmap-2026-11-25.md
 - `triage_dossier.py` — folder rollups and redacted 512-byte snippets
 - `triage_llm.py` — OpenAI-compatible client, strict JSON validation, budget caps
 - `triage_executor.py` — confidence gate, guardrail re-check, atomic quarantine move
+- `triage_server.py` — loopback-only review API and static frontend host
 - `triage_cli.py` — `scan`, `analyze`, `triage`, `execute`, `rollback`, `purge-quarantine`
+- `frontend/` — `index.html`, `app.js`, `style.css` (safe DOM rendering only)
 - `triage_guardrails.py` — path normalization, deny-list, reparse detection, redaction
 - `tests/helpers.py` — synthetic multi-drive fixture builder (tempfile only)
 
@@ -86,6 +102,8 @@ No `.bak`, `.orig`, or scratch files in the repo.
   py -m unittest tests.test_dossier -v
   py -m unittest tests.test_llm -v
   py -m unittest tests.test_executor -v
+  py -m unittest tests.test_server -v
+  py -m unittest discover -s tests -q
   git diff --check
   ```
 
@@ -116,4 +134,12 @@ No `.bak`, `.orig`, or scratch files in the repo.
   source, rollback restores exact paths without overwriting, and purge deletes
   nothing without both `confirm=True` and `dry_run=False`; only then commit
   `feat(quarantine): add atomic quarantine mover and rollback engine`.
+- Phase 6 verification must prove the server binds only to `127.0.0.1`, rejects
+  non-loopback `Host`/`Origin` writes, serves only allow-listed static files with a
+  strict CSP, keeps HTML/script characters in filenames and LLM reasons as plain
+  JSON/text, refuses protected-path and already-applied overrides, previews rollback
+  unless both `dry_run=false` and `confirm=true` are supplied, and completes
+  `scan → dedupe → dossier → llm → execute → review override → rollback` on synthetic
+  drives with an in-process LLM transport; only then commit
+  `feat(ui): add human review queue and quarantine management console`.
 - Do not push, tag, or create remotes without explicit operator approval.

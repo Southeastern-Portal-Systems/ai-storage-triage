@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>AI Storage Triage — Review Console</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="topbar">
+    <div class="topbar__identity">
+      <p class="eyebrow">Local review console</p>
+      <h1>AI Storage Triage</h1>
+      <p class="topbar__scope">Loopback only · <span id="db-name">database</span></p>
+    </div>
+    <div class="topbar__actions">
+      <span id="status-dot" class="status-dot" aria-hidden="true"></span>
+      <span id="status-text" class="status-text" role="status" aria-live="polite">Loading…</span>
+      <button id="refresh" class="button button--ghost" type="button">Refresh</button>
+    </div>
+  </header>
+
+  <main id="main" class="layout">
+    <section class="summary" aria-labelledby="summary-heading">
+      <div class="section-heading">
+        <h2 id="summary-heading">Overview</h2>
+        <p id="summary-route" class="muted">Latest inventory pass</p>
+      </div>
+      <div id="summary-cards" class="summary-grid"></div>
+      <div id="summary-split" class="summary-split"></div>
+    </section>
+
+    <section class="panel" aria-labelledby="queue-heading">
+      <div class="section-heading">
+        <div>
+          <h2 id="queue-heading">Review queue</h2>
+          <p class="muted">Every decision keeps its evidence. Nothing moves until the executor runs.</p>
+        </div>
+        <p id="queue-count" class="count-pill">—</p>
+      </div>
+
+      <form id="filters" class="filters" autocomplete="off">
+        <label class="field">
+          <span>Verdict</span>
+          <select id="filter-verdict" name="verdict">
+            <option value="review">Review</option>
+            <option value="quarantine">Quarantine</option>
+            <option value="keep">Keep</option>
+            <option value="unassigned">Unassigned</option>
+            <option value="all">All verdicts</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Drive</span>
+          <select id="filter-drive" name="drive">
+            <option value="">All drives</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Category</span>
+          <select id="filter-category" name="category">
+            <option value="">All categories</option>
+          </select>
+        </label>
+        <label class="field field--small">
+          <span>Min confidence</span>
+          <input id="filter-min" name="min_confidence" type="number" min="0" max="1" step="0.05" placeholder="0.00">
+        </label>
+        <label class="field field--small">
+          <span>Max confidence</span>
+          <input id="filter-max" name="max_confidence" type="number" min="0" max="1" step="0.05" placeholder="1.00">
+        </label>
+        <label class="field field--grow">
+          <span>Search filename or path</span>
+          <input id="filter-search" name="q" type="search" maxlength="200" placeholder="e.g. installer, node_modules, D:\Archive">
+        </label>
+        <div class="filters__actions">
+          <button class="button" type="submit">Apply filters</button>
+          <button id="filter-reset" class="button button--ghost" type="button">Reset</button>
+        </div>
+      </form>
+
+      <div id="queue" class="queue" aria-live="polite"></div>
+
+      <nav class="pager" aria-label="Queue pages">
+        <button id="page-prev" class="button button--ghost" type="button">Previous</button>
+        <span id="page-label" class="muted">Page 1</span>
+        <button id="page-next" class="button button--ghost" type="button">Next</button>
+      </nav>
+    </section>
+
+    <section class="panel" aria-labelledby="quarantine-heading">
+      <div class="section-heading">
+        <div>
+          <h2 id="quarantine-heading">Quarantine batches</h2>
+          <p class="muted">Restores default to a dry-run preview. A real restore needs explicit confirmation.</p>
+        </div>
+        <button id="batches-refresh" class="button button--ghost" type="button">Reload batches</button>
+      </div>
+      <div id="batches" class="batches" aria-live="polite"></div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <noscript>
+    <p class="noscript">This console needs JavaScript. The read-only API remains available at <code>/api/summary</code>.</p>
+  </noscript>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

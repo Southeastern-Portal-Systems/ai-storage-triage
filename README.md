@@ -1,16 +1,16 @@
 # AI Storage Hygiene & Semantic Triage Engine
 
-Windows-first, multi-drive storage triage project. **Phase 5 complete**: safety
+Windows-first, multi-drive storage triage project. **Phase 6 complete**: safety
 guardrails, an Infisical-first config schema, synthetic multi-drive fixtures, the
 WAL-mode SQLite inventory store, a read-only multi-drive scanner, deterministic
 duplicate grouping plus canonical/ephemeral rules, a secret-safe dossier builder with
 folder rollups and bounded redacted snippets, a schema-enforced OpenAI-compatible LLM
-triage client with fail-closed verdicts, budgets, and resumable batches, and an atomic
-`_QUARANTINE` executor with auditable rollback and an approval-gated purge. There is
-no review console yet.
+triage client with fail-closed verdicts, budgets, and resumable batches, an atomic
+`_QUARANTINE` executor with auditable rollback and an approval-gated purge, and a
+loopback-only web review console with operator overrides and one-click restores.
 
 Canonical roadmap: `docs/handoffs/ai-storage-triage-phased-roadmap-2026-11-25.md`
-(parent `C:\AI-Portals` docs tree).
+(parent `C:\AI-Portals` docs tree). Live-drive onboarding: `docs/ACCEPTANCE.md`.
 
 ## Safety invariants
 
@@ -36,7 +36,9 @@ triage_rules.py            canonical archive priority and ephemeral-cache rules
 triage_dossier.py          folder rollups, safe 512-byte snippets, bounded batches
 triage_llm.py              OpenAI-compatible client, strict verdict schema, budgets
 triage_executor.py         confidence gate, atomic quarantine move, rollback, purge
+triage_server.py           loopback-only review API and static frontend host
 triage_cli.py              scan, analyze, triage, execute, rollback, purge, batches
+frontend/                  index.html, app.js, style.css (safe DOM rendering)
 config/triage.config.json  thresholds, drive priority, deny-list, Infisical refs
 tests/helpers.py           synthetic C_mock / D_mock / E_mock fixture builder
 tests/test_guardrails.py   Phase 0 guardrail tests
@@ -46,6 +48,8 @@ tests/test_rules.py        Phase 2 canonical/ephemeral/ambiguity rule tests
 tests/test_dossier.py      Phase 3 rollup, redaction, and batching tests
 tests/test_llm.py          Phase 4 verdict schema, budget, retry, and secret tests
 tests/test_executor.py     Phase 5 confidence, guardrail, move, rollback, purge tests
+tests/test_server.py       Phase 6 loopback, XSS, override, rollback, and E2E tests
+docs/ACCEPTANCE.md         console API, acceptance checklist, live-drive onboarding
 ```
 
 ## Inventory store
@@ -129,10 +133,39 @@ py triage_cli.py rollback --batch <id> --apply
 py triage_cli.py purge-quarantine --batch <id> --older-than-days 30 --confirm --apply
 ```
 
+## Review console
+
+`triage_server.py` is a stdlib-only local dashboard. It binds **only** to
+`127.0.0.1` (`create_server()` rejects every other host), checks the `Host` header
+against DNS rebinding, requires JSON plus a loopback `Origin` for writes, and serves
+only an allow-listed `frontend/` (`index.html`, `app.js`, `style.css`) with a strict
+CSP and `nosniff`.
+
+```powershell
+py triage_server.py --db .runtime/triage.sqlite3 --port 8765
+# or: py triage_server.py --port 0 --open
+```
+
+The UI shows inventory/duplicate/quarantine totals, a filtered decision queue
+(verdict, drive, category, confidence range, filename/path search), side-by-side
+duplicate comparison cards with the kept copy and reason, and quarantine batches with
+dry-run or confirmed restores. Operator overrides (`keep` / `quarantine` / `review`)
+are written with `decision_source='operator'`; a request to quarantine a protected or
+reparse path is refused by the same guardrails the executor uses.
+
+`frontend/app.js` uses `createElement` and `textContent` only. Filenames and LLM
+reasons can contain HTML/script characters without becoming markup. Rollback endpoints
+default to a preview; a real restore needs `{"dry_run": false, "confirm": true}`.
+There is no purge endpoint in the UI.
+
+API reference and the operator-run live-drive onboarding checklist live in
+`docs/ACCEPTANCE.md`.
+
 ## Verify
 
 ```powershell
-py -m unittest tests.test_guardrails tests.test_scanner tests.test_dedupe tests.test_rules tests.test_dossier tests.test_llm tests.test_executor -v
+py -m unittest discover -s tests -q
+py -m unittest tests.test_server -v
 git diff --check
 ```
 
