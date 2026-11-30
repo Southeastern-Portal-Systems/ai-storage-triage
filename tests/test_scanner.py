@@ -1,0 +1,453 @@
+"""Phase 1 tests: SQLite schema and read-only multi-drive inventory scanner.
+
+Every fixture is a synthetic tree under ``.runtime/test-tmp``.  No test scans a live
+drive, opens a secret file, or mutates a real user file.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import tempfile
+import unittest
+from collections.abc import Callable
+from pathlib import Path
+
+import triage_guardrails as guardrails
+import triage_scanner as scanner
+import triage_schema as schema
+from tests.helpers import DUPLICATE_PAYLOAD, synthetic_drives
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CONFIG_PATH = REPO_ROOT / "config" / "triage.config.json"
+FIXTURE_PARENT = REPO_ROOT / ".runtime" / "test-tmp"
+
+PROTECTED_NAMES = {".env", ".git", ".ssh", "AppData", "Windows", "known_hosts", "session.tmp"}
+
+
+def resolver_for(volumes: dict[str, str]) -> Callable[[str], scanner.VolumeIdentity]:
+    """Build a fake volume resolver mapping root prefixes to serial numbers."""
+
+    entries = [
+        (os.path.normcase(os.path.abspath(root)), os.path.abspath(root), serial)
+        for root, serial in volumes.items()
+    ]
+
+    def resolve(path: str) -> scanner.VolumeIdentity:
+        absolute = os.path.abspath(os.fspath(path))
+        normalized = os.path.normcase(absolute)
+        for root_norm, root_abs, serial in entries:
+            if normalized == root_norm or normalized.startswith(root_norm + os.sep):
+                return scanner.VolumeIdentity(
+                    root=root_abs, serial=serial, label=f"Mock {serial}"
+                )
+        return scanner.VolumeIdentity(root=absolute, serial=None, label=None)
+
+    return resolve
+
+
+class DatabaseTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        FIXTURE_PARENT.mkdir(parents=True, exist_ok=True)
+        self._temp = tempfile.TemporaryDirectory(
+            prefix="triage-db-", dir=FIXTURE_PARENT
+        )
+        self.addCleanup(self._temp.cleanup)
+        self.db_path = Path(self._temp.name) / "triage.sqlite3"
+        self.connection = schema.connect_database(self.db_path)
+        self.addCleanup(self.connection.close)
+
+    def fixture_scanner(self, fixtures, **kwargs) -> scanner.InventoryScanner:
+        volumes = {
+            str(drive): f"FAKE-{letter}" for letter, drive in fixtures.drives.items()
+        }
+        return scanner.InventoryScanner(
+            self.connection,
+            volume_resolver=resolver_for(volumes),
+            **kwargs,
+        )
+
+    def scan_all(self, fixtures, **kwargs) -> scanner.ScanStats:
+        inventory = self.fixture_scanner(fixtures, **kwargs)
+        return inventory.scan(
+            [fixtures.c_mock, fixtures.d_mock, fixtures.e_mock]
+        )
+
+    def rows(self, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
+        return self.connection.execute(sql, params).fetchall()
+
+    def file_row(self, filename: str) -> sqlite3.Row:
+        row = self.connection.execute(
+            "SELECT * FROM files WHERE filename = ?", (filename,)
+        ).fetchone()
+        self.assertIsNotNone(row, f"missing inventory row for {filename}")
+        return row
+
+
+class SchemaTests(DatabaseTestCase):
+    def test_wal_foreign_keys_and_version(self) -> None:
+        journal_mode = self.connection.execute("PRAGMA journal_mode").fetchone()[0]
+        self.assertEqual(str(journal_mode).lower(), "wal")
+        self.assertEqual(
+            self.connection.execute("PRAGMA foreign_keys").fetchone()[0], 1
+        )
+        self.assertEqual(schema.schema_version(self.connection), 1)
+        schema.verify_schema(self.connection)
+
+    def test_schema_is_idempotent_and_complete(self) -> None:
+        schema.initialize_schema(self.connection)
+        schema.initialize_schema(self.connection)
+
+        tables = {
+            row["name"]
+            for row in self.rows("SELECT name FROM sqlite_master WHERE type = 'table'")
+        }
+        self.assertTrue({"schema_meta", "scan_runs", "files"} <= tables)
+
+        columns = {
+            row["name"] for row in self.rows("PRAGMA table_info('files')")
+        }
+        expected = {
+            "file_id",
+            "drive_serial",
+            "drive_label",
+            "rel_path",
+            "abs_path",
+            "parent_dir",
+            "filename",
+            "ext",
+            "size_bytes",
+            "mtime_utc",
+            "ctime_utc",
+            "inode_id",
+            "nlink",
+            "is_reparse",
+            "partial_hash",
+            "full_hash",
+            "scan_run_id",
+            "status",
+        }
+        self.assertEqual(columns, expected)
+
+        indexes = {
+            row["name"] for row in self.rows("PRAGMA index_list('files')")
+        }
+        for required in (
+            "idx_files_size_bytes",
+            "idx_files_partial_hash",
+            "idx_files_full_hash",
+            "idx_files_parent_dir",
+            "idx_files_status",
+            "ux_files_volume_rel_path",
+        ):
+            self.assertIn(required, indexes)
+
+    def test_foreign_key_and_status_constraints_are_enforced(self) -> None:
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.connection.execute(
+                "INSERT INTO files (rel_path, abs_path, parent_dir, filename, ext, "
+                "size_bytes, mtime_utc, ctime_utc, scan_run_id) "
+                "VALUES ('a', 'C:\\a', 'C:\\', 'a', '', 1, 'now', 'now', 999)"
+            )
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.connection.execute(
+                "INSERT INTO scan_runs (started_at, status) VALUES ('now', 'bogus')"
+            )
+
+
+class ScannerInventoryTests(DatabaseTestCase):
+    def test_scans_files_across_all_mock_drives(self) -> None:
+        with synthetic_drives() as fixtures:
+            stats = self.scan_all(fixtures)
+
+            self.assertEqual(stats.status, "completed")
+            self.assertEqual(stats.files_scanned, 14)
+            self.assertEqual(stats.inserted, 14)
+            self.assertEqual(stats.updated, 0)
+            self.assertEqual(stats.unchanged, 0)
+            self.assertEqual(stats.errors, 0)
+
+            filenames = [row["filename"] for row in self.rows("SELECT filename FROM files")]
+            for expected in (
+                "README.md",
+                "main.py",
+                "requirements.txt",
+                "duplicate.bin",
+                "Copy of IMG_0001.jpg",
+                "package.json",
+                "index.js",
+                "python.exe",
+                "app.js",
+                "empty.txt",
+                "stale-notes.txt",
+            ):
+                self.assertIn(expected, filenames)
+
+            for forbidden in PROTECTED_NAMES:
+                self.assertNotIn(forbidden, filenames)
+            self.assertNotIn("cmd.exe", filenames)
+
+            # The junction points at the active project; its README must appear once.
+            self.assertEqual(filenames.count("README.md"), 1)
+            self.assertGreaterEqual(stats.skipped_protected, 5)
+            if fixtures.junction is not None:
+                self.assertGreaterEqual(stats.skipped_reparse, 1)
+
+    def test_records_volume_serial_label_and_relative_path(self) -> None:
+        with synthetic_drives() as fixtures:
+            self.scan_all(fixtures)
+            row = self.file_row("README.md")
+
+            self.assertEqual(row["drive_serial"], "FAKE-C")
+            self.assertEqual(row["drive_label"], "Mock FAKE-C")
+            self.assertEqual(
+                Path(row["rel_path"]).parts,
+                ("Users", "Me", "Documents", "active-project", "README.md"),
+            )
+            self.assertEqual(row["status"], "active")
+            self.assertEqual(row["is_reparse"], 0)
+            self.assertTrue(row["abs_path"].endswith("README.md"))
+
+    def test_scan_run_is_completed_and_aggregates_match(self) -> None:
+        with synthetic_drives() as fixtures:
+            stats = self.scan_all(fixtures)
+            run = self.connection.execute(
+                "SELECT * FROM scan_runs WHERE run_id = ?", (stats.run_id,)
+            ).fetchone()
+
+            self.assertIsNotNone(run)
+            self.assertEqual(run["status"], "completed")
+            self.assertIsNotNone(run["finished_at"])
+            self.assertEqual(run["files_scanned"], stats.files_scanned)
+            self.assertEqual(run["bytes_scanned"], stats.bytes_scanned)
+
+            roots = json.loads(run["roots_json"])
+            self.assertEqual(len(roots), 3)
+            self.assertEqual(
+                {entry["drive_serial"] for entry in roots},
+                {"FAKE-C", "FAKE-D", "FAKE-E"},
+            )
+            for entry in roots:
+                self.assertTrue(Path(entry["path"]).is_dir())
+                self.assertTrue(entry["volume_root"])
+
+    def test_zero_byte_file_uses_zero_size_and_null_hashes(self) -> None:
+        with synthetic_drives() as fixtures:
+            self.scan_all(fixtures)
+            row = self.file_row("empty.txt")
+
+            self.assertEqual(row["size_bytes"], 0)
+            self.assertEqual(row["ext"], ".txt")
+            self.assertIsNone(row["partial_hash"])
+            self.assertIsNone(row["full_hash"])
+            self.assertEqual(row["status"], "active")
+
+    def test_protected_scan_root_is_never_walked(self) -> None:
+        with synthetic_drives() as fixtures:
+            inventory = self.fixture_scanner(fixtures)
+            stats = inventory.scan([fixtures.c_mock / ".git"])
+
+            self.assertEqual(stats.skipped_roots, 1)
+            self.assertEqual(stats.files_scanned, 0)
+            self.assertEqual(self.rows("SELECT * FROM files"), [])
+
+    def test_empty_history_is_not_marked_missing_outside_roots(self) -> None:
+        with synthetic_drives() as fixtures:
+            self.scan_all(fixtures)
+            # Rescanning a single root must leave the other drives' rows active.
+            inventory = self.fixture_scanner(fixtures)
+            stats = inventory.scan([fixtures.e_mock])
+
+            self.assertEqual(stats.missing_marked, 0)
+            statuses = {
+                row["status"] for row in self.rows("SELECT status FROM files")
+            }
+            self.assertEqual(statuses, {"active"})
+
+
+class HardlinkTests(DatabaseTestCase):
+    def test_hardlinks_share_inode_and_bytes_are_counted_once(self) -> None:
+        with synthetic_drives() as fixtures:
+            source = fixtures.c_mock / "Users" / "Me" / "Downloads" / "duplicate.bin"
+            link = fixtures.c_mock / "Users" / "Me" / "Documents" / "hardlink-copy.bin"
+            try:
+                os.link(source, link)
+            except OSError as exc:
+                self.skipTest(f"host cannot create hardlinks: {exc}")
+
+            inventory = self.fixture_scanner(fixtures)
+            stats = inventory.scan([fixtures.c_mock])
+
+            duplicates = self.rows(
+                "SELECT * FROM files WHERE filename IN "
+                "('duplicate.bin', 'hardlink-copy.bin')"
+            )
+            self.assertEqual(len(duplicates), 2)
+            inodes = {row["inode_id"] for row in duplicates}
+            self.assertEqual(len(inodes), 1)
+            self.assertIsNotNone(next(iter(inodes)))
+            for row in duplicates:
+                self.assertGreaterEqual(row["nlink"], 2)
+
+            self.assertEqual(stats.hardlink_paths, 1)
+            self.assertEqual(stats.hardlink_bytes, len(DUPLICATE_PAYLOAD))
+
+            unique_bytes = 0
+            counted: set[str] = set()
+            for row in self.rows("SELECT inode_id, size_bytes FROM files"):
+                key = row["inode_id"]
+                if key is None or key not in counted:
+                    unique_bytes += row["size_bytes"]
+                    if key is not None:
+                        counted.add(key)
+            self.assertEqual(stats.bytes_scanned, unique_bytes)
+
+
+class IncrementalRescanTests(DatabaseTestCase):
+    def test_unchanged_rescan_writes_no_file_rows(self) -> None:
+        with synthetic_drives() as fixtures:
+            inventory = self.fixture_scanner(fixtures)
+            roots = [fixtures.c_mock, fixtures.d_mock, fixtures.e_mock]
+            first = inventory.scan(roots)
+
+            self.connection.execute(
+                "UPDATE files SET partial_hash = 'deadbeef' WHERE filename = 'README.md'"
+            )
+            self.connection.commit()
+
+            second = inventory.scan(roots)
+            self.assertGreater(second.run_id, first.run_id)
+            self.assertEqual(second.inserted, 0)
+            self.assertEqual(second.updated, 0)
+            self.assertEqual(second.unchanged, first.files_scanned)
+            self.assertEqual(second.missing_marked, 0)
+
+            self.assertEqual(
+                self.rows("SELECT COUNT(*) AS n FROM files")[0]["n"],
+                first.files_scanned,
+            )
+            readme = self.file_row("README.md")
+            self.assertEqual(readme["partial_hash"], "deadbeef")
+            self.assertEqual(readme["scan_run_id"], first.run_id)
+
+    def test_changed_file_updates_row_and_invalidates_hashes(self) -> None:
+        with synthetic_drives() as fixtures:
+            inventory = self.fixture_scanner(fixtures)
+            roots = [fixtures.c_mock, fixtures.d_mock, fixtures.e_mock]
+            first = inventory.scan(roots)
+
+            self.connection.execute(
+                "UPDATE files SET partial_hash = 'deadbeef', full_hash = 'cafebabe' "
+                "WHERE filename = 'stale-notes.txt'"
+            )
+            self.connection.commit()
+
+            fixtures.stale_file.write_text("old notes\nappended\n", encoding="utf-8", newline="\n")
+            future = fixtures.stale_file.stat().st_mtime + 120
+            os.utime(fixtures.stale_file, (future, future))
+
+            second = inventory.scan(roots)
+            self.assertEqual(second.updated, 1)
+            self.assertEqual(second.unchanged, first.files_scanned - 1)
+
+            row = self.file_row("stale-notes.txt")
+            self.assertEqual(row["size_bytes"], fixtures.stale_file.stat().st_size)
+            self.assertEqual(row["scan_run_id"], second.run_id)
+            self.assertIsNone(row["partial_hash"])
+            self.assertIsNone(row["full_hash"])
+
+    def test_deleted_file_becomes_missing_and_reappears_active(self) -> None:
+        with synthetic_drives() as fixtures:
+            inventory = self.fixture_scanner(fixtures)
+            roots = [fixtures.c_mock, fixtures.d_mock, fixtures.e_mock]
+            first = inventory.scan(roots)
+
+            main_py = fixtures.c_mock / "Users" / "Me" / "Documents" / "active-project" / "main.py"
+            original = main_py.read_bytes()
+            main_py.unlink()
+
+            second = inventory.scan(roots)
+            self.assertEqual(second.missing_marked, 1)
+            self.assertEqual(second.inserted, 0)
+            self.assertEqual(self.file_row("main.py")["status"], "missing")
+
+            main_py.write_bytes(original)
+            third = inventory.scan(roots)
+            self.assertEqual(third.updated, 1)
+            self.assertEqual(third.missing_marked, 0)
+            row = self.file_row("main.py")
+            self.assertEqual(row["status"], "active")
+            self.assertEqual(row["scan_run_id"], third.run_id)
+            self.assertEqual(first.files_scanned, third.files_scanned)
+
+    def test_new_file_is_inserted(self) -> None:
+        with synthetic_drives() as fixtures:
+            inventory = self.fixture_scanner(fixtures)
+            roots = [fixtures.c_mock, fixtures.d_mock, fixtures.e_mock]
+            first = inventory.scan(roots)
+
+            new_file = fixtures.c_mock / "Users" / "Me" / "Documents" / "brand-new.txt"
+            new_file.write_text("new fixture note\n", encoding="utf-8")
+
+            second = inventory.scan(roots)
+            self.assertEqual(second.inserted, 1)
+            self.assertEqual(second.updated, 0)
+            self.assertEqual(second.unchanged, first.files_scanned)
+            row = self.file_row("brand-new.txt")
+            self.assertEqual(row["status"], "active")
+            self.assertEqual(row["drive_serial"], "FAKE-C")
+
+    def test_volume_serial_keeps_identity_after_drive_rename(self) -> None:
+        with synthetic_drives() as fixtures:
+            first = self.fixture_scanner(fixtures).scan([fixtures.d_mock])
+            self.assertEqual(first.inserted, 3)
+
+            renamed = fixtures.d_mock.with_name("D_mock_remounted")
+            fixtures.d_mock.rename(renamed)
+            inventory = scanner.InventoryScanner(
+                self.connection,
+                volume_resolver=resolver_for({str(renamed): "FAKE-D"}),
+            )
+            second = inventory.scan([renamed])
+
+            self.assertEqual(second.inserted, 0)
+            self.assertEqual(second.updated, 3)
+            self.assertEqual(second.unchanged, 0)
+            rows = self.rows("SELECT * FROM files")
+            self.assertEqual(len(rows), 3)
+            for row in rows:
+                self.assertEqual(row["drive_serial"], "FAKE-D")
+                self.assertTrue(Path(row["abs_path"]).is_relative_to(renamed))
+
+
+class ConfigAndVolumeTests(DatabaseTestCase):
+    def test_settings_load_through_infisical_validating_loader(self) -> None:
+        config = guardrails.load_config(CONFIG_PATH)
+        settings = scanner.load_scan_settings(CONFIG_PATH)
+
+        self.assertEqual(config["secrets"]["provider"], "infisical")
+        self.assertTrue(config["secrets"]["forbid_dotenv"])
+        self.assertEqual(settings.roots, ())
+        self.assertIn("C", settings.exclude_drive_letters)
+        self.assertTrue(settings.count_hardlinks_once)
+        self.assertEqual(settings.database_path, ".runtime/triage.sqlite3")
+
+    def test_configured_scan_refuses_to_guess_a_volume(self) -> None:
+        with self.assertRaises(ValueError):
+            scanner.scan_configured(CONFIG_PATH)
+        self.assertEqual(
+            self.rows("SELECT COUNT(*) AS n FROM scan_runs")[0]["n"], 0
+        )
+
+    @unittest.skipUnless(os.name == "nt", "Windows volume API")
+    def test_windows_volume_serial_resolution(self) -> None:
+        identity = scanner.resolve_volume(REPO_ROOT)
+        drive, _ = os.path.splitdrive(str(REPO_ROOT))
+        self.assertEqual(identity.root.upper(), f"{drive}\\".upper())
+        if identity.serial is not None:
+            self.assertRegex(identity.serial, r"^[0-9A-F]{8}$")
+
+
+if __name__ == "__main__":
+    unittest.main()

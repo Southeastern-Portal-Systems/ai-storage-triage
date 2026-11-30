@@ -1,0 +1,169 @@
+"""Idempotent SQLite store for the AI storage triage inventory.
+
+Phase 1 persists exactly one row per observed directory entry (``files``) plus one
+row per inventory pass (``scan_runs``).  Hash columns are deliberately left ``NULL``
+until Phase 2 computes them: per the project contract, ``NULL`` means "not computed
+or unknown", while ``0`` means a verified zero-byte value.
+
+The connection helper enables WAL journaling and foreign-key enforcement on every
+connection.  DDL is additive and idempotent so the module can be called from tests,
+the future CLI, and long-lived tools without special-casing.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+
+SCHEMA_VERSION = 1
+MEMORY_DATABASE = ":memory:"
+
+FILE_STATUSES: tuple[str, ...] = ("active", "quarantined", "restored", "missing")
+SCAN_RUN_STATUSES: tuple[str, ...] = ("running", "completed", "failed", "aborted")
+
+_UTC_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
+
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS schema_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS scan_runs (
+    run_id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at    TEXT    NOT NULL,
+    finished_at   TEXT,
+    roots_json    TEXT    NOT NULL DEFAULT '[]',
+    files_scanned INTEGER NOT NULL DEFAULT 0 CHECK (files_scanned >= 0),
+    bytes_scanned INTEGER NOT NULL DEFAULT 0 CHECK (bytes_scanned >= 0),
+    status        TEXT    NOT NULL DEFAULT 'running'
+        CHECK (status IN ('running', 'completed', 'failed', 'aborted'))
+);
+
+CREATE TABLE IF NOT EXISTS files (
+    file_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    drive_serial TEXT,
+    drive_label  TEXT,
+    rel_path     TEXT    NOT NULL COLLATE NOCASE,
+    abs_path     TEXT    NOT NULL COLLATE NOCASE UNIQUE,
+    parent_dir   TEXT    NOT NULL COLLATE NOCASE,
+    filename     TEXT    NOT NULL,
+    ext          TEXT    NOT NULL DEFAULT '',
+    size_bytes   INTEGER NOT NULL CHECK (size_bytes >= 0),
+    mtime_utc    TEXT    NOT NULL,
+    ctime_utc    TEXT    NOT NULL,
+    inode_id     TEXT,
+    nlink        INTEGER NOT NULL DEFAULT 1 CHECK (nlink >= 1),
+    is_reparse   INTEGER NOT NULL DEFAULT 0 CHECK (is_reparse IN (0, 1)),
+    partial_hash TEXT,
+    full_hash    TEXT,
+    scan_run_id  INTEGER NOT NULL REFERENCES scan_runs(run_id) ON DELETE RESTRICT,
+    status       TEXT    NOT NULL DEFAULT 'active'
+        CHECK (status IN ('active', 'quarantined', 'restored', 'missing'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_files_size_bytes   ON files(size_bytes);
+CREATE INDEX IF NOT EXISTS idx_files_partial_hash ON files(partial_hash);
+CREATE INDEX IF NOT EXISTS idx_files_full_hash    ON files(full_hash);
+CREATE INDEX IF NOT EXISTS idx_files_parent_dir   ON files(parent_dir);
+CREATE INDEX IF NOT EXISTS idx_files_status       ON files(status);
+CREATE INDEX IF NOT EXISTS idx_files_inode        ON files(inode_id);
+CREATE INDEX IF NOT EXISTS idx_files_scan_run     ON files(scan_run_id);
+
+-- A volume serial survives drive-letter changes; rel_path is relative to the
+-- volume root, so (serial, rel_path) is the durable file identity for rescans.
+CREATE UNIQUE INDEX IF NOT EXISTS ux_files_volume_rel_path
+    ON files(drive_serial, rel_path)
+    WHERE drive_serial IS NOT NULL;
+"""
+
+
+class SchemaError(RuntimeError):
+    """Raised when the on-disk database does not match the expected schema."""
+
+
+def utc_now_iso() -> str:
+    """Return the current UTC time as a sortable ISO-8601 string."""
+
+    return datetime.now(timezone.utc).strftime(_UTC_FORMAT)
+
+
+def to_utc_iso(timestamp: float | int | None) -> str | None:
+    """Convert a POSIX timestamp to an ISO-8601 UTC string (``None`` stays ``None``)."""
+
+    if timestamp is None:
+        return None
+    return datetime.fromtimestamp(float(timestamp), timezone.utc).strftime(_UTC_FORMAT)
+
+
+def _is_memory(db_path: str | Path) -> bool:
+    text = str(db_path)
+    return text == MEMORY_DATABASE or text.startswith("file::memory:")
+
+
+def connect_database(
+    db_path: str | Path = MEMORY_DATABASE,
+    *,
+    timeout: float = 30.0,
+    initialize: bool = True,
+) -> sqlite3.Connection:
+    """Open (and by default initialize) a triage SQLite database.
+
+    WAL mode and foreign-key enforcement are enabled per connection.  The parent
+    directory is created for file-backed databases; the OS temp directory is not
+    used implicitly.
+    """
+
+    if not _is_memory(db_path):
+        Path(db_path).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
+
+    connection = sqlite3.connect(str(db_path), timeout=timeout)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA busy_timeout = 5000")
+    connection.execute("PRAGMA foreign_keys = ON")
+    connection.execute("PRAGMA journal_mode = WAL")
+    connection.execute("PRAGMA synchronous = NORMAL")
+    if initialize:
+        initialize_schema(connection)
+    return connection
+
+
+def initialize_schema(connection: sqlite3.Connection) -> None:
+    """Create tables/indexes if absent.  Safe to call repeatedly."""
+
+    connection.executescript(_SCHEMA_SQL)
+    connection.execute(
+        "INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('schema_version', ?)",
+        (str(SCHEMA_VERSION),),
+    )
+    connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+    connection.commit()
+
+
+def schema_version(connection: sqlite3.Connection) -> int:
+    """Return the recorded schema version, or ``0`` for an uninitialized database."""
+
+    row = connection.execute(
+        "SELECT value FROM schema_meta WHERE key = 'schema_version'"
+    ).fetchone()
+    return int(row["value"]) if row is not None else 0
+
+
+def verify_schema(connection: sqlite3.Connection) -> None:
+    """Fail loudly if required tables or the expected schema version are missing."""
+
+    tables = {
+        row["name"]
+        for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        )
+    }
+    missing = {"schema_meta", "scan_runs", "files"} - tables
+    if missing:
+        raise SchemaError(f"database is missing required tables: {sorted(missing)}")
+    recorded = schema_version(connection)
+    if recorded != SCHEMA_VERSION:
+        raise SchemaError(
+            f"unexpected schema version {recorded}; expected {SCHEMA_VERSION}"
+        )

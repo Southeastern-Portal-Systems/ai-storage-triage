@@ -7,8 +7,8 @@ It inventories local and external volumes, finds duplicates and stale clutter, a
 local/API LLM for schema-validated verdicts, and can move approved items into a
 per-drive `_QUARANTINE\<batch_id>\` folder with a reversible SQLite manifest.
 
-Status: **Phase 0 only** (scaffold, guardrails, config, synthetic fixtures). No scanner,
-LLM client, or executor exists yet.
+Status: **Phase 1 complete** (scaffold, guardrails, config, fixtures, SQLite inventory
+schema, read-only multi-drive scanner). No dedupe, LLM client, or executor exists yet.
 
 Canonical roadmap: `docs/handoffs/ai-storage-triage-phased-roadmap-2026-11-25.md`
 (in the parent `C:\AI-Portals` docs tree).
@@ -75,10 +75,15 @@ No `.bak`, `.orig`, or scratch files in the repo.
 
   ```powershell
   py -m unittest tests.test_guardrails -v
+  py -m unittest tests.test_scanner -v
   git diff --check
   ```
 
 - Phase 0 verification must prove protected paths, secret paths, junctions, and
   redaction behave correctly; only then commit
   `chore(init): scaffold storage triage repo and safety fixtures`.
+- Phase 1 verification must prove WAL/foreign keys, protected-path pruning,
+  zero-byte NULL hashes, hardlink inode sharing/single byte counting, and
+  zero-write incremental rescans; only then commit
+  `feat(scanner): add read-only multi-drive inventory and SQLite store`.
 - Do not push, tag, or create remotes without explicit operator approval.
