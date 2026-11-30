@@ -1,0 +1,112 @@
+{
+  "schema_version": 1,
+  "secrets": {
+    "provider": "infisical",
+    "project": "ai-storage-triage",
+    "environment": "dev",
+    "path": "/",
+    "required_keys": [
+      "TRIAGE_LLM_API_KEY"
+    ],
+    "forbid_dotenv": true
+  },
+  "llm": {
+    "base_url_env": "TRIAGE_LLM_BASE_URL",
+    "api_key_secret_ref": {
+      "infisical_path": "/ai-storage-triage",
+      "key": "TRIAGE_LLM_API_KEY"
+    },
+    "model": "llama3.1:8b",
+    "timeout_seconds": 60,
+    "max_requests_per_run": 200,
+    "max_tokens_per_run": 200000,
+    "temperature": 0.0,
+    "quarantine_min_confidence": 0.9,
+    "review_below_confidence": 0.6
+  },
+  "scan": {
+    "roots": [],
+    "exclude_drive_letters": [
+      "C"
+    ],
+    "stale_days": 365,
+    "follow_reparse_points": false,
+    "count_hardlinks_once": true
+  },
+  "drive_priority": [
+    {
+      "pattern": "D:\\Archive",
+      "rank": 10
+    },
+    {
+      "pattern": "C:\\Users",
+      "rank": 20
+    },
+    {
+      "pattern": "E:\\Old_Backup",
+      "rank": 90
+    }
+  ],
+  "deny_list": {
+    "immutable": true,
+    "components": [
+      "$Recycle.Bin",
+      "System Volume Information",
+      "AppData",
+      ".git",
+      ".ssh"
+    ],
+    "root_directories": [
+      "Windows",
+      "Program Files",
+      "Program Files (x86)",
+      "ProgramData",
+      "Recovery",
+      "PerfLogs"
+    ],
+    "cloud_sync_roots": [
+      "OneDrive",
+      "Dropbox",
+      "Google Drive",
+      "iCloud Drive"
+    ],
+    "secret_files": [
+      ".env",
+      ".env.*",
+      "id_rsa",
+      "id_ed25519",
+      "*.pem",
+      "*.key",
+      "*.pfx",
+      "*.p12"
+    ]
+  },
+  "quarantine": {
+    "folder_name": "_QUARANTINE",
+    "dry_run_default": true,
+    "purge_requires_confirmation": true,
+    "purge_after_days": 30
+  },
+  "dossier": {
+    "max_snippet_bytes": 512,
+    "redaction_marker": "[REDACTED]",
+    "safe_extensions": [
+      ".md",
+      ".txt",
+      ".json",
+      ".toml",
+      ".yaml",
+      ".yml",
+      ".py",
+      ".js",
+      ".bat",
+      ".sh",
+      ".log"
+    ]
+  },
+  "artifacts": {
+    "runtime_dir": ".runtime",
+    "database": ".runtime/triage.sqlite3",
+    "logs": ".runtime/logs"
+  }
+}
