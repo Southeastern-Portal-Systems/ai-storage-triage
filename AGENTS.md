@@ -7,10 +7,11 @@ It inventories local and external volumes, finds duplicates and stale clutter, a
 local/API LLM for schema-validated verdicts, and can move approved items into a
 per-drive `_QUARANTINE\<batch_id>\` folder with a reversible SQLite manifest.
 
-Status: **Phase 2 complete** (scaffold, guardrails, config, fixtures, SQLite inventory
+Status: **Phase 3 complete** (scaffold, guardrails, config, fixtures, SQLite inventory
 schema, read-only multi-drive scanner, deterministic size/partial/full duplicate
-grouping, canonical archive and ephemeral-cache rules). No LLM client or executor
-exists yet.
+grouping, canonical archive and ephemeral-cache rules, secret-safe folder/file dossier
+builder with bounded redacted snippets and token-bounded batches). No LLM client or
+executor exists yet.
 
 Canonical roadmap: `docs/handoffs/ai-storage-triage-phased-roadmap-2026-11-25.md`
 (in the parent `C:\AI-Portals` docs tree).
@@ -79,6 +80,7 @@ No `.bak`, `.orig`, or scratch files in the repo.
   py -m unittest tests.test_guardrails -v
   py -m unittest tests.test_scanner -v
   py -m unittest tests.test_dedupe tests.test_rules -v
+  py -m unittest tests.test_dossier -v
   git diff --check
   ```
 
@@ -93,4 +95,8 @@ No `.bak`, `.orig`, or scratch files in the repo.
   gate full hashes, cross-drive duplicates follow `drive_priority`, every inode is
   counted once, and ambiguous or stale items stay `unassigned`; only then commit
   `feat(dedupe): add multi-stage hashing and canonical path rules`.
+- Phase 3 verification must prove a large `node_modules` tree collapses to one folder
+  dossier with sibling markers, snippets stay within 512 bytes and are redacted,
+  `.env` files are never opened, and batches stay within item/token bounds; only then
+  commit `feat(dossier): build redacted metadata and context bundles for LLM`.
 - Do not push, tag, or create remotes without explicit operator approval.

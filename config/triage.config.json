@@ -106,7 +106,12 @@
       ".bat",
       ".sh",
       ".log"
-    ]
+    ],
+    "max_items_per_batch": 15,
+    "max_tokens_per_batch": 4000,
+    "max_snippets_per_folder": 2,
+    "max_group_copies": 10,
+    "max_top_extensions": 8
   },
   "artifacts": {
     "runtime_dir": ".runtime",
