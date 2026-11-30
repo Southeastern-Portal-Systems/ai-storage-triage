@@ -7,12 +7,14 @@ It inventories local and external volumes, finds duplicates and stale clutter, a
 local/API LLM for schema-validated verdicts, and can move approved items into a
 per-drive `_QUARANTINE\<batch_id>\` folder with a reversible SQLite manifest.
 
-Status: **Phase 4 complete** (scaffold, guardrails, config, fixtures, SQLite inventory
+Status: **Phase 5 complete** (scaffold, guardrails, config, fixtures, SQLite inventory
 schema, read-only multi-drive scanner, deterministic size/partial/full duplicate
 grouping, canonical archive and ephemeral-cache rules, secret-safe folder/file dossier
-builder with bounded redacted snippets and token-bounded batches, and a schema-enforced
+builder with bounded redacted snippets and token-bounded batches, a schema-enforced
 OpenAI-compatible LLM triage client with fail-closed verdicts, request/token budgets,
-and resumable `llm_batches`). No file mover/executor or review console exists yet.
+and resumable `llm_batches`, plus an atomic `_QUARANTINE` executor with same-volume
+renames, verified cross-volume fallback, auditable `quarantine_actions`, one-command
+rollback, and an approval-gated purge. No review console exists yet.
 
 Canonical roadmap: `docs/handoffs/ai-storage-triage-phased-roadmap-2026-11-25.md`
 (in the parent `C:\AI-Portals` docs tree).
@@ -83,6 +85,7 @@ No `.bak`, `.orig`, or scratch files in the repo.
   py -m unittest tests.test_dedupe tests.test_rules -v
   py -m unittest tests.test_dossier -v
   py -m unittest tests.test_llm -v
+  py -m unittest tests.test_executor -v
   git diff --check
   ```
 
@@ -106,4 +109,11 @@ No `.bak`, `.orig`, or scratch files in the repo.
   hash, 429/5xx use exponential backoff, and credentials never appear in logs or
   SQLite rows; only then commit
   `feat(llm): add schema-enforced semantic file triage engine`.
+- Phase 5 verification must prove `execute_quarantine` defaults to `dry_run=True`,
+  confidence `< 0.90` stays untouched, forged protected-path decisions become
+  `blocked_by_guardrail` before any metadata call, same-volume moves use
+  `os.replace`, cross-volume fallback verifies size and SHA-256 before removing the
+  source, rollback restores exact paths without overwriting, and purge deletes
+  nothing without both `confirm=True` and `dry_run=False`; only then commit
+  `feat(quarantine): add atomic quarantine mover and rollback engine`.
 - Do not push, tag, or create remotes without explicit operator approval.

@@ -5,7 +5,8 @@ row per inventory pass (``scan_runs``).  Phase 2 adds two purely additive tables
 ``duplicate_groups`` (materialized exact-duplicate sets) and ``triage_decisions``
 (deterministic rule verdicts, later LLM/operator verdicts).  Phase 4 adds
 ``llm_batches``, which records one row per prompt fingerprint so budget-capped runs
-resume without re-sending completed work.  Hash columns are
+resume without re-sending completed work.  Phase 5 adds ``quarantine_actions``, the
+reversible audit trail for every file moved into ``_QUARANTINE``.  Hash columns are
 deliberately left ``NULL`` until Phase 2 computes them: per the project contract,
 ``NULL`` means "not computed or unknown", while ``0`` means a verified zero-byte
 value.
@@ -152,6 +153,44 @@ CREATE TABLE IF NOT EXISTS llm_batches (
 
 CREATE INDEX IF NOT EXISTS idx_llm_batches_status
     ON llm_batches(status, created_at);
+
+-- Phase 5 additive table.  Every successful quarantine move records both paths so
+-- rollback is a pure filesystem operation with no path reconstruction guesswork.
+-- ``status`` is the action lifecycle: quarantined -> restored | purged, with
+-- ``missing`` used when an operator moved/deleted a file outside the engine.
+-- A file can have at most one live quarantine action at a time.
+CREATE TABLE IF NOT EXISTS quarantine_actions (
+    action_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id       TEXT    NOT NULL,
+    file_id        INTEGER
+        REFERENCES files(file_id) ON DELETE SET NULL,
+    original_path  TEXT    NOT NULL COLLATE NOCASE,
+    quarantine_path TEXT   NOT NULL COLLATE NOCASE,
+    size_bytes     INTEGER NOT NULL CHECK (size_bytes >= 0),
+    decision_source TEXT   NOT NULL
+        CHECK (decision_source IN ('rule', 'llm', 'operator')),
+    confidence     REAL    NOT NULL
+        CHECK (confidence >= 0.0 AND confidence <= 1.0),
+    reason         TEXT    NOT NULL DEFAULT '',
+    status         TEXT    NOT NULL DEFAULT 'quarantined'
+        CHECK (status IN ('quarantined', 'restored', 'missing', 'purged')),
+    moved_at       TEXT    NOT NULL,
+    restored_at    TEXT,
+    purged_at      TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_quarantine_actions_batch
+    ON quarantine_actions(batch_id, status);
+CREATE INDEX IF NOT EXISTS idx_quarantine_actions_file
+    ON quarantine_actions(file_id);
+CREATE INDEX IF NOT EXISTS idx_quarantine_actions_moved
+    ON quarantine_actions(status, moved_at);
+
+-- Only one *live* quarantine action may exist per original path.  Restored and
+-- purged rows stay in the audit trail without blocking a later re-quarantine.
+CREATE UNIQUE INDEX IF NOT EXISTS ux_quarantine_actions_live_path
+    ON quarantine_actions(original_path)
+    WHERE status = 'quarantined';
 """
 
 
@@ -256,6 +295,7 @@ def verify_schema(connection: sqlite3.Connection) -> None:
         "duplicate_groups",
         "triage_decisions",
         "llm_batches",
+        "quarantine_actions",
     } - tables
     if missing:
         raise SchemaError(f"database is missing required tables: {sorted(missing)}")

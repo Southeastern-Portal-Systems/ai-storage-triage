@@ -1,12 +1,13 @@
 # AI Storage Hygiene & Semantic Triage Engine
 
-Windows-first, multi-drive storage triage project. **Phase 4 complete**: safety
+Windows-first, multi-drive storage triage project. **Phase 5 complete**: safety
 guardrails, an Infisical-first config schema, synthetic multi-drive fixtures, the
 WAL-mode SQLite inventory store, a read-only multi-drive scanner, deterministic
 duplicate grouping plus canonical/ephemeral rules, a secret-safe dossier builder with
-folder rollups and bounded redacted snippets, and a schema-enforced OpenAI-compatible
-LLM triage client with fail-closed verdicts, budgets, and resumable batches. There is
-no file mover or review console yet.
+folder rollups and bounded redacted snippets, a schema-enforced OpenAI-compatible LLM
+triage client with fail-closed verdicts, budgets, and resumable batches, and an atomic
+`_QUARANTINE` executor with auditable rollback and an approval-gated purge. There is
+no review console yet.
 
 Canonical roadmap: `docs/handoffs/ai-storage-triage-phased-roadmap-2026-11-25.md`
 (parent `C:\AI-Portals` docs tree).
@@ -14,7 +15,9 @@ Canonical roadmap: `docs/handoffs/ai-storage-triage-phased-roadmap-2026-11-25.md
 ## Safety invariants
 
 - No permanent deletion in automated code; quarantine-only moves with rollback.
-- Dry-run is the default; `--apply` is required for any future move.
+- Dry-run is the default; `--apply` is required for any move, restore, or purge.
+- Quarantine purge is the sole deletion path and also requires `--confirm`, an aged
+  cooling-off period, and a `_QUARANTINE` path re-check.
 - Hard deny-list for OS directories, `.git`, `.ssh`, `AppData`, browser profiles,
   cloud-sync roots, and secret-bearing files.
 - Reparse points (junctions/symlinks) are detected with `os.lstat` and never followed.
@@ -32,6 +35,8 @@ triage_dedupe.py           size/partial/full SHA-256 staging and duplicate_group
 triage_rules.py            canonical archive priority and ephemeral-cache rules
 triage_dossier.py          folder rollups, safe 512-byte snippets, bounded batches
 triage_llm.py              OpenAI-compatible client, strict verdict schema, budgets
+triage_executor.py         confidence gate, atomic quarantine move, rollback, purge
+triage_cli.py              scan, analyze, triage, execute, rollback, purge, batches
 config/triage.config.json  thresholds, drive priority, deny-list, Infisical refs
 tests/helpers.py           synthetic C_mock / D_mock / E_mock fixture builder
 tests/test_guardrails.py   Phase 0 guardrail tests
@@ -40,6 +45,7 @@ tests/test_dedupe.py       Phase 2 hashing and duplicate-group tests
 tests/test_rules.py        Phase 2 canonical/ephemeral/ambiguity rule tests
 tests/test_dossier.py      Phase 3 rollup, redaction, and batching tests
 tests/test_llm.py          Phase 4 verdict schema, budget, retry, and secret tests
+tests/test_executor.py     Phase 5 confidence, guardrail, move, rollback, purge tests
 ```
 
 ## Inventory store
@@ -99,10 +105,34 @@ consecutive-failure circuit breaker stops a dead endpoint. The API key is read f
 an Infisical-injected environment variable, held in a redactor, and never written to
 SQLite or logs; `llm_batches.endpoint` stores only `scheme://host[:port]`.
 
+## Quarantine executor
+
+`triage_executor.py` is the only module that moves user files. `execute_quarantine()`
+defaults to `dry_run=True`, selects only pending `quarantine` decisions with
+`confidence >= 0.90`, and re-checks the deny-list, reparse points, and cloud
+placeholders immediately before touching a path. Same-volume moves use `os.replace`
+(no copy); cross-volume moves copy to a sibling, verify size and SHA-256, rename into
+place, and only then remove the source. Relative paths are preserved under
+`<drive>:\_QUARANTINE\<batch_id>\...`, and every move is recorded in
+`quarantine_actions`.
+
+`rollback_batch()` and `rollback_path()` restore exact original paths, recreate parent
+directories, refuse to overwrite an existing file, and mark both the action and file
+row as restored. `purge_quarantine()` is the only deletion path: it requires
+`confirm=True` **and** `dry_run=False`, an aged cooling-off period, and a
+`_QUARANTINE` path re-check.
+
+```powershell
+py triage_cli.py execute                       # dry run, zero writes
+py triage_cli.py execute --apply
+py triage_cli.py rollback --batch <id> --apply
+py triage_cli.py purge-quarantine --batch <id> --older-than-days 30 --confirm --apply
+```
+
 ## Verify
 
 ```powershell
-py -m unittest tests.test_guardrails tests.test_scanner tests.test_dedupe tests.test_rules tests.test_dossier tests.test_llm -v
+py -m unittest tests.test_guardrails tests.test_scanner tests.test_dedupe tests.test_rules tests.test_dossier tests.test_llm tests.test_executor -v
 git diff --check
 ```
 
