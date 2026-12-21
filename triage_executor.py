@@ -358,7 +358,6 @@ def _atomic_move(source: str, destination: str) -> str:
 
     if os.path.lexists(destination):
         raise FileExistsError(f"destination already exists: {destination}")
-    os.makedirs(os.path.dirname(destination), exist_ok=True)
 
     if _same_device(source, os.path.dirname(destination)):
         try:
@@ -466,24 +465,27 @@ def _evaluate_source(
     original: str,
     *,
     extra_deny: Iterable[str | os.PathLike[str]] | None,
+    policy: guardrails.GuardrailPolicy | None,
 ) -> tuple[str, str]:
-    """Return ``(status, reason)`` for the pre-move guardrail re-check."""
+    """Return ``(status, reason)`` for the pre-move shared guardrail check."""
 
-    blocked, reason = guardrails.is_protected_path(original, extra_deny=extra_deny)
-    if blocked:
-        return "blocked", reason
-    if guardrails.is_reparse_point(original):
-        return "blocked", "reparse point (junction/symlink); target not followed"
-    if guardrails.is_cloud_placeholder(original):
-        return "blocked", "cloud placeholder; content not recalled"
-
-    try:
-        info = os.lstat(original)
-    except FileNotFoundError:
-        return "skipped", "source file is missing"
-    except OSError as error:
-        return "skipped", guardrails.redact_text(str(error))
-    if not stat.S_ISREG(info.st_mode):
+    result = guardrails.check_guarded_path(
+        original,
+        extra_deny=extra_deny,
+        policy=policy,
+        allow_missing=False,
+    )
+    if not result.safe:
+        if result.reason == "path does not exist":
+            return "skipped", "source file is missing"
+        if result.reason in (
+            "path ancestor is not a directory",
+            "anchor is not a directory",
+            "anchor path does not exist",
+        ):
+            return "skipped", result.reason
+        return "blocked", result.reason
+    if result.info is None or not stat.S_ISREG(result.info.st_mode):
         return "skipped", "source is not a regular file"
     return "ok", ""
 
@@ -497,6 +499,7 @@ def execute_quarantine(
     drive_root: str | os.PathLike[str] | None = None,
     quarantine_root: str | os.PathLike[str] | None = None,
     extra_deny: Iterable[str | os.PathLike[str]] | None = None,
+    policy: guardrails.GuardrailPolicy | None = None,
     limit: int | None = None,
     now: datetime | None = None,
 ) -> QuarantineResult:
@@ -550,7 +553,9 @@ def execute_quarantine(
 
         # Guardrails run before *any* filesystem metadata call so a forged
         # protected-path row is rejected without even stat-ing the path.
-        state, reason = _evaluate_source(original, extra_deny=extra_deny)
+        state, reason = _evaluate_source(
+            original, extra_deny=extra_deny, policy=policy
+        )
         if state == "ok":
             try:
                 size = int(os.lstat(original).st_size)
@@ -651,10 +656,14 @@ def execute_quarantine(
                 _block_decision(connection, int(row["decision_id"]), now_iso)
             continue
 
-        dest_blocked, dest_reason = guardrails.is_protected_path(
-            destination, extra_deny=extra_deny
+        dest_result = guardrails.check_guarded_path(
+            destination,
+            anchor=root,
+            extra_deny=extra_deny,
+            policy=policy,
+            allow_missing=True,
         )
-        if dest_blocked:
+        if not dest_result.safe:
             items.append(
                 QuarantineItem(
                     file_id=file_id,
@@ -662,7 +671,9 @@ def execute_quarantine(
                     quarantine_path=destination,
                     size_bytes=size,
                     status="blocked",
-                    reason=f"quarantine destination blocked: {dest_reason}",
+                    reason=(
+                        "quarantine destination blocked: " + dest_result.reason
+                    ),
                 )
             )
             if not dry_run:
@@ -712,6 +723,52 @@ def execute_quarantine(
                     reason="dry run; no files were moved",
                 )
             )
+            continue
+
+        created = guardrails.create_guarded_directory(
+            os.path.dirname(destination),
+            anchor=root,
+            extra_deny=extra_deny,
+            policy=policy,
+        )
+        if not created.safe:
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=original,
+                    quarantine_path=destination,
+                    size_bytes=size,
+                    status="blocked",
+                    reason=f"quarantine destination blocked: {created.reason}",
+                )
+            )
+            if not dry_run:
+                _block_decision(connection, int(row["decision_id"]), now_iso)
+            continue
+        post_create = guardrails.check_guarded_path(
+            destination,
+            anchor=root,
+            extra_deny=extra_deny,
+            policy=policy,
+            allow_missing=True,
+        )
+        if not post_create.safe or post_create.exists:
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=original,
+                    quarantine_path=destination,
+                    size_bytes=size,
+                    status="blocked",
+                    reason=(
+                        "quarantine destination already exists"
+                        if post_create.safe
+                        else "quarantine destination blocked: " + post_create.reason
+                    ),
+                )
+            )
+            if not dry_run:
+                _block_decision(connection, int(row["decision_id"]), now_iso)
             continue
 
         try:
@@ -788,6 +845,7 @@ def _rollback_rows(
     *,
     dry_run: bool,
     extra_deny: Iterable[str | os.PathLike[str]] | None,
+    policy: guardrails.GuardrailPolicy | None,
     now_iso: str,
 ) -> QuarantineResult:
     items: list[QuarantineItem] = []
@@ -802,7 +860,7 @@ def _rollback_rows(
         try:
             guardrails.validate_path_form(raw_destination)
             guardrails.validate_path_form(raw_source)
-            _structure_root, qroot, _batch_root = _quarantine_path_structure(
+            structure_root, qroot, _batch_root = _quarantine_path_structure(
                 raw_source, row["batch_id"]
             )
         except (TypeError, ValueError) as error:
@@ -822,19 +880,33 @@ def _rollback_rows(
         source = _absolute(raw_source)
         destination = _absolute(raw_destination)
 
-        if guardrails.is_reparse_point(source):
-            items.append(
-                QuarantineItem(
-                    file_id=file_id,
-                    original_path=destination,
-                    quarantine_path=source,
-                    size_bytes=int(row["size_bytes"] or 0),
-                    status="blocked",
-                    reason="quarantined path is a reparse point; target not followed",
+        source_result = guardrails.check_guarded_path(
+            source,
+            anchor=structure_root,
+            extra_deny=extra_deny,
+            policy=policy,
+            allow_missing=False,
+        )
+        if not source_result.safe:
+            if source_result.reason == "path does not exist":
+                items.append(
+                    QuarantineItem(
+                        file_id=file_id,
+                        original_path=destination,
+                        quarantine_path=source,
+                        size_bytes=int(row["size_bytes"] or 0),
+                        status="missing",
+                        reason="quarantined file is no longer present",
+                    )
                 )
-            )
-            continue
-        if guardrails.is_cloud_placeholder(source):
+                if not dry_run:
+                    with connection:
+                        connection.execute(
+                            "UPDATE quarantine_actions SET status = 'missing' "
+                            "WHERE action_id = ?",
+                            (action_id,),
+                        )
+                continue
             items.append(
                 QuarantineItem(
                     file_id=file_id,
@@ -842,15 +914,18 @@ def _rollback_rows(
                     quarantine_path=source,
                     size_bytes=int(row["size_bytes"] or 0),
                     status="blocked",
-                    reason="quarantined path is a cloud placeholder",
+                    reason=f"quarantined path blocked: {source_result.reason}",
                 )
             )
             continue
 
-        dest_blocked, dest_reason = guardrails.is_protected_path(
-            destination, extra_deny=extra_deny
+        dest_result = guardrails.check_guarded_path(
+            destination,
+            extra_deny=extra_deny,
+            policy=policy,
+            allow_missing=True,
         )
-        if dest_blocked:
+        if not dest_result.safe:
             items.append(
                 QuarantineItem(
                     file_id=file_id,
@@ -858,7 +933,7 @@ def _rollback_rows(
                     quarantine_path=source,
                     size_bytes=int(row["size_bytes"] or 0),
                     status="blocked",
-                    reason=f"original location now blocked: {dest_reason}",
+                    reason=f"original location now blocked: {dest_result.reason}",
                 )
             )
             continue
@@ -905,6 +980,46 @@ def _rollback_rows(
                     size_bytes=int(row["size_bytes"] or 0),
                     status="planned",
                     reason="dry run; no files were restored",
+                )
+            )
+            continue
+
+        created = guardrails.create_guarded_directory(
+            os.path.dirname(destination),
+            extra_deny=extra_deny,
+            policy=policy,
+        )
+        if not created.safe:
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=destination,
+                    quarantine_path=source,
+                    size_bytes=int(row["size_bytes"] or 0),
+                    status="blocked",
+                    reason=f"original location blocked: {created.reason}",
+                )
+            )
+            continue
+        post_create = guardrails.check_guarded_path(
+            destination,
+            extra_deny=extra_deny,
+            policy=policy,
+            allow_missing=True,
+        )
+        if not post_create.safe or post_create.exists:
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=destination,
+                    quarantine_path=source,
+                    size_bytes=int(row["size_bytes"] or 0),
+                    status="blocked",
+                    reason=(
+                        "original path already exists; refusing to overwrite"
+                        if post_create.safe
+                        else f"original location now blocked: {post_create.reason}"
+                    ),
                 )
             )
             continue
@@ -964,6 +1079,7 @@ def rollback_batch(
     *,
     dry_run: bool = True,
     extra_deny: Iterable[str | os.PathLike[str]] | None = None,
+    policy: guardrails.GuardrailPolicy | None = None,
     now: datetime | None = None,
 ) -> QuarantineResult:
     """Restore every live quarantined action in ``batch_id`` to its original path."""
@@ -979,7 +1095,12 @@ def rollback_batch(
         (validated_batch,),
     ).fetchall()
     return _rollback_rows(
-        connection, rows, dry_run=dry_run, extra_deny=extra_deny, now_iso=now_iso
+        connection,
+        rows,
+        dry_run=dry_run,
+        extra_deny=extra_deny,
+        policy=policy,
+        now_iso=now_iso,
     )
 
 
@@ -989,6 +1110,7 @@ def rollback_path(
     *,
     dry_run: bool = True,
     extra_deny: Iterable[str | os.PathLike[str]] | None = None,
+    policy: guardrails.GuardrailPolicy | None = None,
     now: datetime | None = None,
 ) -> QuarantineResult:
     """Restore one file by its exact original path."""
@@ -1004,7 +1126,12 @@ def rollback_path(
         (absolute,),
     ).fetchall()
     return _rollback_rows(
-        connection, rows, dry_run=dry_run, extra_deny=extra_deny, now_iso=now_iso
+        connection,
+        rows,
+        dry_run=dry_run,
+        extra_deny=extra_deny,
+        policy=policy,
+        now_iso=now_iso,
     )
 
 
@@ -1021,6 +1148,7 @@ def purge_quarantine(
     confirm: bool = False,
     dry_run: bool = True,
     extra_deny: Iterable[str | os.PathLike[str]] | None = None,
+    policy: guardrails.GuardrailPolicy | None = None,
     now: datetime | None = None,
 ) -> QuarantineResult:
     """Permanently delete aged quarantine files after explicit operator approval.
@@ -1073,7 +1201,7 @@ def purge_quarantine(
             guardrails.validate_path_form(raw_original)
             original = _absolute(raw_original)
             guardrails.validate_path_form(raw_source)
-            _structure_root, qroot, _batch_root = _quarantine_path_structure(
+            structure_root, qroot, _batch_root = _quarantine_path_structure(
                 raw_source, row["batch_id"]
             )
         except (TypeError, ValueError) as error:
@@ -1092,20 +1220,33 @@ def purge_quarantine(
             continue
         source = _absolute(raw_source)
 
-        blocked, reason = guardrails.is_protected_path(source, extra_deny=extra_deny)
-        if blocked:
-            items.append(
-                QuarantineItem(
-                    file_id=file_id,
-                    original_path=original,
-                    quarantine_path=source,
-                    size_bytes=size,
-                    status="blocked",
-                    reason=reason,
+        source_result = guardrails.check_guarded_path(
+            source,
+            anchor=structure_root,
+            extra_deny=extra_deny,
+            policy=policy,
+            allow_missing=False,
+        )
+        if not source_result.safe:
+            if source_result.reason == "path does not exist":
+                items.append(
+                    QuarantineItem(
+                        file_id=file_id,
+                        original_path=original,
+                        quarantine_path=source,
+                        size_bytes=size,
+                        status="missing",
+                        reason="quarantined file is no longer present",
+                    )
                 )
-            )
-            continue
-        if guardrails.is_reparse_point(source):
+                if approved:
+                    with connection:
+                        connection.execute(
+                            "UPDATE quarantine_actions SET status = 'missing' "
+                            "WHERE action_id = ?",
+                            (action_id,),
+                        )
+                continue
             items.append(
                 QuarantineItem(
                     file_id=file_id,
@@ -1113,19 +1254,9 @@ def purge_quarantine(
                     quarantine_path=source,
                     size_bytes=size,
                     status="blocked",
-                    reason="quarantined path is a reparse point; target not followed",
-                )
-            )
-            continue
-        if guardrails.is_cloud_placeholder(source):
-            items.append(
-                QuarantineItem(
-                    file_id=file_id,
-                    original_path=original,
-                    quarantine_path=source,
-                    size_bytes=size,
-                    status="blocked",
-                    reason="quarantined path is a cloud placeholder",
+                    reason=(
+                        "quarantined path blocked: " + source_result.reason
+                    ),
                 )
             )
             continue

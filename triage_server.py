@@ -599,6 +599,7 @@ def override_decision(
     payload: Mapping[str, Any],
     *,
     rules_path: Path | None = None,
+    policy: guardrails.GuardrailPolicy | None = None,
 ) -> dict[str, Any]:
     """Apply an operator verdict without weakening the executor's guardrails."""
 
@@ -631,13 +632,13 @@ def override_decision(
 
     abs_path = str(row["abs_path"])
     if verdict == "quarantine":
-        blocked, reason = guardrails.is_protected_path(abs_path)
-        if blocked:
-            raise ApiError(409, "blocked_by_guardrail", reason)
-        if guardrails.is_reparse_point(abs_path):
-            raise ApiError(409, "blocked_by_guardrail", "reparse point; target not followed")
-        if guardrails.is_cloud_placeholder(abs_path):
-            raise ApiError(409, "blocked_by_guardrail", "cloud placeholder")
+        guard_result = guardrails.check_guarded_path(
+            abs_path,
+            policy=policy,
+            allow_missing=True,
+        )
+        if not guard_result.safe:
+            raise ApiError(409, "blocked_by_guardrail", guard_result.reason)
 
     rule_prefix: str | None = None
     if save_rule:
@@ -769,16 +770,26 @@ def _rollback_options(payload: Mapping[str, Any]) -> tuple[bool, bool]:
 
 
 def rollback_batch(
-    connection: sqlite3.Connection, batch_id: str, payload: Mapping[str, Any]
+    connection: sqlite3.Connection,
+    batch_id: str,
+    payload: Mapping[str, Any],
+    *,
+    policy: guardrails.GuardrailPolicy | None = None,
 ) -> dict[str, Any]:
     validated_batch = _validated_batch_id(batch_id)
     dry_run, _confirm = _rollback_options(payload)
-    result = executor.rollback_batch(connection, validated_batch, dry_run=dry_run)
+    result = executor.rollback_batch(
+        connection, validated_batch, dry_run=dry_run, policy=policy
+    )
     return {"dry_run": dry_run, "result": result.as_dict()}
 
 
 def rollback_action(
-    connection: sqlite3.Connection, action_id: int, payload: Mapping[str, Any]
+    connection: sqlite3.Connection,
+    action_id: int,
+    payload: Mapping[str, Any],
+    *,
+    policy: guardrails.GuardrailPolicy | None = None,
 ) -> dict[str, Any]:
     dry_run, _confirm = _rollback_options(payload)
     row = connection.execute(
@@ -788,7 +799,7 @@ def rollback_action(
     if row is None:
         raise ApiError(404, "not_found", "live quarantine action does not exist")
     result = executor.rollback_path(
-        connection, str(row["original_path"]), dry_run=dry_run
+        connection, str(row["original_path"]), dry_run=dry_run, policy=policy
     )
     return {
         "dry_run": dry_run,
@@ -816,11 +827,13 @@ class TriageHTTPServer(ThreadingHTTPServer):
         db_path: str | Path,
         static_dir: str | Path,
         rules_path: str | Path | None,
+        policy: guardrails.GuardrailPolicy | None = None,
     ) -> None:
         super().__init__(address, handler)
         self.db_path = str(db_path)
         self.static_dir = Path(static_dir).resolve()
         self.rules_path = Path(rules_path) if rules_path is not None else None
+        self.policy = policy
 
 
 class TriageRequestHandler(BaseHTTPRequestHandler):
@@ -981,6 +994,7 @@ class TriageRequestHandler(BaseHTTPRequestHandler):
                     int(match.group(1)),
                     payload,
                     rules_path=self.server.rules_path,
+                    policy=self.server.policy,
                 )
             self._send_json(200, response)
             return
@@ -989,14 +1003,24 @@ class TriageRequestHandler(BaseHTTPRequestHandler):
         if match:
             batch_id = _validated_batch_id(match.group(1))
             with open_database(self.server.db_path) as connection:
-                response = rollback_batch(connection, batch_id, payload)
+                response = rollback_batch(
+                    connection,
+                    batch_id,
+                    payload,
+                    policy=self.server.policy,
+                )
             self._send_json(200, response)
             return
 
         match = _ACTION_ROLLBACK_RE.fullmatch(path)
         if match:
             with open_database(self.server.db_path) as connection:
-                response = rollback_action(connection, int(match.group(1)), payload)
+                response = rollback_action(
+                    connection,
+                    int(match.group(1)),
+                    payload,
+                    policy=self.server.policy,
+                )
             self._send_json(200, response)
             return
 
@@ -1080,6 +1104,7 @@ def create_server(
     host: str = DEFAULT_HOST,
     static_dir: str | Path | None = None,
     rules_path: str | Path | None = None,
+    policy: guardrails.GuardrailPolicy | None = None,
 ) -> TriageHTTPServer:
     """Create a verified loopback-only console server.
 
@@ -1115,6 +1140,7 @@ def create_server(
         db_path=database,
         static_dir=frontend,
         rules_path=rules_path,
+        policy=policy,
     )
     if server.server_address[0] != DEFAULT_HOST:
         server.server_close()
@@ -1122,17 +1148,20 @@ def create_server(
     return server
 
 
-def _resolve_database(args: argparse.Namespace) -> Path:
-    if args.db:
-        return Path(args.db).expanduser().resolve()
-
+def _load_config(args: argparse.Namespace) -> dict[str, Any]:
     config_name = Path(args.config).name.casefold()
     if config_name == ".env" or config_name.startswith(".env."):
         raise ValueError(
             "refusing to read a .env file; pass config/triage.config.json and "
             "inject secrets with Infisical"
         )
-    config = guardrails.load_config(args.config)
+    return guardrails.load_config(args.config)
+
+
+def _resolve_database(args: argparse.Namespace, config: Mapping[str, Any]) -> Path:
+    if args.db:
+        return Path(args.db).expanduser().resolve()
+
     artifacts = config.get("artifacts")
     if not isinstance(artifacts, dict) or not isinstance(artifacts.get("database"), str):
         raise ValueError("config.artifacts.database is required when --db is omitted")
@@ -1182,7 +1211,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(list(argv) if argv is not None else None)
     try:
-        database = _resolve_database(args)
+        config = _load_config(args)
+        database = _resolve_database(args, config)
+        policy = guardrails.policy_from_config(config)
         rules_path = (
             Path(args.rules).expanduser()
             if args.rules
@@ -1193,6 +1224,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             port=args.port,
             static_dir=args.frontend,
             rules_path=rules_path,
+            policy=policy,
         )
     except (guardrails.ConfigError, FileNotFoundError, ValueError, OSError) as error:
         print(f"error: {guardrails.redact_text(str(error))}", file=sys.stderr)

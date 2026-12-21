@@ -251,6 +251,7 @@ def _run_execute(args: argparse.Namespace, config: dict[str, Any]) -> int:
     if args.batch_id is not None:
         executor.validate_batch_id(args.batch_id)
     executor.validate_quarantine_root(args.drive_root, args.quarantine_root)
+    policy = guardrails.policy_from_config(config)
     connection = schema.connect_database(_resolve_db(args, config))
     try:
         result = executor.execute_quarantine(
@@ -260,6 +261,7 @@ def _run_execute(args: argparse.Namespace, config: dict[str, Any]) -> int:
             batch_id=args.batch_id,
             drive_root=args.drive_root,
             quarantine_root=args.quarantine_root,
+            policy=policy,
             limit=args.limit,
         )
     finally:
@@ -271,15 +273,16 @@ def _run_execute(args: argparse.Namespace, config: dict[str, Any]) -> int:
 def _run_rollback(args: argparse.Namespace, config: dict[str, Any]) -> int:
     if args.batch is not None:
         executor.validate_batch_id(args.batch)
+    policy = guardrails.policy_from_config(config)
     connection = schema.connect_database(_resolve_db(args, config))
     try:
         if args.batch is not None:
             result = executor.rollback_batch(
-                connection, args.batch, dry_run=bool(args.dry_run)
+                connection, args.batch, dry_run=bool(args.dry_run), policy=policy
             )
         else:
             result = executor.rollback_path(
-                connection, args.path, dry_run=bool(args.dry_run)
+                connection, args.path, dry_run=bool(args.dry_run), policy=policy
             )
     finally:
         connection.close()
@@ -298,6 +301,7 @@ def _run_purge(args: argparse.Namespace, config: dict[str, Any]) -> int:
         )
     if args.batch is not None:
         executor.validate_batch_id(args.batch)
+    policy = guardrails.policy_from_config(config)
     connection = schema.connect_database(_resolve_db(args, config))
     try:
         result = executor.purge_quarantine(
@@ -306,6 +310,7 @@ def _run_purge(args: argparse.Namespace, config: dict[str, Any]) -> int:
             older_than_days=float(days),
             confirm=bool(args.confirm),
             dry_run=bool(args.dry_run),
+            policy=policy,
         )
     finally:
         connection.close()

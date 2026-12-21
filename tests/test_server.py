@@ -20,14 +20,17 @@ from typing import Any
 import triage_dedupe as dedupe
 import triage_dossier as dossier
 import triage_executor as executor
+import triage_guardrails as guardrails
 import triage_llm as llm
 import triage_rules as rules
 import triage_scanner as scanner
 import triage_schema as schema
 import triage_server as server
 from tests.helpers import (
+    create_junction,
     insert_file_row,
     insert_scan_run,
+    remove_junction,
     synthetic_drives,
 )
 
@@ -194,12 +197,15 @@ class ServerTestCase(unittest.TestCase):
         self.connection.commit()
         return action_id
 
-    def start_server(self) -> None:
+    def start_server(
+        self, *, policy: guardrails.GuardrailPolicy | None = None
+    ) -> None:
         self.server = server.create_server(
             self.db_path,
             port=0,
             static_dir=FRONTEND,
             rules_path=self.root / "operator_rules.jsonl",
+            policy=policy,
         )
         self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
         thread = threading.Thread(
@@ -534,6 +540,152 @@ class ServerTestCase(unittest.TestCase):
         )
         self.assertEqual(status, 400)
         self.assertEqual(payload["error"], "invalid_verdict")
+
+    def test_override_guard_uses_shared_contract_and_custom_policy(self) -> None:
+        target = self.root / "OverrideTarget"
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "linked.txt").write_bytes(b"linked")
+        junction = create_junction(self.drive / "LinkedLoose", target)
+        if junction is None:
+            self.skipTest("host could not create a junction")
+        self.addCleanup(remove_junction, junction)
+
+        linked_id = self.add_file_row(str(junction / "linked.txt"))
+        linked_decision = self.add_decision(linked_id, verdict="review")
+        custom_id, custom_path = self.add_file(
+            "kept.txt", parent="CustomKeep", content=b"kept"
+        )
+        custom_decision = self.add_decision(custom_id, verdict="review")
+        floor_id = self.add_file_row(str(self.drive / "Windows" / "win.ini"))
+        floor_decision = self.add_decision(floor_id, verdict="review")
+
+        config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        config["scan"]["extra_deny"] = [str(self.drive / "CustomKeep")]
+        policy = guardrails.policy_from_config(config)
+        self.start_server(policy=policy)
+
+        for decision_id in (linked_decision, custom_decision, floor_decision):
+            with self.subTest(decision_id=decision_id):
+                status, _headers, payload = self.json_call(
+                    "POST",
+                    f"/api/decisions/{decision_id}/override",
+                    {"verdict": "quarantine"},
+                )
+                self.assertEqual(status, 409)
+                self.assertEqual(payload["error"], "blocked_by_guardrail")
+                row = self.connection.execute(
+                    "SELECT verdict, decision_source, status FROM triage_decisions "
+                    "WHERE decision_id = ?",
+                    (decision_id,),
+                ).fetchone()
+                self.assertEqual(row["verdict"], "review")
+                self.assertEqual(row["decision_source"], "llm")
+                self.assertEqual(row["status"], "pending")
+        self.assertTrue(custom_path.exists())
+
+    def test_rollback_endpoints_use_shared_contract_and_policy(self) -> None:
+        batch_source = (
+            self.drive
+            / "_QUARANTINE"
+            / "batch-server-policy"
+            / "Archive"
+            / "kept.bin"
+        )
+        batch_source.parent.mkdir(parents=True, exist_ok=True)
+        batch_source.write_bytes(b"quarantined batch")
+        batch_original = self.drive / "CustomKeep" / "kept.bin"
+        self.add_quarantine_action(
+            file_id=None,
+            original_path=str(batch_original),
+            quarantine_path=str(batch_source),
+            size_bytes=len(b"quarantined batch"),
+            batch_id="batch-server-policy",
+        )
+
+        action_source = (
+            self.drive
+            / "_QUARANTINE"
+            / "batch-server-action"
+            / "Archive"
+            / "restore.bin"
+        )
+        action_source.parent.mkdir(parents=True, exist_ok=True)
+        action_source.write_bytes(b"quarantined action")
+        outside = self.root / "ServerRestoreTarget"
+        outside.mkdir(parents=True, exist_ok=True)
+        junction = create_junction(self.drive / "LinkedRestore", outside)
+        if junction is None:
+            self.skipTest("host could not create a junction")
+        self.addCleanup(remove_junction, junction)
+        action_original = junction / "restore.bin"
+        action_id = self.add_quarantine_action(
+            file_id=None,
+            original_path=str(action_original),
+            quarantine_path=str(action_source),
+            size_bytes=len(b"quarantined action"),
+            batch_id="batch-server-action",
+        )
+        policy = guardrails.GuardrailPolicy(
+            extra_deny=(str(self.drive / "CustomKeep"),)
+        )
+        self.start_server(policy=policy)
+
+        status, _headers, payload = self.json_call(
+            "POST",
+            "/api/quarantine/batches/batch-server-policy/rollback",
+            {"dry_run": False, "confirm": True},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["result"]["counts"]["blocked"], 1)
+        self.assertEqual(payload["result"]["counts"]["restored"], 0)
+        self.assertTrue(batch_source.exists())
+        self.assertFalse(batch_original.exists())
+        self.assertFalse((self.drive / "CustomKeep").exists())
+
+        status, _headers, payload = self.json_call(
+            "POST",
+            f"/api/quarantine/actions/{action_id}/rollback",
+            {"dry_run": False, "confirm": True},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["result"]["counts"]["blocked"], 1)
+        self.assertEqual(payload["result"]["counts"]["restored"], 0)
+        self.assertTrue(action_source.exists())
+        self.assertFalse((outside / "restore.bin").exists())
+
+    def test_rollback_endpoint_blocks_quarantine_source_ancestor_junction(
+        self,
+    ) -> None:
+        outside = self.root / "ServerQuarantineOutside"
+        outside.mkdir(parents=True, exist_ok=True)
+        payload = outside / "aged.bin"
+        payload.write_bytes(b"quarantined")
+        batch_root = self.drive / "_QUARANTINE" / "batch-server-source-link"
+        batch_root.mkdir(parents=True, exist_ok=True)
+        junction = create_junction(batch_root / "Archive", outside)
+        if junction is None:
+            self.skipTest("host could not create a junction")
+        self.addCleanup(remove_junction, junction)
+        original = self.drive / "Archive" / "aged.bin"
+        self.add_quarantine_action(
+            file_id=None,
+            original_path=str(original),
+            quarantine_path=str(junction / "aged.bin"),
+            size_bytes=len(b"quarantined"),
+            batch_id="batch-server-source-link",
+        )
+        self.start_server()
+
+        status, _headers, response = self.json_call(
+            "POST",
+            "/api/quarantine/batches/batch-server-source-link/rollback",
+            {"dry_run": False, "confirm": True},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(response["result"]["counts"]["blocked"], 1)
+        self.assertEqual(response["result"]["counts"]["restored"], 0)
+        self.assertTrue(payload.exists())
+        self.assertFalse(original.exists())
 
     def test_cross_origin_and_content_type_are_rejected(self) -> None:
         file_id, _path = self.add_file("origin.txt", content=b"origin")

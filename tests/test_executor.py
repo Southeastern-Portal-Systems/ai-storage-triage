@@ -20,8 +20,14 @@ from unittest import mock
 
 import triage_cli as cli
 import triage_executor as executor
+import triage_guardrails as guardrails
 import triage_schema as schema
-from tests.helpers import insert_file_row, insert_scan_run
+from tests.helpers import (
+    create_junction,
+    insert_file_row,
+    insert_scan_run,
+    remove_junction,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURE_PARENT = REPO_ROOT / ".runtime" / "test-tmp"
@@ -338,6 +344,291 @@ class ExecutorTestCase(unittest.TestCase):
         )
         self.assertEqual(destination_result.blocked, 1)
         self.assertEqual(destination_result.restored, 0)
+        self.assertTrue(source.exists())
+        row = self.connection.execute(
+            "SELECT status FROM quarantine_actions WHERE action_id = ?", (action_id,)
+        ).fetchone()
+        self.assertEqual(row["status"], "quarantined")
+
+    def test_ancestor_junction_blocks_execute_source(self) -> None:
+        target = self.root / "JunctionSourceTarget"
+        target.mkdir(parents=True, exist_ok=True)
+        payload = target / "victim.bin"
+        payload.write_bytes(b"victim payload")
+        junction = create_junction(self.drive / "LinkedArchive", target)
+        if junction is None:
+            self.skipTest("host could not create a junction")
+        self.addCleanup(remove_junction, junction)
+        file_id = self.add_decision(junction / "victim.bin")
+
+        result = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-source-junction",
+            now=NOW,
+        )
+        self.assertEqual(result.blocked, 1)
+        self.assertEqual(result.moved, 0)
+        self.assertTrue(payload.exists())
+        self.assertEqual(self.decision(file_id)["status"], "blocked_by_guardrail")
+        self.assertEqual(self.actions(), [])
+        self.assertFalse((self.drive / "_QUARANTINE").exists())
+
+    def test_destination_parent_junction_blocks_execute(self) -> None:
+        source = self.write("Archive/linked-dest.bin", b"payload")
+        outside = self.root / "OutsideQuarantine"
+        outside.mkdir(parents=True, exist_ok=True)
+        batch_root = self.drive / "_QUARANTINE" / "batch-dest-junction"
+        batch_root.mkdir(parents=True, exist_ok=True)
+        junction = create_junction(batch_root / "Archive", outside)
+        if junction is None:
+            self.skipTest("host could not create a junction")
+        self.addCleanup(remove_junction, junction)
+        file_id = self.add_decision(source)
+
+        result = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-dest-junction",
+            now=NOW,
+        )
+        self.assertEqual(result.blocked, 1)
+        self.assertEqual(result.moved, 0)
+        self.assertTrue(source.exists())
+        self.assertFalse((outside / "linked-dest.bin").exists())
+        self.assertEqual(self.decision(file_id)["status"], "blocked_by_guardrail")
+        self.assertEqual(self.actions(), [])
+
+    def test_custom_policy_from_config_blocks_paths_and_keeps_floor(self) -> None:
+        config = guardrails.load_config(REPO_ROOT / "config" / "triage.config.json")
+        config["scan"]["extra_deny"] = [str(self.drive / "CustomKeep")]
+        policy = guardrails.policy_from_config(config)
+        kept = self.write("CustomKeep/kept.bin", b"kept")
+        kept_id = self.add_decision(kept)
+        floor = self.write("Windows/floor.bin", b"floor")
+        floor_id = self.add_decision(floor)
+
+        result = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-config-policy",
+            policy=policy,
+            now=NOW,
+        )
+        self.assertEqual(result.blocked, 2)
+        self.assertEqual(result.moved, 0)
+        self.assertTrue(kept.exists())
+        self.assertTrue(floor.exists())
+        self.assertEqual(self.decision(kept_id)["status"], "blocked_by_guardrail")
+        self.assertEqual(self.decision(floor_id)["status"], "blocked_by_guardrail")
+        self.assertEqual(self.actions(), [])
+        self.assertFalse((self.drive / "_QUARANTINE").exists())
+
+    def test_custom_policy_prefix_blocks_execute_destination_before_creation(
+        self,
+    ) -> None:
+        source = self.write("Archive/custom-dest.bin", b"payload")
+        file_id = self.add_decision(source)
+        policy = guardrails.GuardrailPolicy(
+            extra_deny=(str(self.drive / "_QUARANTINE"),)
+        )
+
+        result = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-policy-dest",
+            policy=policy,
+            now=NOW,
+        )
+        self.assertEqual(result.blocked, 1)
+        self.assertEqual(result.moved, 0)
+        self.assertTrue(source.exists())
+        self.assertFalse((self.drive / "_QUARANTINE").exists())
+        self.assertEqual(self.decision(file_id)["status"], "blocked_by_guardrail")
+        self.assertEqual(self.actions(), [])
+
+    def test_rollback_blocks_source_ancestor_junction(self) -> None:
+        outside = self.root / "OutsideRollbackSource"
+        outside.mkdir(parents=True, exist_ok=True)
+        payload = outside / "restore.bin"
+        payload.write_bytes(b"quarantined")
+        batch_root = self.drive / "_QUARANTINE" / "batch-rb-source-junction"
+        batch_root.mkdir(parents=True, exist_ok=True)
+        junction = create_junction(batch_root / "Archive", outside)
+        if junction is None:
+            self.skipTest("host could not create a junction")
+        self.addCleanup(remove_junction, junction)
+        original = self.drive / "Archive" / "restore.bin"
+        action_id = self.add_action(
+            batch_id="batch-rb-source-junction",
+            original_path=str(original),
+            quarantine_path=str(junction / "restore.bin"),
+            size_bytes=len(b"quarantined"),
+        )
+
+        result = executor.rollback_batch(
+            self.connection,
+            "batch-rb-source-junction",
+            dry_run=False,
+            now=NOW,
+        )
+        self.assertEqual(result.blocked, 1)
+        self.assertEqual(result.restored, 0)
+        self.assertTrue(payload.exists())
+        self.assertFalse(original.exists())
+        row = self.connection.execute(
+            "SELECT status FROM quarantine_actions WHERE action_id = ?", (action_id,)
+        ).fetchone()
+        self.assertEqual(row["status"], "quarantined")
+
+    def test_rollback_blocks_destination_parent_junction(self) -> None:
+        source = (
+            self.drive
+            / "_QUARANTINE"
+            / "batch-rb-dest-link"
+            / "Archive"
+            / "restore.bin"
+        )
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(b"quarantined")
+        outside = self.root / "OutsideRestore"
+        outside.mkdir(parents=True, exist_ok=True)
+        junction = create_junction(self.drive / "LinkedRestore", outside)
+        if junction is None:
+            self.skipTest("host could not create a junction")
+        self.addCleanup(remove_junction, junction)
+        original = junction / "restore.bin"
+        action_id = self.add_action(
+            batch_id="batch-rb-dest-link",
+            original_path=str(original),
+            quarantine_path=str(source),
+            size_bytes=len(b"quarantined"),
+        )
+
+        result = executor.rollback_batch(
+            self.connection, "batch-rb-dest-link", dry_run=False, now=NOW
+        )
+        self.assertEqual(result.blocked, 1)
+        self.assertEqual(result.restored, 0)
+        self.assertTrue(source.exists())
+        self.assertFalse((outside / "restore.bin").exists())
+        row = self.connection.execute(
+            "SELECT status FROM quarantine_actions WHERE action_id = ?", (action_id,)
+        ).fetchone()
+        self.assertEqual(row["status"], "quarantined")
+
+    def test_custom_policy_prefix_blocks_rollback_destination(self) -> None:
+        source = (
+            self.drive
+            / "_QUARANTINE"
+            / "batch-rb-policy"
+            / "Archive"
+            / "kept.bin"
+        )
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(b"quarantined")
+        original = self.drive / "CustomKeep" / "kept.bin"
+        action_id = self.add_action(
+            batch_id="batch-rb-policy",
+            original_path=str(original),
+            quarantine_path=str(source),
+            size_bytes=len(b"quarantined"),
+        )
+        policy = guardrails.GuardrailPolicy(
+            extra_deny=(str(self.drive / "CustomKeep"),)
+        )
+
+        result = executor.rollback_batch(
+            self.connection,
+            "batch-rb-policy",
+            dry_run=False,
+            policy=policy,
+            now=NOW,
+        )
+        self.assertEqual(result.blocked, 1)
+        self.assertEqual(result.restored, 0)
+        self.assertTrue(source.exists())
+        self.assertFalse(original.exists())
+        self.assertFalse((self.drive / "CustomKeep").exists())
+        row = self.connection.execute(
+            "SELECT status FROM quarantine_actions WHERE action_id = ?", (action_id,)
+        ).fetchone()
+        self.assertEqual(row["status"], "quarantined")
+
+    def test_purge_blocks_source_ancestor_junction(self) -> None:
+        outside = self.root / "OutsidePurge"
+        outside.mkdir(parents=True, exist_ok=True)
+        payload = outside / "aged.iso"
+        payload.write_bytes(b"aged payload")
+        batch_root = self.drive / "_QUARANTINE" / "batch-purge-junction"
+        batch_root.mkdir(parents=True, exist_ok=True)
+        junction = create_junction(batch_root / "Archive", outside)
+        if junction is None:
+            self.skipTest("host could not create a junction")
+        self.addCleanup(remove_junction, junction)
+        aged = schema.to_utc_iso((NOW - timedelta(days=31)).timestamp())
+        action_id = self.add_action(
+            batch_id="batch-purge-junction",
+            original_path=str(self.drive / "Archive" / "aged.iso"),
+            quarantine_path=str(junction / "aged.iso"),
+            size_bytes=len(b"aged payload"),
+            moved_at=aged,
+        )
+
+        result = executor.purge_quarantine(
+            self.connection,
+            batch_id="batch-purge-junction",
+            older_than_days=30,
+            confirm=True,
+            dry_run=False,
+            now=NOW,
+        )
+        self.assertEqual(result.blocked, 1)
+        self.assertEqual(result.purged, 0)
+        self.assertTrue(payload.exists())
+        row = self.connection.execute(
+            "SELECT status FROM quarantine_actions WHERE action_id = ?", (action_id,)
+        ).fetchone()
+        self.assertEqual(row["status"], "quarantined")
+
+    def test_custom_policy_prefix_blocks_purge_source(self) -> None:
+        source = (
+            self.drive
+            / "_QUARANTINE"
+            / "batch-purge-policy"
+            / "aged.iso"
+        )
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(b"aged payload")
+        aged = schema.to_utc_iso((NOW - timedelta(days=31)).timestamp())
+        action_id = self.add_action(
+            batch_id="batch-purge-policy",
+            original_path=str(self.drive / "Archive" / "aged.iso"),
+            quarantine_path=str(source),
+            size_bytes=len(b"aged payload"),
+            moved_at=aged,
+        )
+        policy = guardrails.GuardrailPolicy(
+            extra_deny=(
+                str(self.drive / "_QUARANTINE" / "batch-purge-policy"),
+            )
+        )
+
+        result = executor.purge_quarantine(
+            self.connection,
+            batch_id="batch-purge-policy",
+            older_than_days=30,
+            confirm=True,
+            dry_run=False,
+            policy=policy,
+            now=NOW,
+        )
+        self.assertEqual(result.blocked, 1)
+        self.assertEqual(result.purged, 0)
         self.assertTrue(source.exists())
         row = self.connection.execute(
             "SELECT status FROM quarantine_actions WHERE action_id = ?", (action_id,)
