@@ -6,10 +6,12 @@ row per inventory pass (``scan_runs``).  Phase 2 adds two purely additive tables
 (deterministic rule verdicts, later LLM/operator verdicts).  Phase 4 adds
 ``llm_batches``, which records one row per prompt fingerprint so budget-capped runs
 resume without re-sending completed work.  Phase 5 adds ``quarantine_actions``, the
-reversible audit trail for every file moved into ``_QUARANTINE``.  Hash columns are
-deliberately left ``NULL`` until Phase 2 computes them: per the project contract,
-``NULL`` means "not computed or unknown", while ``0`` means a verified zero-byte
-value.
+reversible audit trail for every file moved into ``_QUARANTINE``.  Phase 7A.6 adds
+an additive v2 migration: nullable action SHA-256 and independent quarantine-root
+provenance columns, nullable decision target provenance, and the durable
+``quarantine_journal`` table.  Hash columns are deliberately left ``NULL`` until
+computed: per the project contract, ``NULL`` means "not computed or unknown", while
+``0`` means a verified zero-byte value.
 
 The connection helper enables WAL journaling and foreign-key enforcement on every
 connection.  DDL is additive and idempotent so the module can be called from tests,
@@ -19,14 +21,29 @@ the future CLI, and long-lived tools without special-casing.
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 MEMORY_DATABASE = ":memory:"
 
 FILE_STATUSES: tuple[str, ...] = ("active", "quarantined", "restored", "missing")
 SCAN_RUN_STATUSES: tuple[str, ...] = ("running", "completed", "failed", "aborted")
+JOURNAL_OPERATIONS: tuple[str, ...] = ("move", "rollback", "purge")
+JOURNAL_PHASES: tuple[str, ...] = (
+    "prepared",
+    "moved",
+    "aborted",
+    "rollback_prepared",
+    "restored",
+    "rollback_blocked",
+    "purge_prepared",
+    "purged",
+    "purge_blocked",
+    "needs_operator",
+)
 
 _UTC_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
 
@@ -115,7 +132,8 @@ CREATE TABLE IF NOT EXISTS triage_decisions (
     status          TEXT    NOT NULL DEFAULT 'pending'
         CHECK (status IN ('pending', 'applied', 'blocked_by_guardrail', 'dismissed')),
     created_at      TEXT    NOT NULL,
-    updated_at      TEXT    NOT NULL
+    updated_at      TEXT    NOT NULL,
+    target_type     TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_triage_decisions_verdict
@@ -176,7 +194,12 @@ CREATE TABLE IF NOT EXISTS quarantine_actions (
         CHECK (status IN ('quarantined', 'restored', 'missing', 'purged')),
     moved_at       TEXT    NOT NULL,
     restored_at    TEXT,
-    purged_at      TEXT
+    purged_at      TEXT,
+    sha256         TEXT    CHECK (sha256 IS NULL OR (length(sha256) = 64 AND sha256 <> '')),
+    drive_root     TEXT,
+    drive_serial   TEXT,
+    quarantine_root TEXT,
+    batch_rel_path TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_quarantine_actions_batch
@@ -191,7 +214,71 @@ CREATE INDEX IF NOT EXISTS idx_quarantine_actions_moved
 CREATE UNIQUE INDEX IF NOT EXISTS ux_quarantine_actions_live_path
     ON quarantine_actions(original_path)
     WHERE status = 'quarantined';
+
+-- Phase 7A.6 additive durable intent journal.  Every mutating move, rollback, and
+-- purge records durable intent here before filesystem mutation.  Root provenance
+-- (canonical drive/quarantine roots, volume serial, and batch-relative path) is
+-- recorded independently of ``quarantine_path`` so recovery never trusts a stored
+-- path to derive its containment anchor.  Hash columns stay NULL until verified.
+CREATE TABLE IF NOT EXISTS quarantine_journal (
+    journal_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    action_id       INTEGER
+        REFERENCES quarantine_actions(action_id) ON DELETE SET NULL,
+    batch_id        TEXT    NOT NULL,
+    decision_id     INTEGER,
+    file_id         INTEGER,
+    operation       TEXT    NOT NULL
+        CHECK (operation IN ('move', 'rollback', 'purge')),
+    phase           TEXT    NOT NULL
+        CHECK (phase IN (
+            'prepared', 'moved', 'aborted', 'needs_operator',
+            'rollback_prepared', 'restored', 'rollback_blocked',
+            'purge_prepared', 'purged', 'purge_blocked'
+        )),
+    drive_root      TEXT,
+    drive_serial    TEXT,
+    quarantine_root TEXT,
+    batch_rel_path  TEXT,
+    original_path   TEXT,
+    quarantine_path TEXT,
+    temp_path       TEXT,
+    size_bytes      INTEGER CHECK (size_bytes IS NULL OR size_bytes >= 0),
+    expected_sha256 TEXT
+        CHECK (expected_sha256 IS NULL OR (length(expected_sha256) = 64 AND expected_sha256 <> '')),
+    error           TEXT,
+    conflict_state  TEXT,
+    created_at      TEXT    NOT NULL,
+    updated_at      TEXT    NOT NULL,
+    completed_at    TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_quarantine_journal_batch
+    ON quarantine_journal(batch_id, phase);
+CREATE INDEX IF NOT EXISTS idx_quarantine_journal_phase
+    ON quarantine_journal(operation, phase);
+CREATE INDEX IF NOT EXISTS idx_quarantine_journal_action
+    ON quarantine_journal(action_id);
+CREATE INDEX IF NOT EXISTS idx_quarantine_journal_file
+    ON quarantine_journal(file_id);
 """
+
+# Additive v1 -> v2 migration.  Existing tables are extended with ALTER TABLE so
+# v1 rows are preserved; fresh databases already contain these columns.
+_V2_ADDED_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
+    "triage_decisions": (
+        ("target_type", "TEXT"),
+    ),
+    "quarantine_actions": (
+        (
+            "sha256",
+            "TEXT CHECK (sha256 IS NULL OR (length(sha256) = 64 AND sha256 <> ''))",
+        ),
+        ("drive_root", "TEXT"),
+        ("drive_serial", "TEXT"),
+        ("quarantine_root", "TEXT"),
+        ("batch_rel_path", "TEXT"),
+    ),
+}
 
 
 class SchemaError(RuntimeError):
@@ -258,16 +345,66 @@ def connect_database(
     return connection
 
 
+def _table_columns(connection: sqlite3.Connection, table: str) -> set[str]:
+    return {
+        str(row[1])
+        for row in connection.execute(f"PRAGMA table_info({table})").fetchall()
+    }
+
+
+def _migrate_schema(connection: sqlite3.Connection) -> None:
+    """Apply additive column migrations idempotently, preserving existing rows."""
+
+    for table, columns in _V2_ADDED_COLUMNS.items():
+        existing = _table_columns(connection, table)
+        for name, definition in columns:
+            if name not in existing:
+                connection.execute(
+                    f"ALTER TABLE {table} ADD COLUMN {name} {definition}"
+                )
+
+
 def initialize_schema(connection: sqlite3.Connection) -> None:
-    """Create tables/indexes if absent.  Safe to call repeatedly."""
+    """Create tables/indexes if absent and apply additive migrations.
+
+    Safe to call repeatedly.  Existing rows are preserved; schema metadata is
+    upgraded in place so a v1 database remains readable after migration.
+    """
 
     connection.executescript(_SCHEMA_SQL)
+    _migrate_schema(connection)
     connection.execute(
-        "INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('schema_version', ?)",
+        "INSERT INTO schema_meta(key, value) VALUES ('schema_version', ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         (str(SCHEMA_VERSION),),
     )
     connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     connection.commit()
+
+
+@contextmanager
+def durable_write(connection: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """Temporarily upgrade ``PRAGMA synchronous`` to ``FULL`` for durable writes.
+
+    Move, rollback, and purge mutations use this around their filesystem step and
+    audit transaction so a crash cannot leave a moved/restored/deleted file with
+    only a NORMAL-synced journal or audit record.  The previous setting is restored
+    afterward so a shared connection returns to its configured durability level.
+    The pragma cannot be changed inside an open transaction, so any pending work
+    on the shared connection is committed first to start from a clean durable
+    boundary; the executor operations are top-level write entry points.
+    """
+
+    if connection.in_transaction:
+        connection.commit()
+    previous = int(connection.execute("PRAGMA synchronous").fetchone()[0])
+    if previous != 2:
+        connection.execute("PRAGMA synchronous = FULL")
+    try:
+        yield connection
+    finally:
+        if previous != 2:
+            connection.execute(f"PRAGMA synchronous = {previous}")
 
 
 def schema_version(connection: sqlite3.Connection) -> int:
@@ -296,6 +433,7 @@ def verify_schema(connection: sqlite3.Connection) -> None:
         "triage_decisions",
         "llm_batches",
         "quarantine_actions",
+        "quarantine_journal",
     } - tables
     if missing:
         raise SchemaError(f"database is missing required tables: {sorted(missing)}")

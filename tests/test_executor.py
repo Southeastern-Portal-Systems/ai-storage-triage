@@ -1485,6 +1485,136 @@ class ExecutorTestCase(unittest.TestCase):
         self.assertEqual(
             self.connection.execute("PRAGMA foreign_keys").fetchone()[0], 1
         )
+        action_columns = {
+            row["name"]
+            for row in self.connection.execute(
+                "PRAGMA table_info('quarantine_actions')"
+            ).fetchall()
+        }
+        self.assertTrue(
+            {
+                "sha256",
+                "drive_root",
+                "drive_serial",
+                "quarantine_root",
+                "batch_rel_path",
+            }
+            <= action_columns
+        )
+        decision_columns = {
+            row["name"]
+            for row in self.connection.execute(
+                "PRAGMA table_info('triage_decisions')"
+            ).fetchall()
+        }
+        self.assertIn("target_type", decision_columns)
+        journal_tables = {
+            row["name"]
+            for row in self.connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        self.assertIn("quarantine_journal", journal_tables)
+
+        action_id = self.add_action(
+            batch_id="batch-schema",
+            original_path=str(self.drive / "Archive" / "sha.bin"),
+            quarantine_path=str(
+                self.drive / "_QUARANTINE" / "batch-schema" / "Archive" / "sha.bin"
+            ),
+        )
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.connection.execute(
+                "UPDATE quarantine_actions SET sha256 = '' WHERE action_id = ?",
+                (action_id,),
+            )
+        self.connection.execute(
+            "UPDATE quarantine_actions SET sha256 = ? WHERE action_id = ?",
+            ("a" * 64, action_id),
+        )
+        self.connection.commit()
+        self.assertEqual(
+            self.connection.execute(
+                "SELECT sha256 FROM quarantine_actions WHERE action_id = ?",
+                (action_id,),
+            ).fetchone()["sha256"],
+            "a" * 64,
+        )
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.connection.execute(
+                "INSERT INTO quarantine_journal ("
+                "batch_id, operation, phase, created_at, updated_at"
+                ") VALUES ('batch-schema', 'move', 'bogus', 'now', 'now')"
+            )
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.connection.execute(
+                "INSERT INTO quarantine_journal ("
+                "batch_id, operation, phase, expected_sha256, created_at, updated_at"
+                ") VALUES ('batch-schema', 'move', 'prepared', '', 'now', 'now')"
+            )
+        self.connection.rollback()
+
+    def test_move_and_purge_use_full_synchronous_and_restore(self) -> None:
+        path = self.write("Archive/durable.bin", b"durable payload")
+        self.add_decision(path)
+        observed: list[tuple[str, int]] = []
+        original_move = executor._atomic_move
+        original_delete = executor._delete_file
+
+        def observing_move(source: str, destination: str) -> str:
+            observed.append(
+                (
+                    "move",
+                    int(
+                        self.connection.execute("PRAGMA synchronous").fetchone()[0]
+                    ),
+                )
+            )
+            return original_move(source, destination)
+
+        def observing_delete(target: str) -> None:
+            observed.append(
+                (
+                    "purge",
+                    int(
+                        self.connection.execute("PRAGMA synchronous").fetchone()[0]
+                    ),
+                )
+            )
+            original_delete(target)
+
+        self.assertEqual(
+            int(self.connection.execute("PRAGMA synchronous").fetchone()[0]), 1
+        )
+        with mock.patch.object(executor, "_atomic_move", side_effect=observing_move):
+            moved = executor.execute_quarantine(
+                self.connection,
+                dry_run=False,
+                drive_root=self.drive,
+                batch_id="batch-durable-move",
+                now=NOW,
+            )
+        self.assertEqual(moved.moved, 1)
+        self.assertEqual(observed, [("move", 2)])
+        self.assertEqual(
+            int(self.connection.execute("PRAGMA synchronous").fetchone()[0]), 1
+        )
+
+        observed.clear()
+        with mock.patch.object(executor, "_delete_file", side_effect=observing_delete):
+            purged = executor.purge_quarantine(
+                self.connection,
+                batch_id="batch-durable-move",
+                older_than_days=0,
+                confirm=True,
+                dry_run=False,
+                now=NOW,
+            )
+        self.assertEqual(purged.purged, 1)
+        self.assertEqual(observed, [("purge", 2)])
+        self.assertEqual(
+            int(self.connection.execute("PRAGMA synchronous").fetchone()[0]), 1
+        )
 
     def test_invalid_confidence_gate_is_rejected(self) -> None:
         with self.assertRaises(ValueError):

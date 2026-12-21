@@ -999,34 +999,35 @@ def execute_quarantine(
             continue
 
         try:
-            _atomic_move(original, destination)
-            with connection:
-                connection.execute(
-                    "INSERT INTO quarantine_actions ("
-                    "batch_id, file_id, original_path, quarantine_path, size_bytes, "
-                    "decision_source, confidence, reason, status, moved_at"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'quarantined', ?)",
-                    (
-                        batch,
-                        file_id,
-                        original,
-                        destination,
-                        size,
-                        str(row["decision_source"]),
-                        float(row["confidence"]),
-                        _clean_reason(row["reason"]),
-                        now_iso,
-                    ),
-                )
-                connection.execute(
-                    "UPDATE files SET status = 'quarantined' WHERE file_id = ?",
-                    (file_id,),
-                )
-                connection.execute(
-                    "UPDATE triage_decisions SET status = 'applied', updated_at = ? "
-                    "WHERE decision_id = ?",
-                    (now_iso, int(row["decision_id"])),
-                )
+            with schema.durable_write(connection):
+                _atomic_move(original, destination)
+                with connection:
+                    connection.execute(
+                        "INSERT INTO quarantine_actions ("
+                        "batch_id, file_id, original_path, quarantine_path, size_bytes, "
+                        "decision_source, confidence, reason, status, moved_at"
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'quarantined', ?)",
+                        (
+                            batch,
+                            file_id,
+                            original,
+                            destination,
+                            size,
+                            str(row["decision_source"]),
+                            float(row["confidence"]),
+                            _clean_reason(row["reason"]),
+                            now_iso,
+                        ),
+                    )
+                    connection.execute(
+                        "UPDATE files SET status = 'quarantined' WHERE file_id = ?",
+                        (file_id,),
+                    )
+                    connection.execute(
+                        "UPDATE triage_decisions SET status = 'applied', updated_at = ? "
+                        "WHERE decision_id = ?",
+                        (now_iso, int(row["decision_id"])),
+                    )
         except (OSError, sqlite3.Error) as error:
             # Best-effort undo so a failed audit write cannot strand the file.
             if os.path.exists(destination) and not os.path.exists(original):
@@ -1127,12 +1128,13 @@ def _rollback_rows(
                     )
                 )
                 if not dry_run:
-                    with connection:
-                        connection.execute(
-                            "UPDATE quarantine_actions SET status = 'missing' "
-                            "WHERE action_id = ?",
-                            (action_id,),
-                        )
+                    with schema.durable_write(connection):
+                        with connection:
+                            connection.execute(
+                                "UPDATE quarantine_actions SET status = 'missing' "
+                                "WHERE action_id = ?",
+                                (action_id,),
+                            )
                 continue
             items.append(
                 QuarantineItem(
@@ -1177,12 +1179,13 @@ def _rollback_rows(
                 )
             )
             if not dry_run:
-                with connection:
-                    connection.execute(
-                        "UPDATE quarantine_actions SET status = 'missing' "
-                        "WHERE action_id = ?",
-                        (action_id,),
-                    )
+                with schema.durable_write(connection):
+                    with connection:
+                        connection.execute(
+                            "UPDATE quarantine_actions SET status = 'missing' "
+                            "WHERE action_id = ?",
+                            (action_id,),
+                        )
             continue
 
         if os.path.lexists(destination):
@@ -1252,27 +1255,28 @@ def _rollback_rows(
             continue
 
         try:
-            _atomic_move(source, destination)
-            try:
-                with connection:
-                    connection.execute(
-                        "UPDATE quarantine_actions SET status = 'restored', "
-                        "restored_at = ? WHERE action_id = ?",
-                        (now_iso, action_id),
-                    )
-                    if file_id is not None:
-                        connection.execute(
-                            "UPDATE files SET status = 'restored' WHERE file_id = ?",
-                            (file_id,),
-                        )
-            except sqlite3.Error:
-                # Never leave a restored file recorded as still quarantined.
+            with schema.durable_write(connection):
+                _atomic_move(source, destination)
                 try:
-                    _atomic_move(destination, source)
-                except OSError:
-                    pass
-                raise
-            _prune_empty_parents(os.path.dirname(source), str(qroot))
+                    with connection:
+                        connection.execute(
+                            "UPDATE quarantine_actions SET status = 'restored', "
+                            "restored_at = ? WHERE action_id = ?",
+                            (now_iso, action_id),
+                        )
+                        if file_id is not None:
+                            connection.execute(
+                                "UPDATE files SET status = 'restored' WHERE file_id = ?",
+                                (file_id,),
+                            )
+                except sqlite3.Error:
+                    # Never leave a restored file recorded as still quarantined.
+                    try:
+                        _atomic_move(destination, source)
+                    except OSError:
+                        pass
+                    raise
+                _prune_empty_parents(os.path.dirname(source), str(qroot))
         except (OSError, sqlite3.Error) as error:
             items.append(
                 QuarantineItem(
@@ -1467,12 +1471,13 @@ def purge_quarantine(
                     )
                 )
                 if approved:
-                    with connection:
-                        connection.execute(
-                            "UPDATE quarantine_actions SET status = 'missing' "
-                            "WHERE action_id = ?",
-                            (action_id,),
-                        )
+                    with schema.durable_write(connection):
+                        with connection:
+                            connection.execute(
+                                "UPDATE quarantine_actions SET status = 'missing' "
+                                "WHERE action_id = ?",
+                                (action_id,),
+                            )
                 continue
             items.append(
                 QuarantineItem(
@@ -1500,12 +1505,13 @@ def purge_quarantine(
                 )
             )
             if approved:
-                with connection:
-                    connection.execute(
-                        "UPDATE quarantine_actions SET status = 'missing' "
-                        "WHERE action_id = ?",
-                        (action_id,),
-                    )
+                with schema.durable_write(connection):
+                    with connection:
+                        connection.execute(
+                            "UPDATE quarantine_actions SET status = 'missing' "
+                            "WHERE action_id = ?",
+                            (action_id,),
+                        )
             continue
 
         if not approved:
@@ -1526,18 +1532,19 @@ def purge_quarantine(
             continue
 
         try:
-            _delete_file(source)
-            with connection:
-                connection.execute(
-                    "UPDATE quarantine_actions SET status = 'purged', purged_at = ? "
-                    "WHERE action_id = ?",
-                    (now_iso, action_id),
-                )
-                if file_id is not None:
+            with schema.durable_write(connection):
+                _delete_file(source)
+                with connection:
                     connection.execute(
-                        "UPDATE files SET status = 'missing' WHERE file_id = ?",
-                        (file_id,),
+                        "UPDATE quarantine_actions SET status = 'purged', purged_at = ? "
+                        "WHERE action_id = ?",
+                        (now_iso, action_id),
                     )
+                    if file_id is not None:
+                        connection.execute(
+                            "UPDATE files SET status = 'missing' WHERE file_id = ?",
+                            (file_id,),
+                        )
         except (OSError, sqlite3.Error) as error:
             items.append(
                 QuarantineItem(

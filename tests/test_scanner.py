@@ -92,7 +92,7 @@ class SchemaTests(DatabaseTestCase):
         self.assertEqual(
             self.connection.execute("PRAGMA foreign_keys").fetchone()[0], 1
         )
-        self.assertEqual(schema.schema_version(self.connection), 1)
+        self.assertEqual(schema.schema_version(self.connection), schema.SCHEMA_VERSION)
         schema.verify_schema(self.connection)
 
     def test_schema_is_idempotent_and_complete(self) -> None:
@@ -142,6 +142,193 @@ class SchemaTests(DatabaseTestCase):
             "ux_files_volume_rel_path",
         ):
             self.assertIn(required, indexes)
+
+    def test_v1_database_upgrades_additively_to_v2(self) -> None:
+        legacy_path = self.db_path.parent / "legacy-v1.sqlite3"
+        legacy = sqlite3.connect(legacy_path)
+        legacy.executescript(
+            """
+            CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE scan_runs (
+                run_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+                roots_json TEXT NOT NULL DEFAULT '[]',
+                files_scanned INTEGER NOT NULL DEFAULT 0,
+                bytes_scanned INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'running'
+            );
+            CREATE TABLE files (
+                file_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                drive_serial TEXT,
+                drive_label TEXT,
+                rel_path TEXT NOT NULL,
+                abs_path TEXT NOT NULL UNIQUE,
+                parent_dir TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                ext TEXT NOT NULL DEFAULT '',
+                size_bytes INTEGER NOT NULL,
+                mtime_utc TEXT NOT NULL,
+                ctime_utc TEXT NOT NULL,
+                inode_id TEXT,
+                nlink INTEGER NOT NULL DEFAULT 1,
+                is_reparse INTEGER NOT NULL DEFAULT 0,
+                partial_hash TEXT,
+                full_hash TEXT,
+                scan_run_id INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active'
+            );
+            CREATE TABLE duplicate_groups (
+                group_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                full_hash TEXT NOT NULL UNIQUE,
+                size_bytes INTEGER NOT NULL,
+                file_count INTEGER NOT NULL,
+                reclaimable_bytes INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE triage_decisions (
+                decision_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                file_id INTEGER NOT NULL UNIQUE,
+                group_id INTEGER,
+                verdict TEXT NOT NULL,
+                confidence REAL NOT NULL DEFAULT 0.0,
+                category TEXT,
+                reason TEXT NOT NULL DEFAULT '',
+                decision_source TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE llm_batches (
+                batch_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                prompt_hash TEXT NOT NULL,
+                model TEXT NOT NULL,
+                endpoint TEXT NOT NULL DEFAULT '',
+                item_count INTEGER NOT NULL DEFAULT 0,
+                estimated_tokens INTEGER NOT NULL DEFAULT 0,
+                prompt_tokens INTEGER,
+                completion_tokens INTEGER,
+                total_tokens INTEGER,
+                latency_ms INTEGER,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'pending',
+                error TEXT,
+                created_at TEXT NOT NULL,
+                finished_at TEXT,
+                UNIQUE (prompt_hash, model)
+            );
+            CREATE TABLE quarantine_actions (
+                action_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                batch_id TEXT NOT NULL,
+                file_id INTEGER,
+                original_path TEXT NOT NULL,
+                quarantine_path TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                decision_source TEXT NOT NULL,
+                confidence REAL NOT NULL,
+                reason TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'quarantined',
+                moved_at TEXT NOT NULL,
+                restored_at TEXT,
+                purged_at TEXT
+            );
+            INSERT INTO schema_meta(key, value) VALUES ('schema_version', '1');
+            INSERT INTO scan_runs(run_id, started_at, status)
+                VALUES (1, '2026-01-01T00:00:00.000000Z', 'completed');
+            INSERT INTO files (
+                file_id, rel_path, abs_path, parent_dir, filename, size_bytes,
+                mtime_utc, ctime_utc, scan_run_id
+            ) VALUES (
+                1, 'Old/a.txt', 'C:\\Old\\a.txt', 'C:\\Old', 'a.txt', 3,
+                '2026-01-01T00:00:00.000000Z', '2026-01-01T00:00:00.000000Z', 1
+            );
+            INSERT INTO triage_decisions (
+                file_id, verdict, confidence, category, reason, decision_source,
+                status, created_at, updated_at
+            ) VALUES (
+                1, 'quarantine', 0.95, 'legacy', 'legacy row', 'rule', 'pending',
+                '2026-01-01T00:00:00.000000Z', '2026-01-01T00:00:00.000000Z'
+            );
+            INSERT INTO quarantine_actions (
+                batch_id, file_id, original_path, quarantine_path, size_bytes,
+                decision_source, confidence, reason, status, moved_at
+            ) VALUES (
+                'batch-v1', 1, 'C:\\Old\\a.txt',
+                'C:\\_QUARANTINE\\batch-v1\\Old\\a.txt', 3, 'rule', 1.0,
+                'legacy row', 'quarantined', '2026-01-01T00:00:00.000000Z'
+            );
+            PRAGMA user_version = 1;
+            """
+        )
+        legacy.commit()
+        legacy.close()
+
+        upgraded = schema.connect_database(legacy_path)
+        self.addCleanup(upgraded.close)
+        self.assertEqual(schema.schema_version(upgraded), 2)
+        schema.verify_schema(upgraded)
+
+        action_columns = {
+            row["name"] for row in upgraded.execute("PRAGMA table_info('quarantine_actions')")
+        }
+        for column in (
+            "sha256",
+            "drive_root",
+            "drive_serial",
+            "quarantine_root",
+            "batch_rel_path",
+        ):
+            self.assertIn(column, action_columns)
+        decision_columns = {
+            row["name"] for row in upgraded.execute("PRAGMA table_info('triage_decisions')")
+        }
+        self.assertIn("target_type", decision_columns)
+        journal_columns = {
+            row["name"] for row in upgraded.execute("PRAGMA table_info('quarantine_journal')")
+        }
+        for column in (
+            "journal_id",
+            "action_id",
+            "batch_id",
+            "decision_id",
+            "file_id",
+            "operation",
+            "phase",
+            "drive_root",
+            "drive_serial",
+            "quarantine_root",
+            "batch_rel_path",
+            "original_path",
+            "quarantine_path",
+            "temp_path",
+            "size_bytes",
+            "expected_sha256",
+            "error",
+            "conflict_state",
+            "created_at",
+            "updated_at",
+            "completed_at",
+        ):
+            self.assertIn(column, journal_columns)
+
+        action = upgraded.execute(
+            "SELECT * FROM quarantine_actions WHERE batch_id = 'batch-v1'"
+        ).fetchone()
+        self.assertEqual(action["reason"], "legacy row")
+        self.assertIsNone(action["sha256"])
+        decision = upgraded.execute(
+            "SELECT * FROM triage_decisions WHERE file_id = 1"
+        ).fetchone()
+        self.assertEqual(decision["reason"], "legacy row")
+        self.assertIsNone(decision["target_type"])
+
+        schema.initialize_schema(upgraded)
+        self.assertEqual(schema.schema_version(upgraded), 2)
+        preserved = upgraded.execute(
+            "SELECT COUNT(*) FROM quarantine_actions WHERE batch_id = 'batch-v1'"
+        ).fetchone()[0]
+        self.assertEqual(preserved, 1)
 
     def test_foreign_key_and_status_constraints_are_enforced(self) -> None:
         with self.assertRaises(sqlite3.IntegrityError):
