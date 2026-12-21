@@ -13,6 +13,8 @@ import inspect
 import io
 import os
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -1619,6 +1621,301 @@ class ExecutorTestCase(unittest.TestCase):
     def test_invalid_confidence_gate_is_rejected(self) -> None:
         with self.assertRaises(ValueError):
             executor.execute_quarantine(self.connection, min_confidence=1.5)
+
+    def test_dry_run_operations_do_not_create_lock_file(self) -> None:
+        path = self.write("Archive/preview-only.bin", b"preview payload")
+        self.add_decision(path)
+        lock_path = schema.writer_lock_path(self.connection)
+        self.assertEqual(
+            lock_path, self.db_path.with_name(self.db_path.name + ".lock")
+        )
+        self.assertEqual(lock_path.parent, self.db_path.parent)
+        self.assertIn(".runtime", lock_path.parts)
+        self.assertFalse(lock_path.exists())
+
+        execute_preview = executor.execute_quarantine(
+            self.connection,
+            drive_root=self.drive,
+            batch_id="batch-preview-lock",
+            now=NOW,
+        )
+        self.assertEqual(execute_preview.planned, 1)
+        self.assertFalse(lock_path.exists())
+
+        source = (
+            self.drive
+            / "_QUARANTINE"
+            / "batch-preview-lock"
+            / "Archive"
+            / "preview-restore.bin"
+        )
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(b"quarantined preview")
+        self.add_action(
+            batch_id="batch-preview-lock",
+            original_path=str(self.drive / "Archive" / "preview-restore.bin"),
+            quarantine_path=str(source),
+            size_bytes=len(b"quarantined preview"),
+            moved_at=schema.to_utc_iso(NOW.timestamp()),
+        )
+
+        rollback_preview = executor.rollback_batch(
+            self.connection, "batch-preview-lock", now=NOW
+        )
+        purge_preview = executor.purge_quarantine(
+            self.connection,
+            batch_id="batch-preview-lock",
+            older_than_days=0,
+            confirm=True,
+            now=NOW,
+        )
+        self.assertEqual(rollback_preview.planned, 1)
+        self.assertEqual(purge_preview.planned, 1)
+        self.assertFalse(lock_path.exists())
+        self.assertTrue(source.exists())
+
+    def test_single_writer_lock_blocks_concurrent_apply_and_releases(self) -> None:
+        path = self.write("Archive/locked-apply.bin", b"locked payload")
+        file_id = self.add_decision(path)
+        lock_path = schema.writer_lock_path(self.connection)
+
+        with schema.writer_lock(self.connection):
+            self.assertTrue(lock_path.exists())
+            preview = executor.execute_quarantine(
+                self.connection,
+                drive_root=self.drive,
+                batch_id="batch-lock",
+                now=NOW,
+            )
+            self.assertEqual(preview.planned, 1)
+            with self.assertRaises(schema.WriterLockBusy):
+                executor.execute_quarantine(
+                    self.connection,
+                    dry_run=False,
+                    drive_root=self.drive,
+                    batch_id="batch-lock",
+                    now=NOW,
+                )
+            self.assertTrue(path.exists())
+            self.assertEqual(self.decision(file_id)["status"], "pending")
+            self.assertEqual(self.actions(), [])
+            self.assertFalse((self.drive / "_QUARANTINE").exists())
+
+        moved = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-lock",
+            now=NOW,
+        )
+        self.assertEqual(moved.moved, 1)
+        with schema.writer_lock(self.connection):
+            pass
+
+    def test_lock_blocks_rollback_and_purge_apply(self) -> None:
+        original = self.drive / "Archive" / "locked-restore.bin"
+        source = (
+            self.drive
+            / "_QUARANTINE"
+            / "batch-lock-restore"
+            / "Archive"
+            / "locked-restore.bin"
+        )
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(b"quarantined locked content")
+        action_id = self.add_action(
+            batch_id="batch-lock-restore",
+            original_path=str(original),
+            quarantine_path=str(source),
+            size_bytes=len(b"quarantined locked content"),
+            moved_at=schema.to_utc_iso(NOW.timestamp()),
+        )
+
+        with schema.writer_lock(self.connection):
+            with self.assertRaises(schema.WriterLockBusy):
+                executor.rollback_batch(
+                    self.connection,
+                    "batch-lock-restore",
+                    dry_run=False,
+                    now=NOW,
+                )
+            with self.assertRaises(schema.WriterLockBusy):
+                executor.rollback_path(
+                    self.connection,
+                    original,
+                    dry_run=False,
+                    now=NOW,
+                )
+            with self.assertRaises(schema.WriterLockBusy):
+                executor.purge_quarantine(
+                    self.connection,
+                    batch_id="batch-lock-restore",
+                    older_than_days=0,
+                    confirm=True,
+                    dry_run=False,
+                    now=NOW,
+                )
+            self.assertTrue(source.exists())
+            self.assertFalse(original.exists())
+            row = self.connection.execute(
+                "SELECT status FROM quarantine_actions WHERE action_id = ?",
+                (action_id,),
+            ).fetchone()
+            self.assertEqual(row["status"], "quarantined")
+
+        restored = executor.rollback_batch(
+            self.connection,
+            "batch-lock-restore",
+            dry_run=False,
+            now=NOW,
+        )
+        self.assertEqual(restored.restored, 1)
+        self.assertEqual(original.read_bytes(), b"quarantined locked content")
+
+    def test_writer_lock_releases_after_failure(self) -> None:
+        path = self.write("Archive/failing-move.bin", b"failure payload")
+        self.add_decision(path)
+
+        with mock.patch.object(
+            executor, "_atomic_move", side_effect=OSError("simulated move failure")
+        ):
+            failed_move = executor.execute_quarantine(
+                self.connection,
+                dry_run=False,
+                drive_root=self.drive,
+                batch_id="batch-lock-failure",
+                now=NOW,
+            )
+        self.assertEqual(failed_move.failed, 1)
+        self.assertEqual(failed_move.moved, 0)
+        self.assertTrue(path.exists())
+        with schema.writer_lock(self.connection):
+            pass
+
+        moved = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-lock-failure",
+            now=NOW,
+        )
+        self.assertEqual(moved.moved, 1)
+
+        with mock.patch.object(
+            executor, "_delete_file", side_effect=OSError("simulated purge failure")
+        ):
+            failed_purge = executor.purge_quarantine(
+                self.connection,
+                batch_id="batch-lock-failure",
+                older_than_days=0,
+                confirm=True,
+                dry_run=False,
+                now=NOW,
+            )
+        self.assertEqual(failed_purge.failed, 1)
+        self.assertEqual(failed_purge.purged, 0)
+        with schema.writer_lock(self.connection):
+            pass
+
+    def test_writer_lock_blocks_other_process_and_releases_on_crash(self) -> None:
+        holder_code = (
+            "import sys\n"
+            "import triage_schema as schema\n"
+            "conn = schema.connect_database(sys.argv[1], initialize=False)\n"
+            "with schema.writer_lock(conn):\n"
+            "    print('LOCKED', flush=True)\n"
+            "    sys.stdin.readline()\n"
+            "conn.close()\n"
+        )
+        process = subprocess.Popen(
+            [sys.executable, "-c", holder_code, str(self.db_path)],
+            cwd=str(REPO_ROOT),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            line = process.stdout.readline().strip() if process.stdout else ""
+            if line != "LOCKED":
+                process.kill()
+                _out, err = process.communicate(timeout=10)
+                self.fail(f"holder process did not lock: {err}")
+            with self.assertRaises(schema.WriterLockBusy):
+                with schema.writer_lock(self.connection):
+                    pass
+            if process.stdin is not None:
+                process.stdin.write("release\n")
+                process.stdin.flush()
+            _out, err = process.communicate(timeout=10)
+            self.assertEqual(process.returncode, 0, err)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate(timeout=10)
+
+        crash_code = (
+            "import os, sys\n"
+            "import triage_schema as schema\n"
+            "conn = schema.connect_database(sys.argv[1], initialize=False)\n"
+            "with schema.writer_lock(conn):\n"
+            "    print('LOCKED', flush=True)\n"
+            "    os._exit(9)\n"
+        )
+        crashed = subprocess.Popen(
+            [sys.executable, "-c", crash_code, str(self.db_path)],
+            cwd=str(REPO_ROOT),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            line = crashed.stdout.readline().strip() if crashed.stdout else ""
+            if line != "LOCKED":
+                crashed.kill()
+                _out, err = crashed.communicate(timeout=10)
+                self.fail(f"crash holder process did not lock: {err}")
+            _out, _err = crashed.communicate(timeout=10)
+            self.assertNotEqual(crashed.returncode, 0)
+        finally:
+            if crashed.poll() is None:
+                crashed.kill()
+                crashed.communicate(timeout=10)
+        with schema.writer_lock(self.connection):
+            pass
+
+    def test_cli_execute_exits_nonzero_when_writer_lock_is_held(self) -> None:
+        path = self.write("Archive/cli-locked.bin", b"cli locked payload")
+        self.add_decision(path)
+
+        with schema.writer_lock(self.connection):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                code = cli.main(
+                    [
+                        "execute",
+                        "--db",
+                        str(self.db_path),
+                        "--drive-root",
+                        str(self.drive),
+                        "--batch-id",
+                        "batch-cli-lock",
+                        "--apply",
+                    ]
+                )
+            self.assertEqual(code, 1)
+            self.assertIn("busy", stderr.getvalue().lower())
+            self.assertTrue(path.exists())
+            self.assertEqual(self.actions(), [])
+
+        moved = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-cli-lock",
+            now=NOW,
+        )
+        self.assertEqual(moved.moved, 1)
 
 
 if __name__ == "__main__":

@@ -778,9 +778,12 @@ def rollback_batch(
 ) -> dict[str, Any]:
     validated_batch = _validated_batch_id(batch_id)
     dry_run, _confirm = _rollback_options(payload)
-    result = executor.rollback_batch(
-        connection, validated_batch, dry_run=dry_run, policy=policy
-    )
+    try:
+        result = executor.rollback_batch(
+            connection, validated_batch, dry_run=dry_run, policy=policy
+        )
+    except schema.WriterLockBusy as error:
+        raise ApiError(409, "busy", str(error)) from error
     return {"dry_run": dry_run, "result": result.as_dict()}
 
 
@@ -798,9 +801,12 @@ def rollback_action(
     ).fetchone()
     if row is None:
         raise ApiError(404, "not_found", "live quarantine action does not exist")
-    result = executor.rollback_path(
-        connection, str(row["original_path"]), dry_run=dry_run, policy=policy
-    )
+    try:
+        result = executor.rollback_path(
+            connection, str(row["original_path"]), dry_run=dry_run, policy=policy
+        )
+    except schema.WriterLockBusy as error:
+        raise ApiError(409, "busy", str(error)) from error
     return {
         "dry_run": dry_run,
         "action": _action_payload(row),

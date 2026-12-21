@@ -352,7 +352,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         config = _load_config(args)
         handler = _HANDLERS[args.command]
         return handler(args, config)
-    except (guardrails.ConfigError, FileNotFoundError, ValueError) as error:
+    except (
+        schema.WriterLockBusy,
+        guardrails.ConfigError,
+        FileNotFoundError,
+        ValueError,
+    ) as error:
         print(f"error: {guardrails.redact_text(str(error))}", file=sys.stderr)
         return 1
     except Exception as error:  # noqa: BLE001 - CLI boundary must never leak secrets

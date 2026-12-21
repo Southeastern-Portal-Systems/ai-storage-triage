@@ -40,6 +40,7 @@ import sqlite3
 import stat
 import uuid
 from collections.abc import Iterable, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -683,9 +684,47 @@ def execute_quarantine(
     ``drive_root`` changes the base used to preserve relative paths and defaults
     to each file's volume root.  Tests pass a synthetic drive root so nothing can
     ever touch a real volume.  ``quarantine_root`` is accepted only with an explicit
-    ``drive_root`` and must equal ``<drive_root>/_QUARANTINE``.
+    ``drive_root`` and must equal ``<drive_root>/_QUARANTINE``.  Mutating calls
+    acquire the database single-writer lock; dry runs stay read-only.
     """
 
+    if not (0.0 <= float(min_confidence) <= 1.0):
+        raise ValueError("min_confidence must be between 0.0 and 1.0")
+    if limit is not None and int(limit) < 0:
+        raise ValueError("limit must be non-negative")
+    validate_quarantine_root(drive_root, quarantine_root)
+    if batch_id is not None:
+        validate_batch_id(batch_id)
+
+    guard = schema.writer_lock(connection) if not dry_run else nullcontext()
+    with guard:
+        return _execute_quarantine_locked(
+            connection,
+            min_confidence=min_confidence,
+            dry_run=dry_run,
+            batch_id=batch_id,
+            drive_root=drive_root,
+            quarantine_root=quarantine_root,
+            extra_deny=extra_deny,
+            policy=policy,
+            limit=limit,
+            now=now,
+        )
+
+
+def _execute_quarantine_locked(
+    connection: sqlite3.Connection,
+    *,
+    min_confidence: float,
+    dry_run: bool,
+    batch_id: str | None,
+    drive_root: str | os.PathLike[str] | None,
+    quarantine_root: str | os.PathLike[str] | None,
+    extra_deny: Iterable[str | os.PathLike[str]] | None,
+    policy: guardrails.GuardrailPolicy | None,
+    limit: int | None,
+    now: datetime | None,
+) -> QuarantineResult:
     if connection.row_factory is None:
         connection.row_factory = sqlite3.Row
     if not (0.0 <= float(min_confidence) <= 1.0):
@@ -1320,6 +1359,27 @@ def rollback_batch(
         connection.row_factory = sqlite3.Row
     current = now or datetime.now(timezone.utc)
     now_iso = schema.to_utc_iso(current.timestamp()) or schema.utc_now_iso()
+    guard = schema.writer_lock(connection) if not dry_run else nullcontext()
+    with guard:
+        return _rollback_batch_locked(
+            connection,
+            validated_batch,
+            dry_run=dry_run,
+            extra_deny=extra_deny,
+            policy=policy,
+            now_iso=now_iso,
+        )
+
+
+def _rollback_batch_locked(
+    connection: sqlite3.Connection,
+    validated_batch: str,
+    *,
+    dry_run: bool,
+    extra_deny: Iterable[str | os.PathLike[str]] | None,
+    policy: guardrails.GuardrailPolicy | None,
+    now_iso: str,
+) -> QuarantineResult:
     rows = connection.execute(
         "SELECT * FROM quarantine_actions "
         "WHERE batch_id = ? AND status = 'quarantined' ORDER BY action_id",
@@ -1351,6 +1411,27 @@ def rollback_path(
         connection.row_factory = sqlite3.Row
     current = now or datetime.now(timezone.utc)
     now_iso = schema.to_utc_iso(current.timestamp()) or schema.utc_now_iso()
+    guard = schema.writer_lock(connection) if not dry_run else nullcontext()
+    with guard:
+        return _rollback_path_locked(
+            connection,
+            absolute,
+            dry_run=dry_run,
+            extra_deny=extra_deny,
+            policy=policy,
+            now_iso=now_iso,
+        )
+
+
+def _rollback_path_locked(
+    connection: sqlite3.Connection,
+    absolute: str,
+    *,
+    dry_run: bool,
+    extra_deny: Iterable[str | os.PathLike[str]] | None,
+    policy: guardrails.GuardrailPolicy | None,
+    now_iso: str,
+) -> QuarantineResult:
     rows = connection.execute(
         "SELECT * FROM quarantine_actions "
         "WHERE original_path = ? AND status = 'quarantined' ORDER BY action_id DESC",
@@ -1387,9 +1468,39 @@ def purge_quarantine(
     Nothing is deleted unless ``confirm is True`` **and** ``dry_run is False``.
     Every candidate must still be inside a ``_QUARANTINE`` folder and must pass the
     deny-list gate.  This is the only function in the repository allowed to call
-    ``os.remove`` on user data.
+    ``os.remove`` on user data.  Non-dry-run calls acquire the database
+    single-writer lock for the whole operation.
     """
 
+    if float(older_than_days) < 0:
+        raise ValueError("older_than_days must be non-negative")
+    if batch_id is not None:
+        validate_batch_id(batch_id)
+    guard = schema.writer_lock(connection) if not dry_run else nullcontext()
+    with guard:
+        return _purge_quarantine_locked(
+            connection,
+            batch_id=batch_id,
+            older_than_days=older_than_days,
+            confirm=confirm,
+            dry_run=dry_run,
+            extra_deny=extra_deny,
+            policy=policy,
+            now=now,
+        )
+
+
+def _purge_quarantine_locked(
+    connection: sqlite3.Connection,
+    *,
+    batch_id: str | None,
+    older_than_days: float,
+    confirm: bool,
+    dry_run: bool,
+    extra_deny: Iterable[str | os.PathLike[str]] | None,
+    policy: guardrails.GuardrailPolicy | None,
+    now: datetime | None,
+) -> QuarantineResult:
     if float(older_than_days) < 0:
         raise ValueError("older_than_days must be non-negative")
     validated_filter = (

@@ -687,6 +687,59 @@ class ServerTestCase(unittest.TestCase):
         self.assertTrue(payload.exists())
         self.assertFalse(original.exists())
 
+    def test_rollback_returns_busy_when_writer_lock_is_held(self) -> None:
+        source = (
+            self.drive
+            / "_QUARANTINE"
+            / "batch-server-busy"
+            / "Archive"
+            / "busy.bin"
+        )
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(b"quarantined while locked")
+        original = self.drive / "Archive" / "busy.bin"
+        action_id = self.add_quarantine_action(
+            file_id=None,
+            original_path=str(original),
+            quarantine_path=str(source),
+            size_bytes=len(b"quarantined while locked"),
+            batch_id="batch-server-busy",
+        )
+        self.start_server()
+
+        with schema.writer_lock(self.connection):
+            status, _headers, preview = self.json_call(
+                "POST",
+                "/api/quarantine/batches/batch-server-busy/rollback",
+                {},
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(preview["result"]["counts"]["planned"], 1)
+
+            status, _headers, payload = self.json_call(
+                "POST",
+                "/api/quarantine/batches/batch-server-busy/rollback",
+                {"dry_run": False, "confirm": True},
+            )
+            self.assertEqual(status, 409)
+            self.assertEqual(payload["error"], "busy")
+            self.assertTrue(source.exists())
+            self.assertFalse(original.exists())
+            row = self.connection.execute(
+                "SELECT status FROM quarantine_actions WHERE action_id = ?",
+                (action_id,),
+            ).fetchone()
+            self.assertEqual(row["status"], "quarantined")
+
+        status, _headers, payload = self.json_call(
+            "POST",
+            f"/api/quarantine/actions/{action_id}/rollback",
+            {"dry_run": False, "confirm": True},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["result"]["counts"]["restored"], 1)
+        self.assertEqual(original.read_bytes(), b"quarantined while locked")
+
     def test_cross_origin_and_content_type_are_rejected(self) -> None:
         file_id, _path = self.add_file("origin.txt", content=b"origin")
         decision_id = self.add_decision(file_id)

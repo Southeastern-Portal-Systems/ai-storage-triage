@@ -20,11 +20,14 @@ the future CLI, and long-lived tools without special-casing.
 
 from __future__ import annotations
 
+import errno
+import os
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import BinaryIO
 
 SCHEMA_VERSION = 2
 MEMORY_DATABASE = ":memory:"
@@ -380,6 +383,97 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
     )
     connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     connection.commit()
+
+
+class WriterLockBusy(RuntimeError):
+    """Raised when another operation already holds the single-writer lock."""
+
+
+def writer_lock_path(connection: sqlite3.Connection) -> Path:
+    """Return the advisory lock file path next to a file-backed database.
+
+    SQLite does not expose the database filename on the connection object, so
+    resolve it from ``PRAGMA database_list``.  In-memory databases have no lock
+    file location and fail closed for mutating operations.
+    """
+
+    raw_path = ""
+    for row in connection.execute("PRAGMA database_list").fetchall():
+        if str(row[1]) == "main":
+            raw_path = str(row[2] or "")
+            break
+    if not raw_path:
+        raise ValueError("single-writer lock requires a file-backed database")
+    database = Path(raw_path).expanduser().resolve()
+    return database.with_name(database.name + ".lock")
+
+
+def _os_lock(handle: BinaryIO, *, acquire: bool) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        mode = msvcrt.LK_NBLCK if acquire else msvcrt.LK_UNLCK
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), mode, 1)
+        return
+
+    import fcntl
+
+    flags = fcntl.LOCK_EX if acquire else fcntl.LOCK_UN
+    if acquire:
+        flags |= fcntl.LOCK_NB
+    fcntl.flock(handle.fileno(), flags)
+
+
+@contextmanager
+def writer_lock(connection: sqlite3.Connection) -> Iterator[Path]:
+    """Acquire the process-wide advisory single-writer lock for ``connection``.
+
+    The lock file lives next to the database (for example
+    ``.runtime/triage.sqlite3.lock``).  It is never unlinked: the operating
+    system releases the advisory lock when the handle closes or the process
+    crashes, so a leftover zero-byte lock file can never make the database
+    permanently busy.  Release is always attempted in ``finally``.
+    """
+
+    lock_path = writer_lock_path(connection)
+    flags = os.O_RDWR | os.O_CREAT
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    descriptor = os.open(str(lock_path), flags, 0o600)
+    try:
+        handle = os.fdopen(descriptor, "r+b", buffering=0)
+    except Exception:
+        os.close(descriptor)
+        raise
+
+    locked = False
+    try:
+        try:
+            _os_lock(handle, acquire=True)
+        except OSError as error:
+            busy_errnos = {
+                errno.EACCES,
+                errno.EAGAIN,
+                getattr(errno, "EDEADLK", errno.EACCES),
+                getattr(errno, "EWOULDBLOCK", errno.EAGAIN),
+            }
+            if error.errno in busy_errnos:
+                raise WriterLockBusy(
+                    f"database is busy: another triage writer holds {lock_path.name}"
+                ) from error
+            raise
+        locked = True
+        yield lock_path
+    finally:
+        try:
+            if locked:
+                try:
+                    _os_lock(handle, acquire=False)
+                except OSError:
+                    pass
+        finally:
+            handle.close()
 
 
 @contextmanager
