@@ -5,6 +5,8 @@ regular files, and prunes every entry rejected by :mod:`triage_guardrails`:
 
 * OS/cloud/VCS/secret deny-list hits are skipped without being opened.
 * Junctions and symlinks are reported as skipped and never traversed.
+* ``_QUARANTINE``, ``.runtime``, and the active database/WAL artifacts are
+  excluded from traversal so internal state is never re-inventoried as user data.
 * NTFS hardlinks are tracked through ``(st_dev, st_ino)`` so their bytes are
   counted once per scan.
 * Volumes are identified by their Windows serial number, so an external drive
@@ -36,6 +38,26 @@ REPO_ROOT = Path(__file__).resolve().parent
 DEFAULT_CONFIG_PATH = REPO_ROOT / "config" / "triage.config.json"
 
 VolumeResolver = Callable[[str], "VolumeIdentity"]
+
+_INTERNAL_DIRECTORY_NAMES = frozenset({"_quarantine", ".runtime"})
+_DATABASE_ARTIFACT_SUFFIXES = ("", "-wal", "-shm", "-journal")
+
+
+def _is_memory_database(path: str) -> bool:
+    return path == ":memory:" or path.startswith("file::memory:")
+
+
+def _is_internal_root(path: str) -> bool:
+    """True when a scan root targets the quarantine or runtime tree itself."""
+
+    absolute = os.path.abspath(os.fspath(path))
+    name = os.path.basename(os.path.normpath(absolute)).casefold()
+    if name in _INTERNAL_DIRECTORY_NAMES:
+        return True
+    # A root nested below _QUARANTINE is still quarantine data.  Do not reject an
+    # ancestor .runtime above the root: test fixtures intentionally live under the
+    # repository's .runtime/test-tmp tree.
+    return any(part.casefold() == "_quarantine" for part in Path(absolute).parts)
 
 
 # --------------------------------------------------------------------------- #
@@ -318,6 +340,37 @@ class InventoryScanner:
             else bool(count_hardlinks_once)
         )
         self.volume_resolver: VolumeResolver = volume_resolver or resolve_volume
+        self._database_artifacts = self._resolve_database_artifacts()
+
+    def _resolve_database_artifacts(self) -> frozenset[str]:
+        """Return normalized paths of the active database and its sidecar files."""
+
+        candidates: set[str] = set()
+        configured = self.settings.database_path
+        if configured and not _is_memory_database(configured):
+            candidates.add(os.path.abspath(os.path.expanduser(os.fspath(configured))))
+        try:
+            rows = self.connection.execute("PRAGMA database_list").fetchall()
+        except sqlite3.Error:
+            rows = []
+        for row in rows:
+            try:
+                value: Any = row["file"]
+            except (IndexError, KeyError, TypeError):
+                try:
+                    value = row[2]
+                except (IndexError, TypeError):
+                    value = None
+            if isinstance(value, str) and value and not _is_memory_database(value):
+                candidates.add(os.path.abspath(value))
+        artifacts: set[str] = set()
+        for base in candidates:
+            for suffix in _DATABASE_ARTIFACT_SUFFIXES:
+                artifacts.add(os.path.normcase(base + suffix))
+        return frozenset(artifacts)
+
+    def _is_database_artifact(self, path: str) -> bool:
+        return os.path.normcase(os.path.abspath(path)) in self._database_artifacts
 
     # -- public API -------------------------------------------------------- #
 
@@ -340,13 +393,15 @@ class InventoryScanner:
 
         try:
             with self.connection:
+                scanned_roots: list[str] = []
                 for root in root_list:
-                    self._scan_root(
+                    if self._scan_root(
                         root, volumes[root], stats, seen_paths, seen_inodes
-                    )
-                if stats.errors == 0:
-                    self._mark_missing(root_list, seen_paths, stats)
-                else:
+                    ):
+                        scanned_roots.append(root)
+                if stats.errors == 0 and scanned_roots:
+                    self._mark_missing(tuple(scanned_roots), seen_paths, stats)
+                elif stats.errors:
                     logger.warning(
                         "skipping missing-file reconciliation: %d filesystem error(s)",
                         stats.errors,
@@ -423,23 +478,30 @@ class InventoryScanner:
         stats: ScanStats,
         seen_paths: set[str],
         seen_inodes: dict[str, str],
-    ) -> None:
+    ) -> bool:
+        """Walk one root; return True only when traversal was actually started."""
+
         letter = drive_letter(root)
         if letter and letter in self.exclude_drive_letters:
             stats.skipped_roots += 1
             logger.info("skipping excluded drive %s", letter)
-            return
+            return False
+
+        if _is_internal_root(root):
+            stats.skipped_roots += 1
+            logger.info("skipping internal scan root %s", root)
+            return False
 
         safe, reason = guardrails.is_safe_to_traverse(root, extra_deny=self.extra_deny)
         if not safe:
             stats.skipped_roots += 1
             logger.warning("skipping protected scan root %s: %s", root, reason)
-            return
+            return False
 
         if not os.path.isdir(root):
             stats.errors += 1
             logger.warning("scan root is not a readable directory: %s", root)
-            return
+            return False
 
         pending: list[str] = [os.path.abspath(root)]
         while pending:
@@ -455,6 +517,12 @@ class InventoryScanner:
             child_directories: list[str] = []
             for entry in entries:
                 path = entry.path
+                if (
+                    entry.name.casefold() in _INTERNAL_DIRECTORY_NAMES
+                    or self._is_database_artifact(path)
+                ):
+                    logger.debug("skipping internal scanner path %s", path)
+                    continue
                 blocked, blocked_reason = guardrails.is_protected_path(
                     path, extra_deny=self.extra_deny
                 )
@@ -487,6 +555,7 @@ class InventoryScanner:
                 )
 
             pending.extend(reversed(child_directories))
+        return True
 
     def _record_file(
         self,

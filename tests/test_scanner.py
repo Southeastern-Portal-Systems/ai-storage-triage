@@ -252,6 +252,106 @@ class ScannerInventoryTests(DatabaseTestCase):
             self.assertEqual(stats.files_scanned, 0)
             self.assertEqual(self.rows("SELECT * FROM files"), [])
 
+    def test_quarantine_and_runtime_directories_are_excluded_from_scan(self) -> None:
+        with synthetic_drives() as fixtures:
+            quarantined = fixtures.d_mock / "_QUARANTINE" / "batch-1" / "moved.txt"
+            quarantined.parent.mkdir(parents=True, exist_ok=True)
+            quarantined.write_text("quarantined file\n", encoding="utf-8")
+            runtime_file = (
+                fixtures.c_mock / "Projects" / "web" / ".runtime" / "state.txt"
+            )
+            runtime_file.parent.mkdir(parents=True, exist_ok=True)
+            runtime_file.write_text("runtime file\n", encoding="utf-8")
+            case_variant = fixtures.e_mock / "_quarantine" / "lower.txt"
+            case_variant.parent.mkdir(parents=True, exist_ok=True)
+            case_variant.write_text("case variant\n", encoding="utf-8")
+
+            stats = self.scan_all(fixtures)
+            filenames = {
+                row["filename"] for row in self.rows("SELECT filename FROM files")
+            }
+
+            self.assertEqual(stats.errors, 0)
+            self.assertEqual(stats.files_scanned, 14)
+            for forbidden in ("moved.txt", "state.txt", "lower.txt"):
+                self.assertNotIn(forbidden, filenames)
+            for expected in ("README.md", "main.py", "duplicate.bin", "stale-notes.txt"):
+                self.assertIn(expected, filenames)
+
+    def test_internal_scan_roots_are_skipped(self) -> None:
+        with synthetic_drives() as fixtures:
+            runtime_root = fixtures.c_mock / ".runtime"
+            runtime_root.mkdir()
+            (runtime_root / "state.txt").write_text("runtime\n", encoding="utf-8")
+            quarantine_root = fixtures.d_mock / "_QUARANTINE" / "batch-1"
+            quarantine_root.mkdir(parents=True, exist_ok=True)
+            (quarantine_root / "quarantined.txt").write_text(
+                "quarantined\n", encoding="utf-8"
+            )
+
+            inventory = self.fixture_scanner(fixtures)
+            stats = inventory.scan([runtime_root, quarantine_root])
+
+            self.assertEqual(stats.skipped_roots, 2)
+            self.assertEqual(stats.files_scanned, 0)
+            self.assertEqual(stats.missing_marked, 0)
+            self.assertEqual(self.rows("SELECT * FROM files"), [])
+
+    def test_configured_database_and_wal_artifacts_are_excluded_from_scan(self) -> None:
+        with synthetic_drives() as fixtures:
+            db_base = fixtures.c_mock / "triage-state.sqlite3"
+            artifact_names = [
+                db_base.name + suffix
+                for suffix in ("", "-wal", "-shm", "-journal")
+            ]
+            for name in artifact_names:
+                (fixtures.c_mock / name).write_bytes(b"synthetic database artifact")
+            settings = scanner.ScanSettings(database_path=str(db_base))
+            inventory = scanner.InventoryScanner(
+                self.connection,
+                settings=settings,
+                volume_resolver=resolver_for({str(fixtures.c_mock): "FAKE-C"}),
+            )
+
+            stats = inventory.scan([fixtures.c_mock])
+            filenames = {
+                row["filename"] for row in self.rows("SELECT filename FROM files")
+            }
+
+            self.assertEqual(stats.errors, 0)
+            self.assertIn("README.md", filenames)
+            for name in artifact_names:
+                self.assertNotIn(name, filenames)
+
+    def test_connection_database_artifacts_are_excluded_from_scan(self) -> None:
+        with synthetic_drives() as fixtures:
+            db_path = fixtures.c_mock / "state" / "triage.sqlite3"
+            connection = schema.connect_database(db_path)
+            try:
+                inventory = scanner.InventoryScanner(
+                    connection,
+                    volume_resolver=resolver_for({str(fixtures.c_mock): "FAKE-C"}),
+                )
+
+                stats = inventory.scan([fixtures.c_mock])
+                filenames = {
+                    row["filename"]
+                    for row in connection.execute(
+                        "SELECT filename FROM files"
+                    ).fetchall()
+                }
+
+                self.assertEqual(stats.errors, 0)
+                self.assertIn("README.md", filenames)
+                for name in (
+                    "triage.sqlite3",
+                    "triage.sqlite3-wal",
+                    "triage.sqlite3-shm",
+                ):
+                    self.assertNotIn(name, filenames)
+            finally:
+                connection.close()
+
     def test_empty_history_is_not_marked_missing_outside_roots(self) -> None:
         with synthetic_drives() as fixtures:
             self.scan_all(fixtures)
@@ -305,6 +405,64 @@ class HardlinkTests(DatabaseTestCase):
 
 
 class IncrementalRescanTests(DatabaseTestCase):
+    def test_excluded_drive_root_does_not_mark_prior_rows_missing(self) -> None:
+        with synthetic_drives() as fixtures:
+            first = self.fixture_scanner(fixtures).scan([fixtures.c_mock])
+            letter = scanner.drive_letter(fixtures.c_mock)
+            if not letter:
+                self.skipTest("host does not expose drive letters")
+            inventory = self.fixture_scanner(
+                fixtures, exclude_drive_letters=[letter]
+            )
+            second = inventory.scan([fixtures.c_mock])
+
+            self.assertEqual(second.skipped_roots, 1)
+            self.assertEqual(second.files_scanned, 0)
+            self.assertEqual(second.missing_marked, 0)
+            statuses = {
+                row["status"] for row in self.rows("SELECT status FROM files")
+            }
+            self.assertEqual(statuses, {"active"})
+            self.assertEqual(len(self.rows("SELECT * FROM files")), first.inserted)
+
+    def test_protected_root_skip_does_not_mark_prior_rows_missing(self) -> None:
+        with synthetic_drives() as fixtures:
+            first = self.fixture_scanner(fixtures).scan([fixtures.c_mock])
+            inventory = self.fixture_scanner(
+                fixtures, extra_deny=[str(fixtures.c_mock)]
+            )
+            second = inventory.scan([fixtures.c_mock])
+
+            self.assertEqual(second.skipped_roots, 1)
+            self.assertEqual(second.files_scanned, 0)
+            self.assertEqual(second.missing_marked, 0)
+            statuses = {
+                row["status"] for row in self.rows("SELECT status FROM files")
+            }
+            self.assertEqual(statuses, {"active"})
+            self.assertEqual(len(self.rows("SELECT * FROM files")), first.inserted)
+
+    def test_skipped_root_is_ignored_while_scanned_root_reconciles(self) -> None:
+        with synthetic_drives() as fixtures:
+            roots = [fixtures.c_mock, fixtures.e_mock]
+            self.fixture_scanner(fixtures).scan(roots)
+            fixtures.stale_file.unlink()
+            inventory = self.fixture_scanner(
+                fixtures, extra_deny=[str(fixtures.c_mock)]
+            )
+            second = inventory.scan(roots)
+
+            self.assertEqual(second.skipped_roots, 1)
+            self.assertEqual(second.missing_marked, 1)
+            self.assertEqual(self.file_row("stale-notes.txt")["status"], "missing")
+            c_statuses = {
+                row["status"]
+                for row in self.rows("SELECT abs_path, status FROM files")
+                if Path(row["abs_path"]).is_relative_to(fixtures.c_mock)
+            }
+            self.assertEqual(c_statuses, {"active"})
+            self.assertEqual(self.file_row("README.md")["status"], "active")
+
     def test_unchanged_rescan_writes_no_file_rows(self) -> None:
         with synthetic_drives() as fixtures:
             inventory = self.fixture_scanner(fixtures)
