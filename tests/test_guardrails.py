@@ -91,6 +91,33 @@ class ProtectedPathTests(unittest.TestCase):
                 self.assertTrue(blocked)
                 self.assertIn("secret-bearing", reason)
 
+    def test_expanded_secret_paths_and_nested_tails_are_protected(self) -> None:
+        paths = (
+            r"C:\Users\Me\Documents\active-project\.envrc",
+            r"C:\Users\Me\.netrc",
+            r"C:\Users\Me\.npmrc",
+            r"C:\Users\Me\.git-credentials",
+            r"C:\Users\Me\.pgpass",
+            r"C:\Users\Me\.aws\credentials",
+            r"C:\Users\Me\.aws\config",
+            r"C:\Users\Me\.kube\config",
+            r"C:\Users\Me\.docker\config.json",
+            r"D:\Backups\id_dsa",
+            r"D:\Backups\id_ecdsa",
+            r"E:\Exports\secrets.yaml",
+            r"E:\Keys\backup.ppk",
+        )
+        for path in paths:
+            with self.subTest(path=path):
+                self.assertTrue(guardrails.is_secret_path(path))
+                with mock.patch(
+                    "builtins.open", side_effect=AssertionError("must not open")
+                ):
+                    blocked, reason = guardrails.is_protected_path(path)
+                self.assertTrue(blocked)
+                self.assertIn("secret-bearing", reason)
+        self.assertFalse(guardrails.is_secret_path(r"C:\Users\Me\Documents\notes.txt"))
+
 
 class ReparseAndCloudTests(unittest.TestCase):
     def test_reparse_attribute_detected_without_following(self) -> None:
@@ -164,6 +191,67 @@ class RedactionTests(unittest.TestCase):
         self.assertIn(guardrails.REDACTED, redacted)
         self.assertIn(guardrails.REDACTED_ENV_FILE, redacted)
 
+    def test_json_yaml_and_toml_secret_values_are_redacted_idempotently(self) -> None:
+        cases = {
+            "json": (
+                '{"api_key": "synthetic-json-secret-value", "name": "web"}',
+                "synthetic-json-secret-value",
+            ),
+            "json_escaped": (
+                '"token": "escaped \\"quote\\" value"',
+                "escaped",
+            ),
+            "json_single_quoted": (
+                "'token': 'synthetic-single-quoted-secret'",
+                "synthetic-single-quoted-secret",
+            ),
+            "yaml": (
+                "api_key: synthetic-yaml-secret-value\nname: web\n",
+                "synthetic-yaml-secret-value",
+            ),
+            "yaml_quoted_value": (
+                "api_key: 'synthetic-quoted-yaml-secret'\n",
+                "synthetic-quoted-yaml-secret",
+            ),
+            "toml": (
+                'password = "synthetic-toml-secret-value"\n',
+                "synthetic-toml-secret-value",
+            ),
+            "toml_single_quoted": (
+                "client_secret = 'synthetic-toml-single-secret'\n",
+                "synthetic-toml-single-secret",
+            ),
+        }
+        for name, (raw, secret) in cases.items():
+            with self.subTest(case=name):
+                redacted = guardrails.redact_text(raw)
+                self.assertNotIn(secret, redacted)
+                self.assertIn(guardrails.REDACTED, redacted)
+                self.assertEqual(guardrails.redact_text(redacted), redacted)
+
+    def test_high_confidence_token_shapes_are_redacted(self) -> None:
+        tokens = (
+            "sk-proj-synthetic1234567890",
+            "ghp_synthetic1234567890abcdef",
+            "gho_synthetic1234567890abcdef",
+            "ghs_synthetic1234567890abcdef",
+            "github_pat_synthetic1234567890_abcdef",
+            "AKIASYNTH0123456789ABCDEF",
+            "ASIASYNTH0123456789ABCDEF",
+            "xoxb-000000000000-000000000000-placeholder",
+            "xoxp-000000000000-000000000000-placeholder",
+            "AIzaSySyntheticPlaceholder01234567890",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzeW50aGV0aWMifQ.synthetic-sig",
+        )
+        for token in tokens:
+            with self.subTest(token=token):
+                raw = f"prefix {token} suffix"
+                redacted = guardrails.redact_text(raw)
+                self.assertNotIn(token, redacted)
+                self.assertIn(guardrails.REDACTED, redacted)
+                self.assertEqual(guardrails.redact_text(redacted), redacted)
+        self.assertEqual(guardrails.redact_text("risk-free disk-space"), "risk-free disk-space")
+
     def test_registered_secret_values_never_leak_through_repr(self) -> None:
         secret = "synthetic-value-12345"
         redactor = guardrails.SecretRedactor([secret, "abc"])
@@ -212,6 +300,33 @@ class ConfigTests(unittest.TestCase):
                 mutated[section][key] = value
                 with self.assertRaises(guardrails.ConfigError):
                     guardrails.validate_config(mutated)
+
+    def test_config_secret_files_retain_hardcoded_floor_and_allow_additions(self) -> None:
+        configured = {
+            entry.casefold() for entry in self.config["deny_list"]["secret_files"]
+        }
+        for pattern in guardrails.SECRET_FILE_FLOOR:
+            with self.subTest(pattern=pattern):
+                self.assertIn(pattern.casefold(), configured)
+
+        mutated = json.loads(json.dumps(self.config))
+        mutated["deny_list"]["secret_files"] = [
+            entry
+            for entry in mutated["deny_list"]["secret_files"]
+            if entry.casefold() != ".env"
+        ]
+        with self.assertRaises(guardrails.ConfigError) as raised:
+            guardrails.validate_config(mutated)
+        self.assertIn(".env", str(raised.exception))
+
+        extended = json.loads(json.dumps(self.config))
+        extended["deny_list"]["secret_files"].append("*.custom-secret")
+        guardrails.validate_config(extended)
+
+        invalid = json.loads(json.dumps(self.config))
+        invalid["deny_list"]["secret_files"] = "not-a-list"
+        with self.assertRaises(guardrails.ConfigError):
+            guardrails.validate_config(invalid)
 
     def test_secret_reference_syntax_is_allowed(self) -> None:
         mutated = json.loads(json.dumps(self.config))

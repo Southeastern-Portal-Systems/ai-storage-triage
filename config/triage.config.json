@@ -80,12 +80,29 @@
     "secret_files": [
       ".env",
       ".env.*",
+      ".envrc",
+      ".netrc",
+      ".npmrc",
+      ".git-credentials",
+      ".pgpass",
       "id_rsa",
+      "id_dsa",
+      "id_ecdsa",
       "id_ed25519",
+      "credentials",
+      "credentials.json",
+      "secrets.json",
+      "secrets.yaml",
+      "secrets.yml",
+      ".aws/credentials",
+      ".aws/config",
+      ".kube/config",
+      ".docker/config.json",
       "*.pem",
       "*.key",
       "*.pfx",
-      "*.p12"
+      "*.p12",
+      "*.ppk"
     ]
   },
   "quarantine": {

@@ -169,6 +169,88 @@ class DossierTestCase(unittest.TestCase):
         self.assertIn("[REDACTED]", text)
         self.assertEqual(item["verdict"], None)
 
+    def test_json_yaml_and_toml_secrets_are_redacted_in_file_snippets(self) -> None:
+        config = self.write(
+            "work/config.json",
+            '{"name": "web", "api_key": "synthetic-json-placeholder-value"}\n',
+        )
+        yaml_file = self.write(
+            "work/settings.yaml", "api_key: synthetic-yaml-placeholder-value\n"
+        )
+        toml_file = self.write(
+            "work/settings.toml", 'token = "synthetic-toml-placeholder-value"\n'
+        )
+        notes = self.write(
+            "work/notes.md",
+            "standalone ghp_synthetic1234567890abcdef\n"
+            "aws AKIASYNTH0123456789ABCDEF\n"
+            "slack xoxb-000000000000-000000000000-placeholder\n",
+        )
+        for path in (config, yaml_file, toml_file, notes):
+            self.add_row(path, mtime_utc=utc_days_ago(1))
+
+        dossiers = dossier.build_dossiers(self.connection, now=NOW)
+        serialized = self.json(dossiers)
+        for secret in (
+            "synthetic-json-placeholder-value",
+            "synthetic-yaml-placeholder-value",
+            "synthetic-toml-placeholder-value",
+            "ghp_synthetic1234567890abcdef",
+            "AKIASYNTH0123456789ABCDEF",
+            "xoxb-000000000000-000000000000-placeholder",
+        ):
+            with self.subTest(secret=secret):
+                self.assertNotIn(secret, serialized)
+        self.assertIn("[REDACTED]", serialized)
+
+    def test_nested_secret_paths_are_never_opened_by_dossier_build(self) -> None:
+        sentinel = "TRIAGE_FIXTURE_SENTINEL_NOT_A_SECRET"
+        secret_paths = [
+            self.write("work/.env", f"{sentinel}=placeholder-not-a-secret\n"),
+            self.write("work/.env.local", f"{sentinel}=placeholder-not-a-secret\n"),
+            self.write("work/.envrc", f"export TOKEN={sentinel}\n"),
+            self.write("work/.npmrc", f"//registry.invalid/:_authToken={sentinel}\n"),
+            self.write(
+                "work/.git-credentials", f"https://user:{sentinel}@example.invalid\n"
+            ),
+            self.write("work/.aws/credentials", f"aws_access_key_id = {sentinel}\n"),
+            self.write("work/.aws/config", f"region = {sentinel}\n"),
+            self.write("work/.kube/config", f"token: {sentinel}\n"),
+            self.write(
+                "work/.docker/config.json",
+                json.dumps({"auth": sentinel}) + "\n",
+            ),
+            self.write("work/keys/backup.ppk", f"PuTTY-User-Key-File: {sentinel}\n"),
+        ]
+        readme = self.write("work/README.md", "# Safe readme\n")
+        for path in (*secret_paths, readme):
+            self.add_row(path, mtime_utc=utc_days_ago(1))
+
+        secret_names = {str(path).casefold() for path in secret_paths}
+        real_open = builtins.open
+
+        def guarded_open(file: object, *args: object, **kwargs: object):
+            if str(file).casefold() in secret_names:
+                raise AssertionError("dossier builder attempted to open a secret path")
+            return real_open(file, *args, **kwargs)
+
+        with mock.patch("builtins.open", side_effect=guarded_open):
+            dossiers = dossier.build_dossiers(self.connection, now=NOW)
+
+        serialized = self.json(dossiers)
+        self.assertNotIn(sentinel, serialized)
+        for path in secret_paths:
+            self.assertNotIn(str(path), serialized)
+        self.assertEqual(len(dossiers), 1)
+        self.assertEqual(dossiers[0]["target_type"], "file")
+
+        with mock.patch(
+            "builtins.open", side_effect=AssertionError("must not open secret path")
+        ):
+            for path in secret_paths:
+                with self.subTest(path=path):
+                    self.assertIsNone(dossier.extract_text_snippet(path))
+
     def test_env_files_are_never_opened_by_dossier_build(self) -> None:
         sentinel = "TRIAGE_FIXTURE_SENTINEL_NOT_A_SECRET"
         env_path = self.write("work/.env", f"{sentinel}=placeholder-not-a-secret\n")

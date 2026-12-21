@@ -513,6 +513,8 @@ class LlmTestCase(unittest.TestCase):
 
     def test_no_secret_in_logs_sqlite_or_llm_reason(self) -> None:
         first = self.add_file("one.txt")
+        json_secret = "synthetic-json-placeholder-value"
+        token_secret = "ghp_synthetic1234567890abcdef"
         transport = RecordedTransport(
             [
                 llm.HttpResponse(
@@ -524,7 +526,10 @@ class LlmTestCase(unittest.TestCase):
                     verdicts=[
                         verdict(
                             f"file:{first}",
-                            reason=f"leaked api_key={FAKE_KEY} in model output",
+                            reason=(
+                                f"leaked api_key={FAKE_KEY} in model output "
+                                f'{{"api_key": "{json_secret}"}} {token_secret}'
+                            ),
                         )
                     ]
                 ),
@@ -540,19 +545,60 @@ class LlmTestCase(unittest.TestCase):
 
         self.assertEqual(result.batches_failed, 1)
         self.assertEqual(result.batches_completed, 1)
-        self.assertNotIn(FAKE_KEY, "\n".join(captured.output))
+        logs = "\n".join(captured.output)
+        for secret in (FAKE_KEY, json_secret, token_secret):
+            with self.subTest(secret=secret):
+                self.assertNotIn(secret, logs)
 
         texts: list[str] = []
         for table in ("llm_batches", "triage_decisions"):
             for row in self.connection.execute(f"SELECT * FROM {table}").fetchall():
                 texts.extend(str(value) for value in tuple(row) if value is not None)
         joined = "\n".join(texts)
-        self.assertNotIn(FAKE_KEY, joined)
-        self.assertNotIn("user:pass", joined)
+        for secret in (FAKE_KEY, json_secret, token_secret, "user:pass"):
+            with self.subTest(secret=secret):
+                self.assertNotIn(secret, joined)
         self.assertIn("[REDACTED]", self.decisions()[first]["reason"])
 
         for request in transport.requests:
             self.assertNotIn("user:pass", request.url)
+
+    def test_dossier_secret_snippet_is_redacted_in_llm_request_and_sqlite(self) -> None:
+        json_secret = "synthetic-json-placeholder-value"
+        token_secret = "sk-proj-synthetic1234567890"
+        fixture = self.root / "fixtures" / "config.json"
+        fixture.parent.mkdir(parents=True, exist_ok=True)
+        fixture.write_text(
+            '{"api_key": "synthetic-json-placeholder-value", '
+            '"token": "sk-proj-synthetic1234567890"}\n',
+            encoding="utf-8",
+        )
+        file_id = self.add_file("config.json")
+        dossiers = dossier.build_dossiers(self.connection)
+        self.assertEqual(len(dossiers), 1)
+        batches = dossier.plan_batches(dossiers)
+        transport = RecordedTransport(
+            [chat_response(verdicts=[verdict(f"file:{file_id}")])]
+        )
+
+        result = self.run_batches(list(batches), transport)
+
+        self.assertEqual(result.batches_completed, 1)
+        self.assertEqual(len(transport.requests), 1)
+        request_body = transport.requests[0].body.decode("utf-8")
+        self.assertIn("[REDACTED]", request_body)
+        for secret in (json_secret, token_secret):
+            with self.subTest(secret=secret):
+                self.assertNotIn(secret, request_body)
+                self.assertNotIn(secret, self.decisions()[file_id]["reason"])
+        texts: list[str] = []
+        for table in ("llm_batches", "triage_decisions"):
+            for row in self.connection.execute(f"SELECT * FROM {table}").fetchall():
+                texts.extend(str(value) for value in tuple(row) if value is not None)
+        joined = "\n".join(texts)
+        for secret in (json_secret, token_secret):
+            with self.subTest(secret=secret):
+                self.assertNotIn(secret, joined)
 
     def test_operator_decisions_are_never_overwritten(self) -> None:
         first = self.add_file("one.txt")

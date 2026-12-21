@@ -94,7 +94,10 @@ _BROWSER_SUBPATHS: tuple[tuple[tuple[str, ...], str], ...] = (
 _SECRET_FILE_NAMES: frozenset[str] = frozenset(
     {
         ".env",
+        ".envrc",
         ".netrc",
+        ".npmrc",
+        ".git-credentials",
         ".pgpass",
         "id_rsa",
         "id_dsa",
@@ -107,7 +110,43 @@ _SECRET_FILE_NAMES: frozenset[str] = frozenset(
         "secrets.yml",
     }
 )
-_SECRET_FILE_SUFFIXES: tuple[str, ...] = (".pem", ".key", ".pfx", ".p12")
+_SECRET_FILE_SUFFIXES: tuple[str, ...] = (".pem", ".key", ".pfx", ".p12", ".ppk")
+_SECRET_PATH_TAILS: tuple[tuple[str, ...], ...] = (
+    (".aws", "credentials"),
+    (".aws", "config"),
+    (".kube", "config"),
+    (".docker", "config.json"),
+)
+
+# Minimum patterns that config ``deny_list.secret_files`` must retain.  Config may
+# add stricter patterns, but it can never remove the hardcoded floor.
+SECRET_FILE_FLOOR: tuple[str, ...] = (
+    ".env",
+    ".env.*",
+    ".envrc",
+    ".netrc",
+    ".npmrc",
+    ".git-credentials",
+    ".pgpass",
+    "id_rsa",
+    "id_dsa",
+    "id_ecdsa",
+    "id_ed25519",
+    "credentials",
+    "credentials.json",
+    "secrets.json",
+    "secrets.yaml",
+    "secrets.yml",
+    ".aws/credentials",
+    ".aws/config",
+    ".kube/config",
+    ".docker/config.json",
+    "*.pem",
+    "*.key",
+    "*.pfx",
+    "*.p12",
+    "*.ppk",
+)
 
 # Config keys that must never contain a plaintext secret value.
 _PLAINTEXT_SECRET_KEYS: frozenset[str] = frozenset(
@@ -191,12 +230,20 @@ def _contains_sequence(parts: list[str], sequence: tuple[str, ...]) -> bool:
 def is_secret_path(path: str | os.PathLike[str]) -> bool:
     """Return True for files that may contain credentials (never open them)."""
 
-    name = os.path.basename(normalize_path(path))
+    _drive, parts = _split_parts(normalize_path(path))
+    if not parts:
+        return False
+    name = parts[-1]
     if name in _SECRET_FILE_NAMES:
         return True
     if name.startswith(".env."):
         return True
-    return name.endswith(_SECRET_FILE_SUFFIXES)
+    if name.endswith(_SECRET_FILE_SUFFIXES):
+        return True
+    for tail in _SECRET_PATH_TAILS:
+        if len(parts) >= len(tail) and tuple(parts[-len(tail) :]) == tail:
+            return True
+    return False
 
 
 def _normalize_extra_deny(extra_deny: Iterable[str | os.PathLike[str]] | None) -> list[str]:
@@ -355,6 +402,60 @@ def walk_safe(
 # Redaction
 # --------------------------------------------------------------------------- #
 
+_SECRET_KEY_PATTERN = (
+    r"(?:[A-Za-z0-9]+[_-])*"
+    r"(?:api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|"
+    r"client[_-]?secret|secret|token|password|passwd|pwd|auth)"
+)
+_QUOTED_VALUE = (
+    r"""(?P<qv>["'])(?:(?!(?P=qv))[^\\\r\n]|\\[^\r\n]){0,4096}(?P=qv)"""
+)
+_QUOTED_KEY_VALUE = re.compile(
+    r"""(?i)(?P<qkey>(?P<qk>["'])"""
+    + _SECRET_KEY_PATTERN
+    + r"""(?P=qk))(?P<sep>\s{0,32}[:=]\s{0,32})"""
+    + _QUOTED_VALUE
+)
+_QUOTED_VALUE_ASSIGNMENT = re.compile(
+    r"""(?i)(?<![A-Za-z0-9_"'.-])(?P<key>"""
+    + _SECRET_KEY_PATTERN
+    + r""")(?P<sep>\s{0,32}[:=]\s{0,32})"""
+    + _QUOTED_VALUE
+)
+_UNQUOTED_VALUE_ASSIGNMENT = re.compile(
+    r"""(?i)(?<![A-Za-z0-9_"'.-])(?P<key>"""
+    + _SECRET_KEY_PATTERN
+    + r""")(?P<sep>\s{0,32}[:=]\s{0,32})(?!\[REDACTED\])(?!["'])"""
+    r"""(?P<val>[^\s,;"'\[\]{}#]{1,4096})"""
+)
+
+_TOKEN_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # OpenAI/Anthropic-style secret keys.
+    re.compile(
+        r"(?i)(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{8,512}(?![A-Za-z0-9_-])"
+    ),
+    # GitHub classic and fine-grained personal access tokens.
+    re.compile(
+        r"(?i)(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{8,255}|"
+        r"github_pat_[A-Za-z0-9_]{8,255})(?![A-Za-z0-9_])"
+    ),
+    # AWS access-key IDs.
+    re.compile(r"(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{12,32}(?![A-Za-z0-9])"),
+    # Slack tokens.
+    re.compile(
+        r"(?i)(?<![A-Za-z0-9-])xox[baprs]-[A-Za-z0-9-]{8,255}(?![A-Za-z0-9-])"
+    ),
+    # Google API keys.
+    re.compile(
+        r"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{8,255}(?![A-Za-z0-9_-])"
+    ),
+    # Standalone JWTs (header.payload.signature).
+    re.compile(
+        r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{1,512}\."
+        r"eyJ[A-Za-z0-9_-]{1,512}\.[A-Za-z0-9_-]{0,512}(?![A-Za-z0-9_-])"
+    ),
+)
+
 _REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
@@ -370,12 +471,16 @@ _REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         r"\1" + REDACTED,
     ),
     (
-        re.compile(
-            r"(?i)\b((?:[A-Za-z0-9]+[_-])*(?:api[_-]?key|access[_-]?key|"
-            r"client[_-]?secret|secret|token|password|passwd|pwd|auth)\s*[=:]\s*)"
-            r"(?!\[REDACTED\])([^\s,;\"']+)"
-        ),
-        r"\1" + REDACTED,
+        _QUOTED_KEY_VALUE,
+        r"\g<qkey>\g<sep>\g<qv>" + REDACTED + r"\g<qv>",
+    ),
+    (
+        _QUOTED_VALUE_ASSIGNMENT,
+        r"\g<key>\g<sep>\g<qv>" + REDACTED + r"\g<qv>",
+    ),
+    (
+        _UNQUOTED_VALUE_ASSIGNMENT,
+        r"\g<key>\g<sep>" + REDACTED,
     ),
     (
         re.compile(r"(?i)([a-z][a-z0-9+.-]*://[^/\s:@]+:)([^@\s/]+)(@)"),
@@ -385,8 +490,9 @@ _REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         re.compile(r"(?i)\b(bearer\s+)([A-Za-z0-9._~+/=-]{8,})"),
         r"\1" + REDACTED,
     ),
+    *((pattern, REDACTED) for pattern in _TOKEN_PATTERNS),
     (
-        re.compile(r"(?i)(?<![\w.-])(\.env(?:\.[\w-]+)?)(?![\w.-])"),
+        re.compile(r"(?i)(?<![\w.-])(\.env(?:\.[\w-]+)?|\.envrc)(?![\w.-])"),
         REDACTED_ENV_FILE,
     ),
 )
@@ -492,6 +598,22 @@ def validate_config(config: Mapping[str, Any]) -> None:
     deny_list = config.get("deny_list")
     if not isinstance(deny_list, Mapping) or deny_list.get("immutable") is not True:
         raise ConfigError("deny_list.immutable must be true")
+    secret_files = deny_list.get("secret_files")
+    if not isinstance(secret_files, list) or not all(
+        isinstance(entry, str) and entry.strip() for entry in secret_files
+    ):
+        raise ConfigError("deny_list.secret_files must be a JSON array of strings")
+    configured_secret_files = {entry.strip().casefold() for entry in secret_files}
+    missing = [
+        pattern
+        for pattern in SECRET_FILE_FLOOR
+        if pattern.casefold() not in configured_secret_files
+    ]
+    if missing:
+        raise ConfigError(
+            "deny_list.secret_files cannot remove hardcoded protections: "
+            + ", ".join(missing)
+        )
 
     _reject_plaintext_secrets(config)
 
