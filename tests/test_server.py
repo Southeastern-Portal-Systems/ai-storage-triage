@@ -616,6 +616,31 @@ class ServerTestCase(unittest.TestCase):
         ).fetchone()
         self.assertEqual(action["status"], "restored")
 
+    def test_invalid_batch_ids_are_rejected_by_batch_routes(self) -> None:
+        self.start_server()
+        for path in (
+            "/api/quarantine/batches/..",
+            "/api/quarantine/batches/CON",
+            "/api/quarantine/batches/bad%2Fid",
+        ):
+            with self.subTest(path=path):
+                status, _headers, payload = self.json_call("GET", path)
+                self.assertEqual(status, 400)
+                self.assertEqual(payload["error"], "invalid_batch")
+        for path in (
+            "/api/quarantine/batches/../rollback",
+            "/api/quarantine/batches/CON/rollback",
+            "/api/quarantine/batches/bad%2Fid/rollback",
+        ):
+            with self.subTest(path=path):
+                status, _headers, payload = self.json_call(
+                    "POST",
+                    path,
+                    {"dry_run": False, "confirm": True},
+                )
+                self.assertEqual(status, 400)
+                self.assertEqual(payload["error"], "invalid_batch")
+
     def test_single_file_rollback_endpoint(self) -> None:
         file_id, path = self.add_file("single.txt", content=b"single file")
         self.add_decision(file_id, verdict="quarantine", confidence=0.96)

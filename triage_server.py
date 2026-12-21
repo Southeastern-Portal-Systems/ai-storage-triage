@@ -97,8 +97,8 @@ _CSP = (
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
 _DECISION_OVERRIDE_RE = re.compile(r"^/api/decisions/(\d+)/override$")
-_BATCH_DETAIL_RE = re.compile(r"^/api/quarantine/batches/([^/]+)$")
-_BATCH_ROLLBACK_RE = re.compile(r"^/api/quarantine/batches/([^/]+)/rollback$")
+_BATCH_DETAIL_RE = re.compile(r"^/api/quarantine/batches/(.+)$")
+_BATCH_ROLLBACK_RE = re.compile(r"^/api/quarantine/batches/(.+)/rollback$")
 _ACTION_ROLLBACK_RE = re.compile(r"^/api/quarantine/actions/(\d+)/rollback$")
 
 logger = logging.getLogger("triage_server")
@@ -694,6 +694,13 @@ def override_decision(
 # --------------------------------------------------------------------------- #
 
 
+def _validated_batch_id(batch_id: Any) -> str:
+    try:
+        return executor.validate_batch_id(batch_id)
+    except ValueError as error:
+        raise ApiError(400, "invalid_batch", str(error)) from error
+
+
 def list_quarantine_batches(connection: sqlite3.Connection) -> dict[str, Any]:
     batches = executor.list_batches(connection)
     totals = connection.execute(
@@ -734,14 +741,15 @@ def _action_payload(row: sqlite3.Row) -> dict[str, Any]:
 def quarantine_batch_detail(
     connection: sqlite3.Connection, batch_id: str
 ) -> dict[str, Any]:
+    validated_batch = _validated_batch_id(batch_id)
     rows = connection.execute(
         "SELECT * FROM quarantine_actions WHERE batch_id = ? ORDER BY action_id",
-        (str(batch_id),),
+        (validated_batch,),
     ).fetchall()
     if not rows:
         raise ApiError(404, "not_found", "quarantine batch does not exist")
     return {
-        "batch_id": str(batch_id),
+        "batch_id": validated_batch,
         "actions": [_action_payload(row) for row in rows],
     }
 
@@ -763,10 +771,9 @@ def _rollback_options(payload: Mapping[str, Any]) -> tuple[bool, bool]:
 def rollback_batch(
     connection: sqlite3.Connection, batch_id: str, payload: Mapping[str, Any]
 ) -> dict[str, Any]:
+    validated_batch = _validated_batch_id(batch_id)
     dry_run, _confirm = _rollback_options(payload)
-    if not str(batch_id).strip():
-        raise ApiError(400, "invalid_batch", "batch id is required")
-    result = executor.rollback_batch(connection, str(batch_id), dry_run=dry_run)
+    result = executor.rollback_batch(connection, validated_batch, dry_run=dry_run)
     return {"dry_run": dry_run, "result": result.as_dict()}
 
 
@@ -959,8 +966,9 @@ class TriageRequestHandler(BaseHTTPRequestHandler):
             return
         match = _BATCH_DETAIL_RE.fullmatch(path)
         if match:
+            batch_id = _validated_batch_id(match.group(1))
             with open_database(self.server.db_path) as connection:
-                self._send_json(200, quarantine_batch_detail(connection, match.group(1)))
+                self._send_json(200, quarantine_batch_detail(connection, batch_id))
             return
         raise ApiError(404, "not_found", "unknown endpoint")
 
@@ -979,8 +987,9 @@ class TriageRequestHandler(BaseHTTPRequestHandler):
 
         match = _BATCH_ROLLBACK_RE.fullmatch(path)
         if match:
+            batch_id = _validated_batch_id(match.group(1))
             with open_database(self.server.db_path) as connection:
-                response = rollback_batch(connection, match.group(1), payload)
+                response = rollback_batch(connection, batch_id, payload)
             self._send_json(200, response)
             return
 

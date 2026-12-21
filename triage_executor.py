@@ -30,6 +30,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import os
+import re
 import shutil
 import sqlite3
 import stat
@@ -48,6 +49,18 @@ DEFAULT_MIN_CONFIDENCE = 0.90
 DEFAULT_PURGE_AFTER_DAYS = 30
 COPY_CHUNK_BYTES = 1024 * 1024
 _PARTIAL_PREFIX = ".triage-part-"
+_BATCH_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{index}" for index in range(1, 10)),
+        *(f"LPT{index}" for index in range(1, 10)),
+    }
+)
+_INVALID_PATH_CHARS = frozenset({"\x00", "<", ">", ":", '"', "/", "\\", "|", "?", "*"})
 
 ITEM_STATUSES: tuple[str, ...] = (
     "planned",
@@ -161,6 +174,141 @@ def _volume_root(path: str | os.PathLike[str]) -> Path:
     return Path(drive + os.sep) if drive else Path(os.sep)
 
 
+def validate_batch_id(batch_id: Any) -> str:
+    """Return a validated batch id or raise :class:`ValueError`.
+
+    Batch ids become path components, so they are restricted to a conservative
+    ASCII alphabet and can never traverse, escape, or name a Windows device.
+    """
+
+    if not isinstance(batch_id, str):
+        raise ValueError("batch_id must be a string")
+    if not _BATCH_ID_RE.fullmatch(batch_id) or ".." in batch_id:
+        raise ValueError("batch_id must be 1-64 ASCII letters, digits, '.', '_' or '-'")
+    if batch_id.endswith((".", " ")):
+        raise ValueError("batch_id must not end with a dot or space")
+    stem = batch_id.split(".", 1)[0].rstrip(" .").upper()
+    if stem in _WINDOWS_RESERVED_NAMES:
+        raise ValueError("batch_id must not be a Windows reserved device name")
+    return batch_id
+
+
+def _validate_path_component(component: str) -> str:
+    if not component or component in (".", ".."):
+        raise ValueError("path contains an empty or traversal component")
+    if any(char in _INVALID_PATH_CHARS for char in component):
+        raise ValueError("path component contains invalid characters")
+    if component.endswith((".", " ")):
+        raise ValueError("path component must not end with a dot or space")
+    stem = component.split(".", 1)[0].rstrip(" .").upper()
+    if stem in _WINDOWS_RESERVED_NAMES:
+        raise ValueError("path component is a Windows reserved device name")
+    return component
+
+
+def _validate_path_form(path: str | os.PathLike[str]) -> str:
+    """Validate an untrusted path string without touching the filesystem."""
+
+    try:
+        raw = os.fspath(path)
+    except TypeError as error:
+        raise ValueError("path must be a non-empty string") from error
+    if not isinstance(raw, str) or not raw:
+        raise ValueError("path must be a non-empty string")
+    separators_normalized = raw.replace("/", "\\")
+    if separators_normalized.startswith(("\\\\?\\", "\\\\.\\")):
+        raise ValueError("device namespace path forms are not allowed")
+    if "\x00" in raw:
+        raise ValueError("path must not contain NUL")
+    drive, tail = os.path.splitdrive(raw)
+    if drive and not os.path.isabs(raw):
+        raise ValueError("drive-relative path forms are not allowed")
+    if ":" in tail:
+        raise ValueError("alternate data streams or extra drive colons are not allowed")
+    for component in re.split(r"[\\/]+", tail):
+        if component:
+            _validate_path_component(component)
+    return raw
+
+
+def _validate_relative_path(relative: Path) -> Path:
+    if relative.is_absolute() or relative.drive:
+        raise ValueError("relative path must not be absolute or drive-qualified")
+    for component in relative.parts:
+        _validate_path_component(component)
+    return relative
+
+
+def validate_quarantine_root(
+    drive_root: str | os.PathLike[str] | None,
+    quarantine_root: str | os.PathLike[str] | None,
+) -> Path | None:
+    """Return the canonical quarantine root for an explicit drive root.
+
+    ``quarantine_root`` is accepted only as an explicit confirmation of
+    ``<drive_root>/_QUARANTINE``; it can never relocate quarantine outside that
+    boundary.  With no ``drive_root`` the caller derives each source's volume root.
+    """
+
+    if drive_root is None:
+        if quarantine_root is not None:
+            raise ValueError("quarantine_root requires an explicit drive_root")
+        return None
+    _validate_path_form(drive_root)
+    root = Path(_absolute(drive_root))
+    expected = root / QUARANTINE_FOLDER_NAME
+    if quarantine_root is not None:
+        _validate_path_form(quarantine_root)
+        candidate = Path(_absolute(quarantine_root))
+        if guardrails.normalize_path(candidate) != guardrails.normalize_path(expected):
+            raise ValueError("quarantine_root must equal <drive_root>/_QUARANTINE")
+    return expected
+
+
+def _quarantine_path_structure(
+    path: str | os.PathLike[str], batch_id: Any
+) -> tuple[Path, Path, Path]:
+    """Validate a stored quarantine path and return ``(root, qroot, batch_root)``."""
+
+    _validate_path_form(path)
+    raw_path = os.fspath(path)
+    if not os.path.isabs(raw_path):
+        raise ValueError("quarantine path must be absolute")
+    validated_batch = validate_batch_id(batch_id)
+    absolute = Path(_absolute(raw_path))
+    parts = absolute.parts
+    matches = [
+        index
+        for index, component in enumerate(parts)
+        if component.casefold() == QUARANTINE_FOLDER_NAME.casefold()
+    ]
+    if len(matches) != 1:
+        raise ValueError("quarantine path must contain exactly one _QUARANTINE folder")
+    index = matches[0]
+    if index == 0 or index + 2 >= len(parts):
+        raise ValueError("quarantine path is not inside a batch folder")
+    actual_batch = parts[index + 1]
+    _validate_path_component(actual_batch)
+    if actual_batch.casefold() != validated_batch.casefold():
+        raise ValueError("quarantine path is not inside its recorded batch folder")
+    for component in parts[index + 2 :]:
+        _validate_path_component(component)
+
+    root = Path(*parts[:index])
+    qroot = root / QUARANTINE_FOLDER_NAME
+    batch_root = qroot / actual_batch
+    canonical_path = guardrails.normalize_path(absolute)
+    canonical_qroot = guardrails.normalize_path(qroot)
+    canonical_batch_root = guardrails.normalize_path(batch_root)
+    if canonical_path in (canonical_qroot, canonical_batch_root):
+        raise ValueError("quarantine path must point to a file inside its batch folder")
+    if not _is_within(canonical_path, canonical_qroot):
+        raise ValueError("quarantine path is outside the canonical quarantine root")
+    if not _is_within(canonical_path, canonical_batch_root):
+        raise ValueError("quarantine path is outside its batch folder")
+    return root, qroot, batch_root
+
+
 def _is_within(path: str | os.PathLike[str], root: str | os.PathLike[str]) -> bool:
     candidate = guardrails.normalize_path(path).rstrip("\\/")
     anchor = guardrails.normalize_path(root).rstrip("\\/")
@@ -179,21 +327,6 @@ def _relative_to_root(path: str, root: str) -> Path | None:
     if relative == os.pardir or relative.startswith(os.pardir + os.sep):
         return None
     return Path(relative)
-
-
-def _has_quarantine_component(path: str | os.PathLike[str]) -> bool:
-    wanted = QUARANTINE_FOLDER_NAME.casefold()
-    return any(part.casefold() == wanted for part in Path(_absolute(path)).parts)
-
-
-def _quarantine_root_for(path: str | os.PathLike[str]) -> str | None:
-    """Return the nearest ``_QUARANTINE`` ancestor of ``path`` (or ``None``)."""
-
-    current = Path(_absolute(path))
-    for parent in current.parents:
-        if parent.name.casefold() == QUARANTINE_FOLDER_NAME.casefold():
-            return str(parent)
-    return None
 
 
 def _same_device(first: str, second: str) -> bool:
@@ -318,14 +451,14 @@ def new_batch_id(
     if current.tzinfo is None:
         current = current.replace(tzinfo=timezone.utc)
     base = current.astimezone(timezone.utc).strftime("batch-%Y%m%dT%H%M%SZ")
-    candidate = base
+    candidate = validate_batch_id(base)
     suffix = 1
     while connection.execute(
         "SELECT 1 FROM quarantine_actions WHERE batch_id = ? LIMIT 1",
         (candidate,),
     ).fetchone():
         suffix += 1
-        candidate = f"{base}-{suffix:02d}"
+        candidate = validate_batch_id(f"{base}-{suffix:02d}")
     return candidate
 
 
@@ -410,8 +543,8 @@ def execute_quarantine(
 
     ``drive_root`` changes the base used to preserve relative paths and defaults
     to each file's volume root.  Tests pass a synthetic drive root so nothing can
-    ever touch a real volume.  ``quarantine_root`` overrides the
-    ``<root>/_QUARANTINE`` location.
+    ever touch a real volume.  ``quarantine_root`` is accepted only with an explicit
+    ``drive_root`` and must equal ``<drive_root>/_QUARANTINE``.
     """
 
     if connection.row_factory is None:
@@ -421,16 +554,38 @@ def execute_quarantine(
     if limit is not None and int(limit) < 0:
         raise ValueError("limit must be non-negative")
 
+    explicit_qroot = validate_quarantine_root(drive_root, quarantine_root)
+    explicit_root = explicit_qroot.parent if explicit_qroot is not None else None
     current = now or datetime.now(timezone.utc)
     now_iso = schema.to_utc_iso(current.timestamp()) or schema.utc_now_iso()
-    batch = batch_id or new_batch_id(connection, now=current)
+    if batch_id is not None:
+        batch = validate_batch_id(batch_id)
+    else:
+        batch = new_batch_id(connection, now=current)
     rows = _candidate_rows(connection, float(min_confidence), limit)
 
     items: list[QuarantineItem] = []
     for row in rows:
-        original = _absolute(row["abs_path"])
         file_id = int(row["file_id"])
         size = int(row["db_size"] or 0)
+        raw_original = row["abs_path"]
+        try:
+            _validate_path_form(raw_original)
+        except ValueError as error:
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=str(raw_original or ""),
+                    quarantine_path="",
+                    size_bytes=size,
+                    status="blocked",
+                    reason=guardrails.redact_text(f"invalid source path: {error}"),
+                )
+            )
+            if not dry_run:
+                _block_decision(connection, int(row["decision_id"]), now_iso)
+            continue
+        original = _absolute(raw_original)
 
         # Guardrails run before *any* filesystem metadata call so a forged
         # protected-path row is rejected without even stat-ing the path.
@@ -455,7 +610,7 @@ def execute_quarantine(
             )
             continue
 
-        if drive_root is not None and not _is_within(original, drive_root):
+        if explicit_root is not None and not _is_within(original, explicit_root):
             items.append(
                 QuarantineItem(
                     file_id=file_id,
@@ -468,7 +623,7 @@ def execute_quarantine(
             )
             continue
 
-        root = Path(_absolute(drive_root)) if drive_root is not None else _volume_root(original)
+        root = explicit_root if explicit_root is not None else _volume_root(original)
         relative = _relative_to_root(original, str(root))
         if relative is None or not relative.parts:
             items.append(
@@ -482,15 +637,45 @@ def execute_quarantine(
                 )
             )
             continue
+        try:
+            relative = _validate_relative_path(relative)
+        except ValueError as error:
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=original,
+                    quarantine_path="",
+                    size_bytes=size,
+                    status="blocked",
+                    reason=guardrails.redact_text(
+                        f"unsafe relative source path: {error}"
+                    ),
+                )
+            )
+            if not dry_run:
+                _block_decision(connection, int(row["decision_id"]), now_iso)
+            continue
 
-        qroot = (
-            Path(_absolute(quarantine_root))
-            if quarantine_root is not None
-            else root / QUARANTINE_FOLDER_NAME
+        expected_qroot = root / QUARANTINE_FOLDER_NAME
+        qroot = explicit_qroot if explicit_qroot is not None else expected_qroot
+        batch_root = qroot / batch
+        destination_path = batch_root / relative
+        destination = str(destination_path)
+        canonical_expected_qroot = guardrails.normalize_path(expected_qroot)
+        canonical_qroot = guardrails.normalize_path(qroot)
+        canonical_batch_root = guardrails.normalize_path(batch_root)
+        canonical_expected_batch_root = guardrails.normalize_path(
+            expected_qroot / batch
         )
-        destination = str(qroot / batch / relative)
-        batch_root = str(qroot / batch)
-        if not _is_within(destination, batch_root) or destination == original:
+        canonical_destination = guardrails.normalize_path(destination_path)
+        if (
+            canonical_qroot != canonical_expected_qroot
+            or canonical_batch_root != canonical_expected_batch_root
+            or not _is_within(canonical_destination, canonical_batch_root)
+            or canonical_destination == canonical_batch_root
+            or canonical_destination == guardrails.normalize_path(original)
+            or not _is_within(canonical_destination, canonical_qroot)
+        ):
             items.append(
                 QuarantineItem(
                     file_id=file_id,
@@ -649,22 +834,33 @@ def _rollback_rows(
 
     for row in rows:
         action_id = int(row["action_id"])
-        source = _absolute(row["quarantine_path"])
-        destination = _absolute(row["original_path"])
         file_id = int(row["file_id"]) if row["file_id"] is not None else None
-
-        if not _has_quarantine_component(source):
+        size = int(row["size_bytes"] or 0)
+        raw_source = row["quarantine_path"]
+        raw_destination = row["original_path"]
+        try:
+            _validate_path_form(raw_destination)
+            _validate_path_form(raw_source)
+            _structure_root, qroot, _batch_root = _quarantine_path_structure(
+                raw_source, row["batch_id"]
+            )
+        except (TypeError, ValueError) as error:
             items.append(
                 QuarantineItem(
                     file_id=file_id,
-                    original_path=destination,
-                    quarantine_path=source,
-                    size_bytes=int(row["size_bytes"] or 0),
+                    original_path=str(raw_destination or ""),
+                    quarantine_path=str(raw_source or ""),
+                    size_bytes=size,
                     status="blocked",
-                    reason="source is not inside a _QUARANTINE folder",
+                    reason=guardrails.redact_text(
+                        f"quarantine path failed containment check: {error}"
+                    ),
                 )
             )
             continue
+        source = _absolute(raw_source)
+        destination = _absolute(raw_destination)
+
         if guardrails.is_reparse_point(source):
             items.append(
                 QuarantineItem(
@@ -773,16 +969,14 @@ def _rollback_rows(
                 except OSError:
                     pass
                 raise
-            _prune_empty_parents(
-                os.path.dirname(source), _quarantine_root_for(source)
-            )
+            _prune_empty_parents(os.path.dirname(source), str(qroot))
         except (OSError, sqlite3.Error) as error:
             items.append(
                 QuarantineItem(
                     file_id=file_id,
                     original_path=destination,
                     quarantine_path=source,
-                    size_bytes=int(row["size_bytes"] or 0),
+                    size_bytes=size,
                     status="failed",
                     reason=guardrails.redact_text(str(error)),
                 )
@@ -794,7 +988,7 @@ def _rollback_rows(
                 file_id=file_id,
                 original_path=destination,
                 quarantine_path=source,
-                size_bytes=int(row["size_bytes"] or 0),
+                size_bytes=size,
                 status="restored",
                 reason="",
             )
@@ -813,8 +1007,7 @@ def rollback_batch(
 ) -> QuarantineResult:
     """Restore every live quarantined action in ``batch_id`` to its original path."""
 
-    if not batch_id or not str(batch_id).strip():
-        raise ValueError("batch_id must not be empty")
+    validated_batch = validate_batch_id(batch_id)
     if connection.row_factory is None:
         connection.row_factory = sqlite3.Row
     current = now or datetime.now(timezone.utc)
@@ -822,7 +1015,7 @@ def rollback_batch(
     rows = connection.execute(
         "SELECT * FROM quarantine_actions "
         "WHERE batch_id = ? AND status = 'quarantined' ORDER BY action_id",
-        (str(batch_id),),
+        (validated_batch,),
     ).fetchall()
     return _rollback_rows(
         connection, rows, dry_run=dry_run, extra_deny=extra_deny, now_iso=now_iso
@@ -879,6 +1072,9 @@ def purge_quarantine(
 
     if float(older_than_days) < 0:
         raise ValueError("older_than_days must be non-negative")
+    validated_filter = (
+        validate_batch_id(batch_id) if batch_id is not None else None
+    )
     if connection.row_factory is None:
         connection.row_factory = sqlite3.Row
 
@@ -897,9 +1093,9 @@ def purge_quarantine(
         "WHERE status = 'quarantined' AND moved_at <= ?"
     )
     params: list[Any] = [cutoff]
-    if batch_id:
+    if validated_filter is not None:
         sql += " AND batch_id = ?"
-        params.append(str(batch_id))
+        params.append(validated_filter)
     sql += " ORDER BY moved_at, action_id"
     rows = connection.execute(sql, params).fetchall()
 
@@ -908,29 +1104,39 @@ def purge_quarantine(
 
     for row in rows:
         action_id = int(row["action_id"])
-        source = _absolute(row["quarantine_path"])
         size = int(row["size_bytes"] or 0)
         file_id = int(row["file_id"]) if row["file_id"] is not None else None
-
-        if not _has_quarantine_component(source):
+        raw_source = row["quarantine_path"]
+        raw_original = row["original_path"]
+        try:
+            _validate_path_form(raw_original)
+            original = _absolute(raw_original)
+            _validate_path_form(raw_source)
+            _structure_root, qroot, _batch_root = _quarantine_path_structure(
+                raw_source, row["batch_id"]
+            )
+        except (TypeError, ValueError) as error:
             items.append(
                 QuarantineItem(
                     file_id=file_id,
-                    original_path=_absolute(row["original_path"]),
-                    quarantine_path=source,
+                    original_path=str(raw_original or ""),
+                    quarantine_path=str(raw_source or ""),
                     size_bytes=size,
                     status="blocked",
-                    reason="source is not inside a _QUARANTINE folder",
+                    reason=guardrails.redact_text(
+                        f"quarantine path failed containment check: {error}"
+                    ),
                 )
             )
             continue
+        source = _absolute(raw_source)
 
         blocked, reason = guardrails.is_protected_path(source, extra_deny=extra_deny)
         if blocked:
             items.append(
                 QuarantineItem(
                     file_id=file_id,
-                    original_path=_absolute(row["original_path"]),
+                    original_path=original,
                     quarantine_path=source,
                     size_bytes=size,
                     status="blocked",
@@ -942,7 +1148,7 @@ def purge_quarantine(
             items.append(
                 QuarantineItem(
                     file_id=file_id,
-                    original_path=_absolute(row["original_path"]),
+                    original_path=original,
                     quarantine_path=source,
                     size_bytes=size,
                     status="blocked",
@@ -954,7 +1160,7 @@ def purge_quarantine(
             items.append(
                 QuarantineItem(
                     file_id=file_id,
-                    original_path=_absolute(row["original_path"]),
+                    original_path=original,
                     quarantine_path=source,
                     size_bytes=size,
                     status="blocked",
@@ -967,7 +1173,7 @@ def purge_quarantine(
             items.append(
                 QuarantineItem(
                     file_id=file_id,
-                    original_path=_absolute(row["original_path"]),
+                    original_path=original,
                     quarantine_path=source,
                     size_bytes=size,
                     status="missing",
@@ -987,7 +1193,7 @@ def purge_quarantine(
             items.append(
                 QuarantineItem(
                     file_id=file_id,
-                    original_path=_absolute(row["original_path"]),
+                    original_path=original,
                     quarantine_path=source,
                     size_bytes=size,
                     status="planned",
@@ -1017,7 +1223,7 @@ def purge_quarantine(
             items.append(
                 QuarantineItem(
                     file_id=file_id,
-                    original_path=_absolute(row["original_path"]),
+                    original_path=original,
                     quarantine_path=source,
                     size_bytes=size,
                     status="failed",
@@ -1026,11 +1232,11 @@ def purge_quarantine(
             )
             continue
 
-        _prune_empty_parents(os.path.dirname(source), _quarantine_root_for(source))
+        _prune_empty_parents(os.path.dirname(source), str(qroot))
         items.append(
             QuarantineItem(
                 file_id=file_id,
-                original_path=_absolute(row["original_path"]),
+                original_path=original,
                 quarantine_path=source,
                 size_bytes=size,
                 status="purged",
@@ -1039,7 +1245,7 @@ def purge_quarantine(
         )
 
     return QuarantineResult(
-        batch_id=str(batch_id) if batch_id else None,
+        batch_id=validated_filter,
         dry_run=dry_run,
         items=tuple(items),
         approval_required=not approved,

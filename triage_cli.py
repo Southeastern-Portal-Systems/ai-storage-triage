@@ -145,7 +145,7 @@ def build_parser() -> argparse.ArgumentParser:
     execute.add_argument(
         "--quarantine-root",
         default=None,
-        help="override <drive-root>/_QUARANTINE",
+        help="must equal <drive-root>/_QUARANTINE (requires --drive-root)",
     )
     execute.add_argument("--limit", type=int, default=None, help="maximum items")
 
@@ -248,6 +248,9 @@ def _run_execute(args: argparse.Namespace, config: dict[str, Any]) -> int:
             if isinstance(llm_config, dict)
             else executor.DEFAULT_MIN_CONFIDENCE
         )
+    if args.batch_id is not None:
+        executor.validate_batch_id(args.batch_id)
+    executor.validate_quarantine_root(args.drive_root, args.quarantine_root)
     connection = schema.connect_database(_resolve_db(args, config))
     try:
         result = executor.execute_quarantine(
@@ -266,9 +269,11 @@ def _run_execute(args: argparse.Namespace, config: dict[str, Any]) -> int:
 
 
 def _run_rollback(args: argparse.Namespace, config: dict[str, Any]) -> int:
+    if args.batch is not None:
+        executor.validate_batch_id(args.batch)
     connection = schema.connect_database(_resolve_db(args, config))
     try:
-        if args.batch:
+        if args.batch is not None:
             result = executor.rollback_batch(
                 connection, args.batch, dry_run=bool(args.dry_run)
             )
@@ -291,6 +296,8 @@ def _run_purge(args: argparse.Namespace, config: dict[str, Any]) -> int:
             if isinstance(quarantine, dict)
             else executor.DEFAULT_PURGE_AFTER_DAYS
         )
+    if args.batch is not None:
+        executor.validate_batch_id(args.batch)
     connection = schema.connect_database(_resolve_db(args, config))
     try:
         result = executor.purge_quarantine(

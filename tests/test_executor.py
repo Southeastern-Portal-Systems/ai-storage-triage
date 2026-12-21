@@ -107,7 +107,328 @@ class ExecutorTestCase(unittest.TestCase):
             "SELECT status FROM files WHERE file_id = ?", (file_id,)
         ).fetchone()["status"]
 
+    def add_action(
+        self,
+        *,
+        batch_id: str,
+        original_path: str,
+        quarantine_path: str,
+        size_bytes: int = 0,
+        moved_at: str | None = None,
+        status: str = "quarantined",
+    ) -> int:
+        cursor = self.connection.execute(
+            "INSERT INTO quarantine_actions ("
+            "batch_id, file_id, original_path, quarantine_path, size_bytes, "
+            "decision_source, confidence, reason, status, moved_at"
+            ") VALUES (?, NULL, ?, ?, ?, 'operator', 1.0, 'fixture', ?, ?)",
+            (
+                batch_id,
+                original_path,
+                quarantine_path,
+                size_bytes,
+                status,
+                moved_at
+                or (
+                    schema.to_utc_iso(NOW.timestamp())
+                    or schema.utc_now_iso()
+                ),
+            ),
+        )
+        self.connection.commit()
+        action_id = cursor.lastrowid
+        if action_id is None:
+            raise RuntimeError("SQLite did not return an action id")
+        return int(action_id)
+
     # -- tests -----------------------------------------------------------
+
+    def test_batch_id_validator_rejects_unsafe_ids(self) -> None:
+        for valid in ("batch-1", "A", "a.b_c-9", "x" * 64, "batch-20261130T120000Z"):
+            with self.subTest(valid=valid):
+                self.assertEqual(executor.validate_batch_id(valid), valid)
+        invalid_ids = (
+            "",
+            ".",
+            "..",
+            "a..b",
+            "-leading",
+            ".leading",
+            "has space",
+            "has/slash",
+            "has\\backslash",
+            "C:batch",
+            "\\\\server\\share",
+            "batch.",
+            "batch ",
+            "CON",
+            "con.txt",
+            "NUL",
+            "COM1",
+            "lpt9.txt",
+            "b\u00e4tch",
+            "x" * 65,
+            "bad\x00id",
+        )
+        for invalid in invalid_ids:
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValueError):
+                    executor.validate_batch_id(invalid)
+        generated = executor.new_batch_id(self.connection, now=NOW)
+        self.assertEqual(executor.validate_batch_id(generated), generated)
+
+    def test_invalid_batch_id_fails_before_any_mutation(self) -> None:
+        path = self.write("Archive/unsafe-batch.bin", b"payload")
+        file_id = self.add_decision(path)
+
+        for bad_batch in ("..", "CON", "bad/id"):
+            for dry_run in (True, False):
+                with self.subTest(batch=bad_batch, dry_run=dry_run):
+                    with self.assertRaises(ValueError):
+                        executor.execute_quarantine(
+                            self.connection,
+                            dry_run=dry_run,
+                            drive_root=self.drive,
+                            batch_id=bad_batch,
+                            now=NOW,
+                        )
+                    self.assertTrue(path.exists())
+                    self.assertEqual(self.actions(), [])
+                    self.assertEqual(self.decision(file_id)["status"], "pending")
+                    self.assertFalse((self.drive / "_QUARANTINE").exists())
+
+    def test_quarantine_root_requires_canonical_drive_root(self) -> None:
+        path = self.write("Archive/root-check.bin", b"payload")
+        self.add_decision(path)
+
+        with self.assertRaises(ValueError):
+            executor.execute_quarantine(
+                self.connection,
+                dry_run=False,
+                batch_id="batch-root",
+                quarantine_root=self.drive / "_QUARANTINE",
+                now=NOW,
+            )
+        with self.assertRaises(ValueError):
+            executor.execute_quarantine(
+                self.connection,
+                dry_run=False,
+                drive_root=self.drive,
+                quarantine_root=self.drive / "Elsewhere",
+                batch_id="batch-root",
+                now=NOW,
+            )
+        traversal_root = os.path.join(
+            str(self.drive / "_QUARANTINE"), "..", "_QUARANTINE"
+        )
+        with self.assertRaises(ValueError):
+            executor.execute_quarantine(
+                self.connection,
+                dry_run=False,
+                drive_root=self.drive,
+                quarantine_root=traversal_root,
+                batch_id="batch-root",
+                now=NOW,
+            )
+        self.assertTrue(path.exists())
+        self.assertFalse((self.drive / "_QUARANTINE").exists())
+
+        result = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            quarantine_root=self.drive / "_QUARANTINE",
+            batch_id="batch-root",
+            now=NOW,
+        )
+        self.assertEqual(result.moved, 1)
+        expected = (
+            self.drive / "_QUARANTINE" / "batch-root" / "Archive" / "root-check.bin"
+        )
+        self.assertFalse(path.exists())
+        self.assertEqual(expected.read_bytes(), b"payload")
+
+    def test_quarantine_root_without_drive_root_uses_volume_root(self) -> None:
+        path = self.write("Archive/volume-root.bin", b"payload")
+        self.add_decision(path)
+        with mock.patch.object(executor, "_volume_root", return_value=self.drive):
+            result = executor.execute_quarantine(
+                self.connection,
+                batch_id="batch-volume",
+                now=NOW,
+            )
+        self.assertEqual(result.planned, 1)
+        expected = (
+            self.drive / "_QUARANTINE" / "batch-volume" / "Archive" / "volume-root.bin"
+        )
+        self.assertEqual(Path(result.items[0].quarantine_path), expected)
+
+    def test_unsafe_source_path_forms_block_without_moving(self) -> None:
+        path = self.write("Archive/victim.txt", b"victim")
+        traversal_id = self.add_decision(path)
+        raw_traversal = os.path.join(
+            str(self.drive), "Archive", "nested", "..", "victim.txt"
+        )
+        self.connection.execute(
+            "UPDATE files SET abs_path = ? WHERE file_id = ?",
+            (raw_traversal, traversal_id),
+        )
+        self.connection.commit()
+
+        reserved_id = self.add_decision(
+            str(self.drive / "Archive" / "CON" / "victim.txt"), absolute=True
+        )
+        result = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-unsafe-source",
+            now=NOW,
+        )
+        self.assertEqual(result.blocked, 2)
+        self.assertEqual(result.moved, 0)
+        self.assertTrue(path.exists())
+        self.assertEqual(self.decision(traversal_id)["status"], "blocked_by_guardrail")
+        self.assertEqual(self.decision(reserved_id)["status"], "blocked_by_guardrail")
+        self.assertEqual(self.actions(), [])
+        self.assertFalse((self.drive / "_QUARANTINE").exists())
+
+    def test_rollback_blocks_quarantine_path_outside_recorded_batch(self) -> None:
+        source = self.drive / "_QUARANTINE" / "other-batch" / "Archive" / "restore.txt"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(b"forged")
+        original = self.drive / "Archive" / "restore.txt"
+        action_id = self.add_action(
+            batch_id="batch-rb",
+            original_path=str(original),
+            quarantine_path=str(source),
+            size_bytes=len(b"forged"),
+        )
+
+        result = executor.rollback_batch(
+            self.connection, "batch-rb", dry_run=False, now=NOW
+        )
+        self.assertEqual(result.blocked, 1)
+        self.assertEqual(result.restored, 0)
+        self.assertTrue(source.exists())
+        self.assertFalse(original.exists())
+        row = self.connection.execute(
+            "SELECT status FROM quarantine_actions WHERE action_id = ?", (action_id,)
+        ).fetchone()
+        self.assertEqual(row["status"], "quarantined")
+
+    def test_rollback_blocks_relative_or_unbatched_quarantine_path(self) -> None:
+        relative_action = self.add_action(
+            batch_id="batch-rb",
+            original_path=str(self.drive / "Archive" / "relative.txt"),
+            quarantine_path="_QUARANTINE/batch-rb/Archive/relative.txt",
+        )
+        unbatched = self.drive / "_QUARANTINE" / "unbatched.txt"
+        unbatched.parent.mkdir(parents=True, exist_ok=True)
+        unbatched.write_bytes(b"unbatched")
+        unbatched_action = self.add_action(
+            batch_id="batch-rb",
+            original_path=str(self.drive / "Archive" / "unbatched.txt"),
+            quarantine_path=str(unbatched),
+        )
+
+        result = executor.rollback_batch(
+            self.connection, "batch-rb", dry_run=False, now=NOW
+        )
+        self.assertEqual(result.blocked, 2)
+        self.assertEqual(result.restored, 0)
+        self.assertTrue(unbatched.exists())
+        for action_id in (relative_action, unbatched_action):
+            row = self.connection.execute(
+                "SELECT status FROM quarantine_actions WHERE action_id = ?",
+                (action_id,),
+            ).fetchone()
+            self.assertEqual(row["status"], "quarantined")
+
+    def test_purge_blocks_quarantine_path_outside_recorded_batch(self) -> None:
+        source = self.drive / "_QUARANTINE" / "other-batch" / "aged.iso"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(b"aged payload")
+        original = self.drive / "Archive" / "aged.iso"
+        aged = schema.to_utc_iso((NOW - timedelta(days=31)).timestamp())
+        action_id = self.add_action(
+            batch_id="batch-purge",
+            original_path=str(original),
+            quarantine_path=str(source),
+            size_bytes=len(b"aged payload"),
+            moved_at=aged,
+        )
+
+        with self.assertRaises(ValueError):
+            executor.purge_quarantine(
+                self.connection,
+                batch_id="CON",
+                older_than_days=30,
+                confirm=True,
+                dry_run=False,
+                now=NOW,
+            )
+        result = executor.purge_quarantine(
+            self.connection,
+            batch_id="batch-purge",
+            older_than_days=30,
+            confirm=True,
+            dry_run=False,
+            now=NOW,
+        )
+        self.assertEqual(result.blocked, 1)
+        self.assertEqual(result.purged, 0)
+        self.assertTrue(source.exists())
+        row = self.connection.execute(
+            "SELECT status FROM quarantine_actions WHERE action_id = ?", (action_id,)
+        ).fetchone()
+        self.assertEqual(row["status"], "quarantined")
+
+    def test_cli_rejects_invalid_ids_and_roots_before_creating_database(self) -> None:
+        missing_db = self.root / "never-created.sqlite3"
+        commands = (
+            [
+                "execute",
+                "--db",
+                str(missing_db),
+                "--drive-root",
+                str(self.drive),
+                "--batch-id",
+                "..",
+                "--apply",
+            ],
+            [
+                "rollback",
+                "--db",
+                str(missing_db),
+                "--batch",
+                "bad/id",
+            ],
+            [
+                "purge-quarantine",
+                "--db",
+                str(missing_db),
+                "--batch",
+                "CON",
+            ],
+            [
+                "execute",
+                "--db",
+                str(missing_db),
+                "--quarantine-root",
+                str(self.drive / "_QUARANTINE"),
+                "--batch-id",
+                "batch-cli",
+            ],
+        )
+        for argv in commands:
+            with self.subTest(argv=argv[0]):
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    code = cli.main(argv)
+                self.assertEqual(code, 1)
+                self.assertFalse(missing_db.exists())
+                self.assertTrue(stderr.getvalue().strip())
 
     def test_execute_defaults_to_dry_run_and_moves_nothing(self) -> None:
         signature = inspect.signature(executor.execute_quarantine)
