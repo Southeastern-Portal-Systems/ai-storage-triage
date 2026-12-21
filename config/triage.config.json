@@ -29,6 +29,7 @@
   },
   "scan": {
     "roots": [],
+    "extra_deny": [],
     "exclude_drive_letters": [
       "C"
     ],
@@ -60,8 +61,14 @@
       "$Recycle.Bin",
       "System Volume Information",
       "AppData",
+      "Windows",
       ".git",
-      ".ssh"
+      ".ssh",
+      "ntuser.dat",
+      "ntuser.ini",
+      "pagefile.sys",
+      "hiberfil.sys",
+      "swapfile.sys"
     ],
     "root_directories": [
       "Windows",
@@ -69,7 +76,9 @@
       "Program Files (x86)",
       "ProgramData",
       "Recovery",
-      "PerfLogs"
+      "PerfLogs",
+      "$Recycle.Bin",
+      "System Volume Information"
     ],
     "cloud_sync_roots": [
       "OneDrive",

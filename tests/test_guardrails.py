@@ -6,6 +6,7 @@ a live drive, read ``.env`` content, or mutate real files.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import stat
@@ -18,6 +19,7 @@ from unittest import mock
 import triage_guardrails as guardrails
 from tests.helpers import (
     DUPLICATE_PAYLOAD,
+    create_junction,
     synthetic_drives,
 )
 
@@ -332,6 +334,309 @@ class ConfigTests(unittest.TestCase):
         mutated = json.loads(json.dumps(self.config))
         mutated["llm"]["api_key"] = "${TRIAGE_LLM_API_KEY}"
         guardrails.validate_config(mutated)
+
+    def test_config_rejects_removing_other_hardcoded_floors(self) -> None:
+        cases = (
+            ("components", ".git"),
+            ("root_directories", "Windows"),
+            ("cloud_sync_roots", "OneDrive"),
+        )
+        for key, entry in cases:
+            with self.subTest(key=key):
+                mutated = json.loads(json.dumps(self.config))
+                mutated["deny_list"][key] = [
+                    item
+                    for item in mutated["deny_list"][key]
+                    if item.casefold() != entry.casefold()
+                ]
+                with self.assertRaises(guardrails.ConfigError) as raised:
+                    guardrails.validate_config(mutated)
+                self.assertIn(entry.casefold(), str(raised.exception).casefold())
+
+    def test_config_extra_deny_requires_valid_absolute_paths(self) -> None:
+        for value in (
+            ["relative/path"],
+            "not-a-list",
+            ["bad\0path"],
+            ["C:\\Scratch\\..\\escape"],
+        ):
+            with self.subTest(value=value):
+                mutated = json.loads(json.dumps(self.config))
+                mutated["scan"]["extra_deny"] = value
+                with self.assertRaises(guardrails.ConfigError):
+                    guardrails.validate_config(mutated)
+
+    def test_policy_from_config_keeps_floor_separate_and_immutable(self) -> None:
+        policy = guardrails.policy_from_config(self.config)
+        self.assertEqual(policy.extra_deny, ())
+        self.assertEqual(policy.extra_components, ())
+        self.assertEqual(policy.extra_root_directories, ())
+        self.assertEqual(policy.extra_cloud_sync_roots, ())
+        self.assertEqual(policy.extra_secret_patterns, ())
+        self.assertIs(policy.floor, guardrails.HARDCODED_FLOOR)
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            policy.extra_deny = (r"C:\custom",)  # type: ignore[misc]
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            guardrails.HARDCODED_FLOOR.components = ()  # type: ignore[misc]
+
+
+class SharedGuardrailContractTests(unittest.TestCase):
+    def test_component_gate_rejects_source_ancestor_junction_before_open(self) -> None:
+        with synthetic_drives() as fixtures:
+            if fixtures.junction is None:
+                self.skipTest("host could not create a junction")
+            target = fixtures.junction / "README.md"
+            result = guardrails.check_guarded_path(
+                target, anchor=fixtures.c_mock, allow_missing=False
+            )
+            self.assertFalse(result.safe)
+            self.assertIn("reparse", result.reason)
+            with mock.patch.object(
+                guardrails.os, "open", side_effect=AssertionError("must not open")
+            ):
+                with self.assertRaises(guardrails.GuardrailBlocked) as raised:
+                    with guardrails.open_guarded_file(
+                        target, anchor=fixtures.c_mock
+                    ):
+                        self.fail("junction target must not be opened")
+            self.assertIn("reparse", str(raised.exception))
+
+    def test_precreated_quarantine_or_batch_junction_blocks_creation(self) -> None:
+        with synthetic_drives() as fixtures:
+            if fixtures.junction is None:
+                self.skipTest("host could not create a junction")
+
+            q_root_case = fixtures.root / "ContractQRootJunction"
+            q_anchor = q_root_case / "drive"
+            q_anchor.mkdir(parents=True)
+            q_outside = q_root_case / "outside"
+            q_outside.mkdir()
+            q_junction = create_junction(q_anchor / "_QUARANTINE", q_outside)
+            self.assertIsNotNone(q_junction)
+            q_target = q_anchor / "_QUARANTINE" / "batch" / "Archive"
+            result = guardrails.create_guarded_directory(
+                q_target, anchor=q_anchor
+            )
+            self.assertFalse(result.safe)
+            self.assertIn("reparse", result.reason)
+            self.assertEqual(list(q_outside.iterdir()), [])
+            self.assertFalse((q_outside / "batch").exists())
+
+            batch_case = fixtures.root / "ContractBatchJunction"
+            batch_anchor = batch_case / "drive"
+            batch_anchor.mkdir(parents=True)
+            batch_parent = batch_anchor / "_QUARANTINE"
+            batch_parent.mkdir()
+            batch_outside = batch_case / "outside"
+            batch_outside.mkdir()
+            batch_junction = create_junction(batch_parent / "batch", batch_outside)
+            self.assertIsNotNone(batch_junction)
+            batch_target = batch_parent / "batch" / "Archive"
+            result = guardrails.create_guarded_directory(
+                batch_target, anchor=batch_anchor
+            )
+            self.assertFalse(result.safe)
+            self.assertIn("reparse", result.reason)
+            self.assertEqual(list(batch_outside.iterdir()), [])
+            self.assertFalse((batch_outside / "Archive").exists())
+
+    def test_destination_parent_becomes_link_during_creation_is_rejected(self) -> None:
+        with synthetic_drives() as fixtures:
+            if fixtures.junction is None:
+                self.skipTest("host could not create a junction")
+            case = fixtures.root / "ContractDestinationLink"
+            anchor = case / "drive"
+            anchor.mkdir(parents=True)
+            outside = case / "outside"
+            outside.mkdir()
+            qroot = anchor / "_QUARANTINE"
+            target = qroot / "batch" / "Archive"
+            real_mkdir = os.mkdir
+
+            def hostile_mkdir(path: str | os.PathLike[str], *args, **kwargs) -> None:
+                if Path(path) == qroot:
+                    created = create_junction(qroot, outside)
+                    if created is None:
+                        raise OSError("junction unavailable")
+                    return
+                real_mkdir(path, *args, **kwargs)
+
+            with mock.patch.object(
+                guardrails.os, "mkdir", side_effect=hostile_mkdir
+            ):
+                result = guardrails.create_guarded_directory(target, anchor=anchor)
+            self.assertFalse(result.safe)
+            self.assertIn("reparse", result.reason)
+            self.assertTrue(guardrails.is_reparse_point(qroot))
+            self.assertEqual(list(outside.iterdir()), [])
+            self.assertFalse((outside / "batch").exists())
+
+    def test_guarded_directory_creation_reexamines_safe_components(self) -> None:
+        with synthetic_drives() as fixtures:
+            case = fixtures.root / "ContractSafeCreate"
+            anchor = case / "drive"
+            anchor.mkdir(parents=True)
+            target = anchor / "_QUARANTINE" / "batch" / "Archive"
+            result = guardrails.create_guarded_directory(target, anchor=anchor)
+            self.assertTrue(result.safe, result.reason)
+            self.assertTrue(result.exists)
+            self.assertTrue(target.is_dir())
+            self.assertFalse(guardrails.is_reparse_point(target))
+
+    def test_open_guarded_file_checks_handle_identity_and_rejects_swap(self) -> None:
+        with synthetic_drives() as fixtures:
+            case = fixtures.root / "ContractOpenIdentity"
+            anchor = case / "drive"
+            anchor.mkdir(parents=True)
+            target = anchor / "safe.txt"
+            target.write_text("safe", encoding="utf-8")
+            other = anchor / "other.txt"
+            other.write_text("other content", encoding="utf-8")
+
+            with guardrails.open_guarded_file(target, anchor=anchor) as (
+                handle,
+                info,
+            ):
+                self.assertEqual(handle.read(), b"safe")
+                self.assertEqual(info.st_size, 4)
+
+            real_open = os.open
+            target_key = guardrails.normalize_path(target)
+
+            def swap_open(path, flags, *args, **kwargs):
+                if guardrails.normalize_path(path) == target_key:
+                    return real_open(str(other), flags, *args, **kwargs)
+                return real_open(path, flags, *args, **kwargs)
+
+            with mock.patch.object(
+                guardrails.os, "open", side_effect=swap_open
+            ):
+                with self.assertRaises(guardrails.GuardrailBlocked) as raised:
+                    with guardrails.open_guarded_file(target, anchor=anchor):
+                        self.fail("swapped handle must not be yielded")
+            self.assertIn("identity", str(raised.exception))
+
+    def test_policy_extras_block_and_hardcoded_floor_remains_immutable(self) -> None:
+        with synthetic_drives() as fixtures:
+            case = fixtures.root / "ContractPolicy"
+            anchor = case
+            custom_prefix = case / "custom-keep"
+            custom_prefix.mkdir(parents=True)
+            protected_file = custom_prefix / "payload.bin"
+            protected_file.write_bytes(b"payload")
+
+            config = json.loads(json.dumps(guardrails.load_config(CONFIG_PATH)))
+            config["scan"]["extra_deny"] = [str(custom_prefix)]
+            config["deny_list"]["components"].append("CustomProtected")
+            config["deny_list"]["secret_files"].append("*.custom-secret")
+            guardrails.validate_config(config)
+            policy = guardrails.policy_from_config(config)
+            self.assertEqual(
+                policy.extra_deny,
+                (guardrails.normalize_path(custom_prefix),),
+            )
+            self.assertIn("CustomProtected", policy.extra_components)
+            self.assertIn("*.custom-secret", policy.extra_secret_patterns)
+            self.assertIs(policy.floor, guardrails.HARDCODED_FLOOR)
+
+            result = guardrails.check_guarded_path(
+                protected_file, anchor=anchor, policy=policy
+            )
+            self.assertFalse(result.safe)
+            self.assertIn("extra deny-list", result.reason)
+            with mock.patch.object(
+                guardrails.os, "open", side_effect=AssertionError("must not open")
+            ):
+                with self.assertRaises(guardrails.GuardrailBlocked):
+                    with guardrails.open_guarded_file(
+                        protected_file, anchor=anchor, policy=policy
+                    ):
+                        self.fail("custom policy prefix must block before open")
+
+            component_result = guardrails.check_guarded_path(
+                anchor / "CustomProtected" / "item.bin",
+                anchor=anchor,
+                policy=policy,
+                allow_missing=True,
+            )
+            self.assertFalse(component_result.safe)
+            self.assertIn("configured deny-list component", component_result.reason)
+
+            secret_result = guardrails.check_guarded_path(
+                anchor / "report.custom-secret",
+                anchor=anchor,
+                policy=policy,
+                allow_missing=True,
+            )
+            self.assertFalse(secret_result.safe)
+            self.assertIn("secret-bearing", secret_result.reason)
+
+            floor_git = guardrails.check_guarded_path(
+                anchor / ".git" / "config",
+                anchor=anchor,
+                policy=policy,
+                allow_missing=True,
+            )
+            self.assertFalse(floor_git.safe)
+            self.assertIn("Git metadata", floor_git.reason)
+            floor_env = guardrails.check_guarded_path(
+                anchor / ".env", anchor=anchor, policy=policy, allow_missing=True
+            )
+            self.assertFalse(floor_env.safe)
+            self.assertIn("secret-bearing", floor_env.reason)
+
+    def test_component_gate_rejects_invalid_forms_and_unanchored_paths(self) -> None:
+        with synthetic_drives() as fixtures:
+            case = fixtures.root / "ContractForms"
+            anchor = case / "drive"
+            nested = anchor / "nested"
+            nested.mkdir(parents=True)
+            missing = nested / "new.bin"
+            denied = guardrails.check_guarded_path(missing, anchor=anchor)
+            self.assertFalse(denied.safe)
+            self.assertIn("does not exist", denied.reason)
+            allowed = guardrails.check_guarded_path(
+                missing, anchor=anchor, allow_missing=True
+            )
+            self.assertTrue(allowed.safe, allowed.reason)
+            self.assertFalse(allowed.exists)
+            self.assertIsNotNone(allowed.nearest_existing)
+            self.assertEqual(
+                guardrails.normalize_path(allowed.nearest_existing or ""),
+                guardrails.normalize_path(nested),
+            )
+
+            outside = case / "outside"
+            outside.mkdir()
+            outside_result = guardrails.check_guarded_path(
+                nested / "new.bin", anchor=outside, allow_missing=True
+            )
+            self.assertFalse(outside_result.safe)
+            self.assertIn("outside", outside_result.reason)
+
+            missing_anchor = case / "missing-anchor"
+            anchor_result = guardrails.check_guarded_path(
+                missing_anchor / "x.bin",
+                anchor=missing_anchor,
+                allow_missing=True,
+            )
+            self.assertFalse(anchor_result.safe)
+            self.assertIn("anchor", anchor_result.reason)
+
+            bad_paths = (
+                "relative.txt",
+                os.path.join(str(nested), "..", "escape.txt"),
+                os.path.join(str(nested), "file.txt:ads"),
+                "\\\\?\\C:\\device.txt",
+                os.path.join(str(nested), "CON", "x.txt"),
+            )
+            for bad in bad_paths:
+                with self.subTest(bad=bad):
+                    result = guardrails.check_guarded_path(
+                        bad, anchor=anchor, allow_missing=True
+                    )
+                    self.assertFalse(result.safe)
+                    self.assertIn("invalid", result.reason)
 
 
 class FixtureTests(unittest.TestCase):

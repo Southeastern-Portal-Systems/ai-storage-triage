@@ -1,30 +1,37 @@
 """Safety guardrails for the AI storage triage engine.
 
-This module is deliberately dependency-free and **read-only**.  It never moves,
-creates, or deletes files, and it never opens secret-bearing files.  Every scanner,
-dossier builder, and quarantine executor must route path decisions through these
-helpers so an LLM verdict or database row can never bypass a filesystem guardrail.
+This module is deliberately dependency-free.  Path matching, redaction, and the
+component-wise guardrail contract are read-only; :func:`create_guarded_directory`
+is the only helper that creates filesystem entries (validated directories only).
+Nothing here moves or deletes files, and secret-bearing files are never opened.
+Every scanner, dossier builder, and quarantine executor must route path decisions
+through these helpers so an LLM verdict or database row can never bypass a
+filesystem guardrail.
 
 Key rules:
 
 * Paths are normalized without resolving symlinks/junctions.
 * A hard deny-list protects OS directories, VCS/SSH metadata, browser profiles,
-  cloud-sync roots, and secret-bearing files.
+  cloud-sync roots, and secret-bearing files; config can add protection but never
+  remove the immutable hardcoded floor.
 * Reparse points (junctions/symlinks) are detected with ``os.lstat`` and are never
-  followed.
+  followed, including ancestor links.
 * Cloud placeholders are detected from Windows file attributes and are never read.
 * Text leaving the process is redacted with :func:`redact_text`.
 """
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import re
 import stat
 from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 # --------------------------------------------------------------------------- #
 # Windows file attributes (kept local so the module imports on any platform)
@@ -148,6 +155,33 @@ SECRET_FILE_FLOOR: tuple[str, ...] = (
     "*.ppk",
 )
 
+# Hardcoded floors for the additive config deny-list arrays.  Config may extend
+# these arrays with stricter entries, but it can never remove an entry in a floor.
+ROOT_DIRECTORY_FLOOR: tuple[str, ...] = tuple(
+    component for component, _label in _ROOT_DENY_DIRECTORIES
+)
+COMPONENT_FLOOR: tuple[str, ...] = tuple(
+    component for component, _label in _COMPONENT_DENY
+)
+CLOUD_SYNC_ROOT_FLOOR: tuple[str, ...] = tuple(sorted(_CLOUD_SYNC_ROOTS))
+
+_WINDOWS_RESERVED_NAMES: frozenset[str] = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{index}" for index in range(1, 10)),
+        *(f"LPT{index}" for index in range(1, 10)),
+    }
+)
+_INVALID_PATH_CHARS: frozenset[str] = frozenset(
+    {"\x00", "<", ">", ":", '"', "/", "\\", "|", "?", "*"}
+)
+_INVALID_SECRET_PATTERN_CHARS: frozenset[str] = frozenset(
+    {"\x00", "<", ">", ":", '"', "|"}
+)
+
 # Config keys that must never contain a plaintext secret value.
 _PLAINTEXT_SECRET_KEYS: frozenset[str] = frozenset(
     {
@@ -197,6 +231,184 @@ def normalize_path(path: str | os.PathLike[str]) -> str:
     return os.path.normcase(os.path.normpath(os.path.abspath(expanded)))
 
 
+def _validate_path_component(component: str) -> str:
+    if not component or component in (".", ".."):
+        raise ValueError("path contains an empty or traversal component")
+    if any(char in _INVALID_PATH_CHARS for char in component):
+        raise ValueError("path component contains invalid characters")
+    if component.endswith((".", " ")):
+        raise ValueError("path component must not end with a dot or space")
+    stem = component.split(".", 1)[0].rstrip(" .").upper()
+    if stem in _WINDOWS_RESERVED_NAMES:
+        raise ValueError("path component is a Windows reserved device name")
+    return component
+
+
+def validate_path_form(
+    path: str | os.PathLike[str], *, require_absolute: bool = False
+) -> str:
+    """Validate an untrusted path string without touching the filesystem.
+
+    Rejects NULs, device namespace/extended path forms, drive-relative forms,
+    alternate-data-stream colons, empty/traversal components, trailing dots or
+    spaces, and Windows reserved device names.  It never opens or resolves a link.
+    """
+
+    try:
+        raw = os.fspath(path)
+    except TypeError as error:
+        raise ValueError("path must be a non-empty string") from error
+    if not isinstance(raw, str) or not raw:
+        raise ValueError("path must be a non-empty string")
+    separators_normalized = raw.replace("/", "\\")
+    if separators_normalized.startswith(("\\\\?\\", "\\\\.\\")):
+        raise ValueError("device namespace path forms are not allowed")
+    if "\x00" in raw:
+        raise ValueError("path must not contain NUL")
+    drive, tail = os.path.splitdrive(raw)
+    if drive and not os.path.isabs(raw):
+        raise ValueError("drive-relative path forms are not allowed")
+    if require_absolute and not os.path.isabs(raw):
+        raise ValueError("path must be absolute")
+    if ":" in tail:
+        raise ValueError("alternate data streams or extra drive colons are not allowed")
+    for component in re.split(r"[\\/]+", tail):
+        if component:
+            _validate_path_component(component)
+    return raw
+
+
+def normalize_secret_pattern(pattern: str) -> str:
+    """Normalize and validate one additive ``deny_list.secret_files`` pattern."""
+
+    if not isinstance(pattern, str):
+        raise ValueError("secret pattern must be a string")
+    stripped = pattern.strip()
+    if not stripped:
+        raise ValueError("secret pattern must not be empty")
+    if any(char in _INVALID_SECRET_PATTERN_CHARS for char in stripped):
+        raise ValueError("secret pattern contains invalid characters")
+    if re.match(r"^[A-Za-z]:", stripped):
+        raise ValueError("secret pattern must not be drive-qualified")
+    normalized = stripped.replace("\\", "/").casefold()
+    if normalized.startswith("/"):
+        raise ValueError("secret pattern must be relative")
+    components = normalized.split("/")
+    for component in components:
+        if not component or component in (".", ".."):
+            raise ValueError("secret pattern contains an empty or traversal component")
+        if component.endswith((".", " ")):
+            raise ValueError("secret pattern component must not end with a dot or space")
+    return "/".join(components)
+
+
+def _validate_extra_deny_paths(
+    entries: Iterable[str | os.PathLike[str]] | None,
+) -> tuple[str, ...]:
+    if not entries:
+        return ()
+    if isinstance(entries, (str, bytes, os.PathLike)):
+        raise ValueError("extra deny paths must be an iterable of paths")
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for entry in entries:
+        raw = validate_path_form(entry, require_absolute=True)
+        canonical = normalize_path(raw)
+        if canonical not in seen:
+            seen.add(canonical)
+            normalized.append(canonical)
+    return tuple(normalized)
+
+
+def _validate_named_components(entries: Iterable[str]) -> tuple[str, ...]:
+    if isinstance(entries, (str, bytes, os.PathLike)):
+        raise ValueError("deny-list components must be an iterable of strings")
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for entry in entries:
+        if not isinstance(entry, str):
+            raise ValueError("deny-list component must be a string")
+        component = entry.strip()
+        _validate_path_component(component)
+        if any(separator in component for separator in ("/", "\\")):
+            raise ValueError("deny-list component must be one path component")
+        folded = component.casefold()
+        if folded not in seen:
+            seen.add(folded)
+            normalized.append(component)
+    return tuple(normalized)
+
+
+def _validate_secret_patterns(entries: Iterable[str]) -> tuple[str, ...]:
+    if isinstance(entries, (str, bytes, os.PathLike)):
+        raise ValueError("secret patterns must be an iterable of strings")
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for entry in entries:
+        pattern = normalize_secret_pattern(entry)
+        if pattern not in seen:
+            seen.add(pattern)
+            normalized.append(pattern)
+    return tuple(normalized)
+
+
+@dataclass(frozen=True)
+class GuardrailFloor:
+    """Immutable hardcoded protection floor; config can never weaken it."""
+
+    root_directories: tuple[tuple[str, str], ...] = _ROOT_DENY_DIRECTORIES
+    components: tuple[tuple[str, str], ...] = _COMPONENT_DENY
+    cloud_sync_roots: frozenset[str] = _CLOUD_SYNC_ROOTS
+    browser_subpaths: tuple[tuple[tuple[str, ...], str], ...] = _BROWSER_SUBPATHS
+    secret_file_names: frozenset[str] = _SECRET_FILE_NAMES
+    secret_file_suffixes: tuple[str, ...] = _SECRET_FILE_SUFFIXES
+    secret_path_tails: tuple[tuple[str, ...], ...] = _SECRET_PATH_TAILS
+    secret_file_patterns: tuple[str, ...] = SECRET_FILE_FLOOR
+
+
+HARDCODED_FLOOR = GuardrailFloor()
+
+
+@dataclass(frozen=True)
+class GuardrailPolicy:
+    """Validated additive policy extras, kept separate from the immutable floor."""
+
+    extra_deny: tuple[str, ...] = ()
+    extra_components: tuple[str, ...] = ()
+    extra_root_directories: tuple[str, ...] = ()
+    extra_cloud_sync_roots: tuple[str, ...] = ()
+    extra_secret_patterns: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "extra_deny", _validate_extra_deny_paths(self.extra_deny)
+        )
+        object.__setattr__(
+            self,
+            "extra_components",
+            _validate_named_components(self.extra_components),
+        )
+        object.__setattr__(
+            self,
+            "extra_root_directories",
+            _validate_named_components(self.extra_root_directories),
+        )
+        object.__setattr__(
+            self,
+            "extra_cloud_sync_roots",
+            _validate_named_components(self.extra_cloud_sync_roots),
+        )
+        object.__setattr__(
+            self,
+            "extra_secret_patterns",
+            _validate_secret_patterns(self.extra_secret_patterns),
+        )
+
+    @property
+    def floor(self) -> GuardrailFloor:
+        return HARDCODED_FLOOR
+
+
 def _split_parts(normalized: str) -> tuple[str, list[str]]:
     drive, tail = os.path.splitdrive(normalized)
     parts = [part.casefold() for part in re.split(r"[\\/]+", tail) if part]
@@ -227,7 +439,10 @@ def _contains_sequence(parts: list[str], sequence: tuple[str, ...]) -> bool:
     return False
 
 
-def is_secret_path(path: str | os.PathLike[str]) -> bool:
+def is_secret_path(
+    path: str | os.PathLike[str],
+    extra_patterns: Iterable[str] | None = None,
+) -> bool:
     """Return True for files that may contain credentials (never open them)."""
 
     _drive, parts = _split_parts(normalize_path(path))
@@ -243,6 +458,13 @@ def is_secret_path(path: str | os.PathLike[str]) -> bool:
     for tail in _SECRET_PATH_TAILS:
         if len(parts) >= len(tail) and tuple(parts[-len(tail) :]) == tail:
             return True
+    if extra_patterns:
+        for pattern in _validate_secret_patterns(extra_patterns):
+            pattern_parts = pattern.split("/")
+            if len(pattern_parts) <= len(parts):
+                tail_text = "/".join(parts[-len(pattern_parts) :])
+                if fnmatch.fnmatchcase(tail_text, pattern):
+                    return True
     return False
 
 
@@ -252,22 +474,27 @@ def _normalize_extra_deny(extra_deny: Iterable[str | os.PathLike[str]] | None) -
     return [normalize_path(item) for item in extra_deny]
 
 
-def is_protected_path(
+def _combined_extra_deny(
+    extra_deny: Iterable[str | os.PathLike[str]] | None,
+    policy: GuardrailPolicy | None,
+) -> list[str]:
+    combined = _normalize_extra_deny(extra_deny)
+    if policy is not None:
+        combined.extend(policy.extra_deny)
+    return combined
+
+
+def _is_protected_path(
     path: str | os.PathLike[str],
     extra_deny: Iterable[str | os.PathLike[str]] | None = None,
+    *,
+    policy: GuardrailPolicy | None = None,
+    include_cloud_placeholder: bool = True,
 ) -> tuple[bool, str]:
-    """Return ``(blocked, reason)`` for a hard deny-list check.
-
-    The check is order-stable and returns a generic reason.  It never echoes file
-    contents and never opens the candidate path.  ``extra_deny`` entries are
-    case-insensitive directory prefixes supplied by config or the caller; they can
-    only add protection, never remove it.
-    """
-
     normalized = normalize_path(path)
-    drive, parts = _split_parts(normalized)
+    _drive, parts = _split_parts(normalized)
 
-    for root_norm in _normalize_extra_deny(extra_deny):
+    for root_norm in _combined_extra_deny(extra_deny, policy):
         if _is_at_or_below(normalized, root_norm):
             return True, "protected location: extra deny-list prefix"
 
@@ -275,29 +502,65 @@ def is_protected_path(
         label = dict(_ROOT_DENY_DIRECTORIES)[_root_component(parts)]
         return True, f"protected location: {label}"
 
+    if policy is not None and parts:
+        extra_roots = {entry.casefold() for entry in policy.extra_root_directories}
+        if _root_component(parts) in extra_roots:
+            return True, "protected location: configured deny-list root directory"
+
     for component, label in _COMPONENT_DENY:
         if component in parts:
             return True, f"protected location: {label}"
 
+    if policy is not None and policy.extra_components:
+        extra_components = {entry.casefold() for entry in policy.extra_components}
+        if any(part in extra_components for part in parts):
+            return True, "protected location: configured deny-list component"
+
     if any(part in _CLOUD_SYNC_ROOTS for part in parts):
         return True, "protected location: cloud sync root"
+
+    if policy is not None and policy.extra_cloud_sync_roots:
+        extra_clouds = {entry.casefold() for entry in policy.extra_cloud_sync_roots}
+        if any(part in extra_clouds for part in parts):
+            return True, "protected location: configured cloud sync root"
 
     for sequence, label in _BROWSER_SUBPATHS:
         if _contains_sequence(parts, sequence):
             return True, f"protected location: {label}"
 
-    if is_secret_path(normalized):
+    extra_patterns = policy.extra_secret_patterns if policy is not None else None
+    if is_secret_path(normalized, extra_patterns=extra_patterns):
         return True, "protected location: secret-bearing file"
 
-    if is_cloud_placeholder(normalized):
+    if include_cloud_placeholder and is_cloud_placeholder(normalized):
         return True, "protected location: cloud placeholder"
 
     return False, ""
 
 
+def is_protected_path(
+    path: str | os.PathLike[str],
+    extra_deny: Iterable[str | os.PathLike[str]] | None = None,
+    *,
+    policy: GuardrailPolicy | None = None,
+) -> tuple[bool, str]:
+    """Return ``(blocked, reason)`` for a hard deny-list check.
+
+    The check is order-stable and returns a generic reason.  It never echoes file
+    contents and never opens the candidate path.  ``extra_deny`` entries and
+    validated :class:`GuardrailPolicy` extras are case-insensitive additions
+    supplied by config or the caller; they can only add protection, never remove
+    the hardcoded floor.
+    """
+
+    return _is_protected_path(path, extra_deny, policy=policy)
+
+
 def is_safe_to_traverse(
     path: str | os.PathLike[str],
     extra_deny: Iterable[str | os.PathLike[str]] | None = None,
+    *,
+    policy: GuardrailPolicy | None = None,
 ) -> tuple[bool, str]:
     """Combined deny-list, reparse-point, and cloud-placeholder gate.
 
@@ -305,7 +568,7 @@ def is_safe_to_traverse(
     cloud placeholder.  Reparse points are reported rather than followed.
     """
 
-    blocked, reason = is_protected_path(path, extra_deny=extra_deny)
+    blocked, reason = is_protected_path(path, extra_deny=extra_deny, policy=policy)
     if blocked:
         return False, reason
     if is_reparse_point(path):
@@ -313,6 +576,480 @@ def is_safe_to_traverse(
     if is_cloud_placeholder(path):
         return False, "cloud placeholder; content not recalled"
     return True, ""
+
+
+# --------------------------------------------------------------------------- #
+# Shared component-wise guardrail contract
+# --------------------------------------------------------------------------- #
+
+
+class GuardrailBlocked(PermissionError):
+    """Raised when a guarded file open is refused by the shared contract."""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(reason)
+
+
+@dataclass(frozen=True)
+class GuardrailPathResult:
+    """Outcome of walking every component of a path with ``os.lstat``."""
+
+    safe: bool
+    reason: str
+    path: str = ""
+    anchor: str = ""
+    exists: bool = False
+    info: os.stat_result | None = None
+    nearest_existing: str | None = None
+
+
+def _stat_is_reparse(info: os.stat_result) -> bool:
+    attributes = getattr(info, "st_file_attributes", 0)
+    return bool(attributes & FILE_ATTRIBUTE_REPARSE_POINT) or stat.S_ISLNK(info.st_mode)
+
+
+def _stat_is_cloud(info: os.stat_result) -> bool:
+    attributes = getattr(info, "st_file_attributes", 0)
+    return bool(attributes & CLOUD_PLACEHOLDER_ATTRIBUTES)
+
+
+def _blocked_result(
+    reason: str,
+    path: str,
+    anchor: str,
+    *,
+    exists: bool = False,
+    info: os.stat_result | None = None,
+    nearest_existing: str | None = None,
+) -> GuardrailPathResult:
+    return GuardrailPathResult(
+        safe=False,
+        reason=reason,
+        path=path,
+        anchor=anchor,
+        exists=exists,
+        info=info,
+        nearest_existing=nearest_existing,
+    )
+
+
+def _path_prefixes(path: str) -> list[str]:
+    target = Path(path)
+    return [str(prefix) for prefix in reversed((target, *target.parents))]
+
+
+def check_guarded_path(
+    path: str | os.PathLike[str],
+    *,
+    anchor: str | os.PathLike[str] | None = None,
+    extra_deny: Iterable[str | os.PathLike[str]] | None = None,
+    policy: GuardrailPolicy | None = None,
+    allow_missing: bool = False,
+) -> GuardrailPathResult:
+    """Walk every component from the volume/anchor root to ``path``.
+
+    Each existing component is checked with ``os.lstat`` (never a link-following
+    ``stat``) for protected/denied paths, reparse points, cloud placeholders, and
+    directory shape.  The anchor is validated through its own ancestor chain
+    before it is trusted as a containment root.  Missing destinations are accepted
+    only with ``allow_missing=True``; their nearest existing ancestor is still
+    verified.  Invalid path forms are rejected before any filesystem access.
+    """
+
+    try:
+        raw_path = validate_path_form(path, require_absolute=True)
+    except (TypeError, ValueError) as error:
+        return _blocked_result(f"invalid path form: {error}", "", "")
+
+    target_abs = os.path.abspath(raw_path)
+    if anchor is None:
+        drive, _tail = os.path.splitdrive(target_abs)
+        anchor_abs = drive + os.sep if drive else os.sep
+    else:
+        try:
+            raw_anchor = validate_path_form(anchor, require_absolute=True)
+        except (TypeError, ValueError) as error:
+            return _blocked_result(
+                f"invalid anchor path form: {error}", target_abs, ""
+            )
+        anchor_abs = os.path.abspath(raw_anchor)
+        if not _is_at_or_below(
+            normalize_path(target_abs), normalize_path(anchor_abs)
+        ):
+            return _blocked_result(
+                "path is outside the guarded anchor", target_abs, anchor_abs
+            )
+
+    try:
+        combined_extra_deny = _validate_extra_deny_paths(extra_deny)
+    except (TypeError, ValueError) as error:
+        return _blocked_result(
+            f"invalid extra deny path: {error}", target_abs, anchor_abs
+        )
+    if policy is not None:
+        combined_extra_deny = tuple(
+            dict.fromkeys((*combined_extra_deny, *policy.extra_deny))
+        )
+
+    prefixes = _path_prefixes(target_abs)
+    target_norm = normalize_path(target_abs)
+    anchor_norm = normalize_path(anchor_abs)
+    anchor_index = -1
+    for index, prefix in enumerate(prefixes):
+        if normalize_path(prefix) == anchor_norm:
+            anchor_index = index
+            break
+    if anchor_index < 0:
+        return _blocked_result(
+            "anchor is not an ancestor of path", target_abs, anchor_abs
+        )
+
+    nearest_existing: str | None = None
+    leaf_info: os.stat_result | None = None
+    missing_started = False
+    last_index = len(prefixes) - 1
+    for index, prefix in enumerate(prefixes):
+        blocked, reason = _is_protected_path(
+            prefix,
+            combined_extra_deny,
+            policy=policy,
+            include_cloud_placeholder=False,
+        )
+        if blocked:
+            return _blocked_result(reason, target_abs, anchor_abs)
+
+        try:
+            info = os.lstat(prefix)
+        except FileNotFoundError:
+            if index <= anchor_index:
+                return _blocked_result(
+                    "anchor path does not exist",
+                    target_abs,
+                    anchor_abs,
+                    nearest_existing=nearest_existing,
+                )
+            if not allow_missing:
+                return _blocked_result(
+                    "path does not exist",
+                    target_abs,
+                    anchor_abs,
+                    nearest_existing=nearest_existing,
+                )
+            missing_started = True
+            continue
+        except OSError as error:
+            return _blocked_result(
+                f"could not stat path: {redact_text(str(error))}",
+                target_abs,
+                anchor_abs,
+                nearest_existing=nearest_existing,
+            )
+
+        if missing_started:
+            return _blocked_result(
+                "path changed during validation",
+                target_abs,
+                anchor_abs,
+                nearest_existing=nearest_existing,
+            )
+
+        if _stat_is_reparse(info):
+            return _blocked_result(
+                "reparse point (junction/symlink); target not followed",
+                target_abs,
+                anchor_abs,
+            )
+        if _stat_is_cloud(info):
+            return _blocked_result(
+                "cloud placeholder; content not recalled", target_abs, anchor_abs
+            )
+
+        is_directory = stat.S_ISDIR(info.st_mode)
+        if index <= anchor_index and not is_directory:
+            return _blocked_result(
+                "anchor is not a directory",
+                target_abs,
+                anchor_abs,
+                nearest_existing=nearest_existing,
+            )
+        if index < last_index and not is_directory:
+            return _blocked_result(
+                "path ancestor is not a directory",
+                target_abs,
+                anchor_abs,
+                nearest_existing=nearest_existing,
+            )
+
+        nearest_existing = prefix
+        if index == last_index:
+            leaf_info = info
+
+    if missing_started:
+        return GuardrailPathResult(
+            safe=True,
+            reason="",
+            path=target_abs,
+            anchor=anchor_abs,
+            exists=False,
+            info=None,
+            nearest_existing=nearest_existing,
+        )
+    return GuardrailPathResult(
+        safe=True,
+        reason="",
+        path=target_abs,
+        anchor=anchor_abs,
+        exists=True,
+        info=leaf_info,
+        nearest_existing=nearest_existing,
+    )
+
+
+def create_guarded_directory(
+    directory: str | os.PathLike[str],
+    *,
+    anchor: str | os.PathLike[str] | None = None,
+    extra_deny: Iterable[str | os.PathLike[str]] | None = None,
+    policy: GuardrailPolicy | None = None,
+) -> GuardrailPathResult:
+    """Create only missing validated directory components, then re-verify.
+
+    Existing components must already pass :func:`check_guarded_path`.  Each new
+    directory is created one component at a time below the verified nearest
+    existing ancestor and rechecked for links/reparse points immediately after
+    creation; the final path is re-verified before returning.
+    """
+
+    initial = check_guarded_path(
+        directory,
+        anchor=anchor,
+        extra_deny=extra_deny,
+        policy=policy,
+        allow_missing=True,
+    )
+    if not initial.safe:
+        return initial
+    if initial.exists:
+        if initial.info is None or not stat.S_ISDIR(initial.info.st_mode):
+            return _blocked_result(
+                "path exists and is not a directory",
+                initial.path,
+                initial.anchor,
+                exists=True,
+                info=initial.info,
+                nearest_existing=initial.nearest_existing,
+            )
+        return initial
+
+    nearest = initial.nearest_existing or initial.anchor
+    target = Path(initial.path)
+    nearest_path = Path(nearest)
+    missing: list[Path] = []
+    cursor = target
+    while normalize_path(cursor) != normalize_path(nearest_path):
+        missing.append(cursor)
+        parent = cursor.parent
+        if parent == cursor:
+            return _blocked_result(
+                "could not determine directory creation chain",
+                initial.path,
+                initial.anchor,
+                nearest_existing=nearest,
+            )
+        cursor = parent
+    missing.reverse()
+
+    for component_path in missing:
+        parent = component_path.parent
+        parent_result = check_guarded_path(
+            parent,
+            anchor=anchor,
+            extra_deny=extra_deny,
+            policy=policy,
+            allow_missing=False,
+        )
+        if not parent_result.safe:
+            return parent_result
+        if parent_result.info is None or not stat.S_ISDIR(parent_result.info.st_mode):
+            return _blocked_result(
+                "path ancestor is not a directory",
+                initial.path,
+                parent_result.anchor,
+                nearest_existing=parent_result.nearest_existing,
+            )
+
+        before = check_guarded_path(
+            component_path,
+            anchor=anchor,
+            extra_deny=extra_deny,
+            policy=policy,
+            allow_missing=True,
+        )
+        if not before.safe:
+            return before
+        if before.exists:
+            if before.info is None or not stat.S_ISDIR(before.info.st_mode):
+                return _blocked_result(
+                    "path exists and is not a directory",
+                    str(component_path),
+                    before.anchor,
+                    exists=True,
+                    info=before.info,
+                    nearest_existing=before.nearest_existing,
+                )
+            continue
+
+        try:
+            os.mkdir(component_path)
+        except FileExistsError:
+            pass
+        except OSError as error:
+            return _blocked_result(
+                f"could not create directory: {redact_text(str(error))}",
+                str(component_path),
+                before.anchor,
+                nearest_existing=before.nearest_existing,
+            )
+
+        after = check_guarded_path(
+            component_path,
+            anchor=anchor,
+            extra_deny=extra_deny,
+            policy=policy,
+            allow_missing=False,
+        )
+        if not after.safe:
+            return after
+        if after.info is None or not stat.S_ISDIR(after.info.st_mode):
+            return _blocked_result(
+                "created path is not a directory",
+                str(component_path),
+                after.anchor,
+                exists=after.exists,
+                info=after.info,
+                nearest_existing=after.nearest_existing,
+            )
+
+    final = check_guarded_path(
+        target,
+        anchor=anchor,
+        extra_deny=extra_deny,
+        policy=policy,
+        allow_missing=False,
+    )
+    if final.safe and (
+        final.info is None or not stat.S_ISDIR(final.info.st_mode)
+    ):
+        return _blocked_result(
+            "path exists and is not a directory",
+            final.path,
+            final.anchor,
+            exists=final.exists,
+            info=final.info,
+            nearest_existing=final.nearest_existing,
+        )
+    return final
+
+
+def _stat_identity_mismatch(
+    expected: os.stat_result, actual: os.stat_result
+) -> str:
+    if not (
+        stat.S_ISREG(expected.st_mode) and stat.S_ISREG(actual.st_mode)
+    ):
+        return "path is not a regular file"
+    if expected.st_dev != actual.st_dev or expected.st_ino != actual.st_ino:
+        return "file identity changed before open; refusing to read"
+    if (
+        expected.st_size != actual.st_size
+        or expected.st_mtime_ns != actual.st_mtime_ns
+    ):
+        return "file changed before open; refusing to read"
+    return ""
+
+
+@contextmanager
+def open_guarded_file(
+    path: str | os.PathLike[str],
+    *,
+    anchor: str | os.PathLike[str] | None = None,
+    extra_deny: Iterable[str | os.PathLike[str]] | None = None,
+    policy: GuardrailPolicy | None = None,
+) -> Iterator[tuple[BinaryIO, os.stat_result]]:
+    """Open a regular file only after the shared component gate succeeds.
+
+    The returned handle has been compared with the validated ``lstat`` using
+    ``os.fstat`` dev/ino, size, and mtime, and the path is revalidated after open
+    before the handle is yielded.  Python's Windows stdlib has no handle-relative
+    path operations, so a residual TOCTOU window remains between the final path
+    check and reads/moves; callers must re-check immediately before any atomic
+    operation and must never resolve a junction target to decide safety.
+    """
+
+    result = check_guarded_path(
+        path,
+        anchor=anchor,
+        extra_deny=extra_deny,
+        policy=policy,
+        allow_missing=False,
+    )
+    if not result.safe:
+        raise GuardrailBlocked(result.reason)
+    if result.info is None or not stat.S_ISREG(result.info.st_mode):
+        raise GuardrailBlocked("path is not a regular file")
+
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    flags |= getattr(os, "O_CLOEXEC", 0)
+    fd = -1
+    try:
+        try:
+            fd = os.open(result.path, flags)
+        except OSError as error:
+            raise GuardrailBlocked(
+                "could not open guarded file: " + redact_text(str(error))
+            ) from error
+        try:
+            handle_info = os.fstat(fd)
+        except OSError as error:
+            raise GuardrailBlocked(
+                "could not stat opened file: " + redact_text(str(error))
+            ) from error
+        mismatch = _stat_identity_mismatch(result.info, handle_info)
+        if mismatch:
+            raise GuardrailBlocked(mismatch)
+
+        post = check_guarded_path(
+            result.path,
+            anchor=anchor,
+            extra_deny=extra_deny,
+            policy=policy,
+            allow_missing=False,
+        )
+        if not post.safe:
+            raise GuardrailBlocked(post.reason)
+        if post.info is None:
+            raise GuardrailBlocked("path disappeared after open")
+        mismatch = _stat_identity_mismatch(handle_info, post.info)
+        if mismatch:
+            raise GuardrailBlocked(mismatch)
+
+        try:
+            handle = os.fdopen(fd, "rb")
+        except OSError as error:
+            raise GuardrailBlocked(
+                "could not wrap guarded file handle: " + redact_text(str(error))
+            ) from error
+        fd = -1
+        with handle:
+            yield handle, handle_info
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 # --------------------------------------------------------------------------- #
@@ -337,8 +1074,7 @@ def is_reparse_point(path: str | os.PathLike[str]) -> bool:
     info = _lstat(path)
     if info is None:
         return False
-    attributes = getattr(info, "st_file_attributes", 0)
-    return bool(attributes & FILE_ATTRIBUTE_REPARSE_POINT) or stat.S_ISLNK(info.st_mode)
+    return _stat_is_reparse(info)
 
 
 def is_cloud_placeholder(path: str | os.PathLike[str]) -> bool:
@@ -347,8 +1083,7 @@ def is_cloud_placeholder(path: str | os.PathLike[str]) -> bool:
     info = _lstat(path)
     if info is None:
         return False
-    attributes = getattr(info, "st_file_attributes", 0)
-    return bool(attributes & CLOUD_PLACEHOLDER_ATTRIBUTES)
+    return _stat_is_cloud(info)
 
 
 def iter_safe_entries(
@@ -565,11 +1300,59 @@ def _reject_plaintext_secrets(node: Any, trail: str = "config") -> None:
             _reject_plaintext_secrets(value, f"{trail}[{index}]")
 
 
+def _require_deny_list_array(deny_list: Mapping[str, Any], key: str) -> list[str]:
+    value = deny_list.get(key)
+    if not isinstance(value, list) or not all(
+        isinstance(entry, str) and entry.strip() for entry in value
+    ):
+        raise ConfigError(f"deny_list.{key} must be a JSON array of strings")
+    return [entry.strip() for entry in value]
+
+
+def _validate_config_path_array(mapping: Mapping[str, Any], location: str) -> None:
+    key = location.rsplit(".", 1)[-1]
+    value = mapping.get(key, [])
+    if not isinstance(value, list):
+        raise ConfigError(f"{location} must be a JSON array of absolute paths")
+    try:
+        _validate_extra_deny_paths(value)
+    except (TypeError, ValueError) as error:
+        raise ConfigError(f"{location} contains invalid path: {error}") from error
+
+
+def _retain_floor(
+    field_name: str,
+    configured: list[str],
+    floor: tuple[str, ...],
+    *,
+    validator: Any | None = None,
+) -> None:
+    validated: list[str] = []
+    for entry in configured:
+        try:
+            validated.append(validator(entry) if validator is not None else entry)
+        except ValueError as error:
+            raise ConfigError(
+                f"deny_list.{field_name} contains invalid entry: {error}"
+            ) from error
+    configured_set = {entry.casefold() for entry in validated}
+    missing = [
+        pattern for pattern in floor if pattern.casefold() not in configured_set
+    ]
+    if missing:
+        raise ConfigError(
+            f"deny_list.{field_name} cannot remove hardcoded protections: "
+            + ", ".join(missing)
+        )
+
+
 def validate_config(config: Mapping[str, Any]) -> None:
     """Validate the safety-critical shape of ``triage.config.json``.
 
     Raises :class:`ConfigError` without echoing secret values.  Additional keys are
-    allowed for forward compatibility; safety invariants are not optional.
+    allowed for forward compatibility; safety invariants are not optional.  Config
+    deny-list arrays may add entries beyond the hardcoded floors but cannot remove
+    them or disable ``immutable``.
     """
 
     if not isinstance(config, Mapping):
@@ -588,6 +1371,7 @@ def validate_config(config: Mapping[str, Any]) -> None:
         raise ConfigError("scan.roots must be a JSON array")
     if scan.get("follow_reparse_points") is not False:
         raise ConfigError("scan.follow_reparse_points must be false")
+    _validate_config_path_array(scan, "scan.extra_deny")
 
     quarantine = config.get("quarantine")
     if not isinstance(quarantine, Mapping):
@@ -598,24 +1382,87 @@ def validate_config(config: Mapping[str, Any]) -> None:
     deny_list = config.get("deny_list")
     if not isinstance(deny_list, Mapping) or deny_list.get("immutable") is not True:
         raise ConfigError("deny_list.immutable must be true")
-    secret_files = deny_list.get("secret_files")
-    if not isinstance(secret_files, list) or not all(
-        isinstance(entry, str) and entry.strip() for entry in secret_files
-    ):
-        raise ConfigError("deny_list.secret_files must be a JSON array of strings")
-    configured_secret_files = {entry.strip().casefold() for entry in secret_files}
-    missing = [
-        pattern
-        for pattern in SECRET_FILE_FLOOR
-        if pattern.casefold() not in configured_secret_files
-    ]
-    if missing:
-        raise ConfigError(
-            "deny_list.secret_files cannot remove hardcoded protections: "
-            + ", ".join(missing)
-        )
+
+    components = _require_deny_list_array(deny_list, "components")
+    _retain_floor(
+        "components",
+        components,
+        COMPONENT_FLOOR,
+        validator=_validate_path_component,
+    )
+    root_directories = _require_deny_list_array(deny_list, "root_directories")
+    _retain_floor(
+        "root_directories",
+        root_directories,
+        ROOT_DIRECTORY_FLOOR,
+        validator=_validate_path_component,
+    )
+    cloud_sync_roots = _require_deny_list_array(deny_list, "cloud_sync_roots")
+    _retain_floor(
+        "cloud_sync_roots",
+        cloud_sync_roots,
+        CLOUD_SYNC_ROOT_FLOOR,
+        validator=_validate_path_component,
+    )
+    secret_files = _require_deny_list_array(deny_list, "secret_files")
+    _retain_floor(
+        "secret_files",
+        secret_files,
+        SECRET_FILE_FLOOR,
+        validator=normalize_secret_pattern,
+    )
+    _validate_config_path_array(deny_list, "deny_list.extra_deny")
 
     _reject_plaintext_secrets(config)
+
+
+def policy_from_config(config: Mapping[str, Any]) -> GuardrailPolicy:
+    """Return validated config additions with the hardcoded floor kept separate.
+
+    Reads ``scan.extra_deny``, optional ``deny_list.extra_deny`` path prefixes, and
+    additive entries in ``deny_list.components``, ``deny_list.root_directories``,
+    ``deny_list.cloud_sync_roots``, and ``deny_list.secret_files``.  Only entries
+    beyond the hardcoded floors are returned as policy extras; the floor itself is
+    always :data:`HARDCODED_FLOOR`.
+    """
+
+    validate_config(config)
+    scan = config["scan"]
+    deny_list = config["deny_list"]
+    extra_deny = _validate_extra_deny_paths(
+        [
+            *scan.get("extra_deny", []),
+            *deny_list.get("extra_deny", []),
+        ]
+    )
+    component_floor = {entry.casefold() for entry, _label in _COMPONENT_DENY}
+    root_floor = {entry.casefold() for entry, _label in _ROOT_DENY_DIRECTORIES}
+    cloud_floor = {entry.casefold() for entry in _CLOUD_SYNC_ROOTS}
+    secret_floor = {pattern.casefold() for pattern in SECRET_FILE_FLOOR}
+
+    def additions(entries: list[str], floor: set[str]) -> tuple[str, ...]:
+        return tuple(
+            entry
+            for entry in entries
+            if entry.strip().casefold() not in floor
+        )
+
+    extra_secret_patterns = tuple(
+        normalize_secret_pattern(entry)
+        for entry in deny_list["secret_files"]
+        if normalize_secret_pattern(entry) not in secret_floor
+    )
+    return GuardrailPolicy(
+        extra_deny=extra_deny,
+        extra_components=additions(deny_list["components"], component_floor),
+        extra_root_directories=additions(
+            deny_list["root_directories"], root_floor
+        ),
+        extra_cloud_sync_roots=additions(
+            deny_list["cloud_sync_roots"], cloud_floor
+        ),
+        extra_secret_patterns=extra_secret_patterns,
+    )
 
 
 def load_config(path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
