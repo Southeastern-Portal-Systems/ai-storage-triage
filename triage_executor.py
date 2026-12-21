@@ -60,7 +60,6 @@ _WINDOWS_RESERVED_NAMES = frozenset(
         *(f"LPT{index}" for index in range(1, 10)),
     }
 )
-_INVALID_PATH_CHARS = frozenset({"\x00", "<", ">", ":", '"', "/", "\\", "|", "?", "*"})
 
 ITEM_STATUSES: tuple[str, ...] = (
     "planned",
@@ -193,49 +192,11 @@ def validate_batch_id(batch_id: Any) -> str:
     return batch_id
 
 
-def _validate_path_component(component: str) -> str:
-    if not component or component in (".", ".."):
-        raise ValueError("path contains an empty or traversal component")
-    if any(char in _INVALID_PATH_CHARS for char in component):
-        raise ValueError("path component contains invalid characters")
-    if component.endswith((".", " ")):
-        raise ValueError("path component must not end with a dot or space")
-    stem = component.split(".", 1)[0].rstrip(" .").upper()
-    if stem in _WINDOWS_RESERVED_NAMES:
-        raise ValueError("path component is a Windows reserved device name")
-    return component
-
-
-def _validate_path_form(path: str | os.PathLike[str]) -> str:
-    """Validate an untrusted path string without touching the filesystem."""
-
-    try:
-        raw = os.fspath(path)
-    except TypeError as error:
-        raise ValueError("path must be a non-empty string") from error
-    if not isinstance(raw, str) or not raw:
-        raise ValueError("path must be a non-empty string")
-    separators_normalized = raw.replace("/", "\\")
-    if separators_normalized.startswith(("\\\\?\\", "\\\\.\\")):
-        raise ValueError("device namespace path forms are not allowed")
-    if "\x00" in raw:
-        raise ValueError("path must not contain NUL")
-    drive, tail = os.path.splitdrive(raw)
-    if drive and not os.path.isabs(raw):
-        raise ValueError("drive-relative path forms are not allowed")
-    if ":" in tail:
-        raise ValueError("alternate data streams or extra drive colons are not allowed")
-    for component in re.split(r"[\\/]+", tail):
-        if component:
-            _validate_path_component(component)
-    return raw
-
-
 def _validate_relative_path(relative: Path) -> Path:
     if relative.is_absolute() or relative.drive:
         raise ValueError("relative path must not be absolute or drive-qualified")
     for component in relative.parts:
-        _validate_path_component(component)
+        guardrails.validate_path_component(component)
     return relative
 
 
@@ -254,11 +215,11 @@ def validate_quarantine_root(
         if quarantine_root is not None:
             raise ValueError("quarantine_root requires an explicit drive_root")
         return None
-    _validate_path_form(drive_root)
+    guardrails.validate_path_form(drive_root)
     root = Path(_absolute(drive_root))
     expected = root / QUARANTINE_FOLDER_NAME
     if quarantine_root is not None:
-        _validate_path_form(quarantine_root)
+        guardrails.validate_path_form(quarantine_root)
         candidate = Path(_absolute(quarantine_root))
         if guardrails.normalize_path(candidate) != guardrails.normalize_path(expected):
             raise ValueError("quarantine_root must equal <drive_root>/_QUARANTINE")
@@ -270,7 +231,7 @@ def _quarantine_path_structure(
 ) -> tuple[Path, Path, Path]:
     """Validate a stored quarantine path and return ``(root, qroot, batch_root)``."""
 
-    _validate_path_form(path)
+    guardrails.validate_path_form(path)
     raw_path = os.fspath(path)
     if not os.path.isabs(raw_path):
         raise ValueError("quarantine path must be absolute")
@@ -288,11 +249,11 @@ def _quarantine_path_structure(
     if index == 0 or index + 2 >= len(parts):
         raise ValueError("quarantine path is not inside a batch folder")
     actual_batch = parts[index + 1]
-    _validate_path_component(actual_batch)
+    guardrails.validate_path_component(actual_batch)
     if actual_batch.casefold() != validated_batch.casefold():
         raise ValueError("quarantine path is not inside its recorded batch folder")
     for component in parts[index + 2 :]:
-        _validate_path_component(component)
+        guardrails.validate_path_component(component)
 
     root = Path(*parts[:index])
     qroot = root / QUARANTINE_FOLDER_NAME
@@ -570,7 +531,7 @@ def execute_quarantine(
         size = int(row["db_size"] or 0)
         raw_original = row["abs_path"]
         try:
-            _validate_path_form(raw_original)
+            guardrails.validate_path_form(raw_original)
         except ValueError as error:
             items.append(
                 QuarantineItem(
@@ -839,8 +800,8 @@ def _rollback_rows(
         raw_source = row["quarantine_path"]
         raw_destination = row["original_path"]
         try:
-            _validate_path_form(raw_destination)
-            _validate_path_form(raw_source)
+            guardrails.validate_path_form(raw_destination)
+            guardrails.validate_path_form(raw_source)
             _structure_root, qroot, _batch_root = _quarantine_path_structure(
                 raw_source, row["batch_id"]
             )
@@ -1109,9 +1070,9 @@ def purge_quarantine(
         raw_source = row["quarantine_path"]
         raw_original = row["original_path"]
         try:
-            _validate_path_form(raw_original)
+            guardrails.validate_path_form(raw_original)
             original = _absolute(raw_original)
-            _validate_path_form(raw_source)
+            guardrails.validate_path_form(raw_source)
             _structure_root, qroot, _batch_root = _quarantine_path_structure(
                 raw_source, row["batch_id"]
             )

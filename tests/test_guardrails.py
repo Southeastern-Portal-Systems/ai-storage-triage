@@ -20,6 +20,7 @@ import triage_guardrails as guardrails
 from tests.helpers import (
     DUPLICATE_PAYLOAD,
     create_junction,
+    remove_junction,
     synthetic_drives,
 )
 
@@ -637,6 +638,162 @@ class SharedGuardrailContractTests(unittest.TestCase):
                     )
                     self.assertFalse(result.safe)
                     self.assertIn("invalid", result.reason)
+
+
+class WindowsCanonicalizationTests(unittest.TestCase):
+    @staticmethod
+    def _prefix_mapping(
+        mapping: dict[str, str],
+    ) -> mock.Mock:
+        def resolve(path: str) -> str:
+            normalized = guardrails.normalize_path(path)
+            for short, long_path in mapping.items():
+                short_norm = guardrails.normalize_path(short)
+                if normalized == short_norm:
+                    return long_path
+                prefix = short_norm.rstrip("\\/") + os.sep
+                if normalized.startswith(prefix):
+                    remainder = normalized[len(prefix) :]
+                    return os.path.join(long_path, remainder)
+            return path
+
+        return mock.Mock(side_effect=resolve)
+
+    def test_short_name_expansion_cannot_bypass_hard_floor(self) -> None:
+        adapter = self._prefix_mapping(
+            {
+                r"C:\PROGRA~1": r"C:\Program Files",
+                r"\\server\share\PROGRA~1": r"\\server\share\Program Files",
+            }
+        )
+        with (
+            mock.patch.object(
+                guardrails, "_windows_get_long_path_name", adapter
+            ),
+            mock.patch.object(
+                guardrails.os, "lstat", side_effect=FileNotFoundError
+            ),
+        ):
+            blocked, reason = guardrails.is_protected_path(
+                r"C:\PROGRA~1\App\app.exe"
+            )
+            self.assertTrue(blocked)
+            self.assertIn("Program Files", reason)
+
+            unc_blocked, unc_reason = guardrails.is_protected_path(
+                r"\\server\share\PROGRA~1\App\app.exe"
+            )
+            self.assertTrue(unc_blocked)
+            self.assertIn("Program Files", unc_reason)
+        self.assertTrue(adapter.called)
+
+    def test_canonicalizer_normalizes_and_applies_to_secret_matching(self) -> None:
+        adapter = self._prefix_mapping(
+            {
+                r"C:\PROGRA~1": r"C:\Program Files",
+                r"\\server\share\PROGRA~1": r"\\server\share\Program Files",
+                r"C:\USERS\ME\AWS~1": r"C:\Users\Me\.aws",
+            }
+        )
+        with (
+            mock.patch.object(
+                guardrails, "_windows_get_long_path_name", adapter
+            ),
+            mock.patch.object(
+                guardrails.os, "lstat", side_effect=FileNotFoundError
+            ),
+        ):
+            self.assertEqual(
+                guardrails.canonicalize_policy_path(
+                    r"c:/PROGRA~1/App/File.TXT"
+                ),
+                guardrails.normalize_path(r"C:\Program Files\App\File.TXT"),
+            )
+            self.assertEqual(
+                guardrails.canonicalize_policy_path(
+                    r"//SERVER/Share/PROGRA~1/File.TXT"
+                ),
+                guardrails.normalize_path(
+                    r"\\server\share\Program Files\File.TXT"
+                ),
+            )
+            secret_path = r"C:\USERS\ME\AWS~1\credentials"
+            self.assertTrue(guardrails.is_secret_path(secret_path))
+            blocked, reason = guardrails.is_protected_path(secret_path)
+            self.assertTrue(blocked)
+            self.assertIn("secret-bearing", reason)
+        self.assertTrue(adapter.called)
+
+    def test_path_form_validator_rejects_ads_reserved_and_trailing_variants(
+        self,
+    ) -> None:
+        bad_paths = (
+            r"C:\Windows\System32\cmd.exe:stream",
+            r"C:\Windows\System32\cmd.exe::$DATA",
+            r"C:\Windows.\System32\cmd.exe",
+            r"C:\Windows \System32\cmd.exe",
+            r"C:\Windows\System32\CON",
+            r"C:\Windows\System32\nul.txt",
+            r"C:\Windows\System32\sub\LPT1.log",
+            "\\\\?\\C:\\Windows\\System32\\cmd.exe",
+            "\\\\.\\C:\\Windows\\System32\\cmd.exe",
+            "//?/C:/Windows/System32/cmd.exe",
+            "C:\\bad\x00name",
+            r"C:Windows\System32\cmd.exe",
+            r"\\server\share\Windows\CON",
+        )
+        for bad in bad_paths:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    guardrails.validate_path_form(bad)
+                result = guardrails.check_guarded_path(bad, allow_missing=True)
+                self.assertFalse(result.safe)
+                self.assertIn("invalid", result.reason)
+                blocked, reason = guardrails.is_protected_path(bad)
+                self.assertTrue(blocked)
+                self.assertIn("invalid", reason)
+
+    def test_canonicalizer_never_calls_adapter_on_reparse_chain(self) -> None:
+        with synthetic_drives() as fixtures:
+            if fixtures.junction is None:
+                self.skipTest("host could not create a junction")
+            target = fixtures.root / "CanonicalTarget"
+            target.mkdir(parents=True, exist_ok=True)
+            (target / "file.txt").write_text("safe", encoding="utf-8")
+            junction = create_junction(fixtures.root / "JUNC~1", target)
+            if junction is None:
+                self.skipTest("host could not create a junction")
+            try:
+                adapter = mock.Mock(
+                    side_effect=lambda value: value.replace(
+                        "junc~1", "resolved"
+                    )
+                )
+                with mock.patch.object(
+                    guardrails, "_windows_get_long_path_name", adapter
+                ):
+                    result = guardrails.check_guarded_path(
+                        junction / "file.txt",
+                        anchor=fixtures.root,
+                        allow_missing=False,
+                    )
+                    self.assertFalse(result.safe)
+                    self.assertIn("reparse", result.reason)
+                    self.assertFalse(
+                        guardrails.is_protected_path(
+                            junction / "file.txt"
+                        )[0]
+                    )
+                adapter.assert_not_called()
+                resolved = guardrails.canonicalize_policy_path(
+                    junction / "file.txt", resolver=adapter
+                )
+                self.assertEqual(
+                    resolved, guardrails.normalize_path(junction / "file.txt")
+                )
+                adapter.assert_not_called()
+            finally:
+                remove_junction(junction)
 
 
 class FixtureTests(unittest.TestCase):

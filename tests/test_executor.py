@@ -293,6 +293,57 @@ class ExecutorTestCase(unittest.TestCase):
         self.assertEqual(self.actions(), [])
         self.assertFalse((self.drive / "_QUARANTINE").exists())
 
+    def test_shared_path_validator_blocks_ads_and_destination_forms(self) -> None:
+        path = self.write("Archive/validator-victim.txt", b"victim")
+        ads_id = self.add_decision(path)
+        self.connection.execute(
+            "UPDATE files SET abs_path = ? WHERE file_id = ?",
+            (str(path) + ":stream", ads_id),
+        )
+        trailing_id = self.add_decision(path, absolute=True)
+        trailing_path = os.path.join(
+            str(self.drive), "Archive", "trailing.", "victim.txt"
+        )
+        self.connection.execute(
+            "UPDATE files SET abs_path = ? WHERE file_id = ?",
+            (trailing_path, trailing_id),
+        )
+        self.connection.commit()
+
+        source_result = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-validator",
+            now=NOW,
+        )
+        self.assertEqual(source_result.blocked, 2)
+        self.assertEqual(source_result.moved, 0)
+        self.assertTrue(path.exists())
+        self.assertEqual(self.actions(), [])
+
+        source = (
+            self.drive / "_QUARANTINE" / "batch-validator" / "Archive" / "restore.txt"
+        )
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(b"quarantined")
+        action_id = self.add_action(
+            batch_id="batch-validator",
+            original_path=str(self.drive / "Archive" / "restore.txt") + ":stream",
+            quarantine_path=str(source),
+            size_bytes=len(b"quarantined"),
+        )
+        destination_result = executor.rollback_batch(
+            self.connection, "batch-validator", dry_run=False, now=NOW
+        )
+        self.assertEqual(destination_result.blocked, 1)
+        self.assertEqual(destination_result.restored, 0)
+        self.assertTrue(source.exists())
+        row = self.connection.execute(
+            "SELECT status FROM quarantine_actions WHERE action_id = ?", (action_id,)
+        ).fetchone()
+        self.assertEqual(row["status"], "quarantined")
+
     def test_rollback_blocks_quarantine_path_outside_recorded_batch(self) -> None:
         source = self.drive / "_QUARANTINE" / "other-batch" / "Archive" / "restore.txt"
         source.parent.mkdir(parents=True, exist_ok=True)

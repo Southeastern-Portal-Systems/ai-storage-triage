@@ -27,7 +27,7 @@ import json
 import os
 import re
 import stat
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -231,7 +231,11 @@ def normalize_path(path: str | os.PathLike[str]) -> str:
     return os.path.normcase(os.path.normpath(os.path.abspath(expanded)))
 
 
-def _validate_path_component(component: str) -> str:
+def validate_path_component(component: str) -> str:
+    """Validate one untrusted path component without touching the filesystem."""
+
+    if not isinstance(component, str):
+        raise ValueError("path component must be a string")
     if not component or component in (".", ".."):
         raise ValueError("path contains an empty or traversal component")
     if any(char in _INVALID_PATH_CHARS for char in component):
@@ -250,8 +254,10 @@ def validate_path_form(
     """Validate an untrusted path string without touching the filesystem.
 
     Rejects NULs, device namespace/extended path forms, drive-relative forms,
-    alternate-data-stream colons, empty/traversal components, trailing dots or
-    spaces, and Windows reserved device names.  It never opens or resolves a link.
+    alternate-data-stream colons (``file.txt:stream``, ``::$DATA``), empty or
+    traversal components, trailing dots or spaces, and Windows reserved device
+    names.  Drive/UNC prefixes are separated before component validation and the
+    check never opens, stats, or resolves a link.
     """
 
     try:
@@ -260,22 +266,167 @@ def validate_path_form(
         raise ValueError("path must be a non-empty string") from error
     if not isinstance(raw, str) or not raw:
         raise ValueError("path must be a non-empty string")
-    separators_normalized = raw.replace("/", "\\")
-    if separators_normalized.startswith(("\\\\?\\", "\\\\.\\")):
-        raise ValueError("device namespace path forms are not allowed")
     if "\x00" in raw:
         raise ValueError("path must not contain NUL")
+    if re.match(r"^[\\/]{2}[?.][\\/]", raw):
+        raise ValueError("device namespace path forms are not allowed")
+
+    # A colon is legal only as the drive-letter separator (``C:\...``); every
+    # other colon is an alternate data stream or extra drive qualifier.
+    if ":" in raw:
+        if not (
+            len(raw) >= 2
+            and raw[0].isalpha()
+            and raw[1] == ":"
+            and ":" not in raw[2:]
+        ):
+            raise ValueError(
+                "alternate data streams or extra drive colons are not allowed"
+            )
+
     drive, tail = os.path.splitdrive(raw)
     if drive and not os.path.isabs(raw):
         raise ValueError("drive-relative path forms are not allowed")
     if require_absolute and not os.path.isabs(raw):
         raise ValueError("path must be absolute")
-    if ":" in tail:
-        raise ValueError("alternate data streams or extra drive colons are not allowed")
-    for component in re.split(r"[\\/]+", tail):
+
+    if re.match(r"^[\\/]{2}", raw):
+        # UNC paths: validate the server and share as components too.
+        components_source = raw.lstrip("\\/")
+    else:
+        components_source = tail if drive else raw
+    for component in re.split(r"[\\/]+", components_source):
         if component:
-            _validate_path_component(component)
+            validate_path_component(component)
     return raw
+
+
+def _windows_get_long_path_name(path: str) -> str:
+    """Return the long form of an existing Windows path via GetLongPathNameW.
+
+    Kept as a small, mockable OS adapter.  Any failure (missing path, API error,
+    or non-Windows host) returns ``path`` unchanged; callers must check for
+    reparse points before invoking this adapter.
+    """
+
+    if os.name != "nt":
+        return path
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        get_long_path_name = ctypes.WinDLL(
+            "kernel32", use_last_error=True
+        ).GetLongPathNameW
+        get_long_path_name.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.LPWSTR,
+            wintypes.DWORD,
+        ]
+        get_long_path_name.restype = wintypes.DWORD
+    except (AttributeError, ImportError, OSError):
+        return path
+
+    try:
+        size = max(260, len(path) + 1)
+        while True:
+            buffer = ctypes.create_unicode_buffer(size)
+            required = get_long_path_name(path, buffer, size)
+            if required == 0:
+                return path
+            if required < size:
+                return buffer.value
+            size = required + 1
+    except (OSError, ValueError):
+        return path
+
+
+def _has_short_name_component(normalized: str) -> bool:
+    return re.search(r"~\d", normalized) is not None
+
+
+def _call_long_path_resolver(
+    resolver: Callable[[str], str], path: str
+) -> str | None:
+    try:
+        resolved = resolver(path)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(resolved, str) or not resolved:
+        return None
+    try:
+        validate_path_form(resolved, require_absolute=True)
+    except (TypeError, ValueError):
+        return None
+    normalized = normalize_path(resolved)
+    return normalized if normalized != normalize_path(path) else None
+
+
+def _existing_prefixes_without_reparse(
+    normalized: str,
+) -> list[str] | None:
+    """Return existing prefixes, or ``None`` if any is a reparse point/error."""
+
+    existing: list[str] = []
+    for prefix in _path_prefixes(normalized):
+        try:
+            info = os.lstat(prefix)
+        except FileNotFoundError:
+            break
+        except OSError:
+            return None
+        if _stat_is_reparse(info):
+            return None
+        existing.append(prefix)
+    return existing
+
+
+def canonicalize_policy_path(
+    path: str | os.PathLike[str],
+    *,
+    resolver: Callable[[str], str] | None = None,
+) -> str:
+    """Return a validated, policy-canonicalized path for deny-list matching.
+
+    ``normalize_path`` remains purely string-based and non-following.  This helper
+    adds Windows 8.3 short-name expansion through the mockable
+    :func:`_windows_get_long_path_name` adapter (or an injected ``resolver``),
+    normalizes case and drive/UNC separators, and is safe to call on untrusted
+    paths.  Reparse points are detected with ``os.lstat`` before the adapter is
+    ever invoked; if any existing prefix is a reparse point, the normalized path
+    is returned unchanged so the component gate can reject it without resolving
+    the link.  Invalid path forms raise :class:`ValueError`.
+    """
+
+    raw = validate_path_form(path)
+    normalized = normalize_path(raw)
+    adapter = resolver
+    if adapter is None:
+        if os.name != "nt":
+            return normalized
+        adapter = _windows_get_long_path_name
+    if not _has_short_name_component(normalized):
+        return normalized
+
+    existing = _existing_prefixes_without_reparse(normalized)
+    if existing is None:
+        return normalized
+
+    resolved = _call_long_path_resolver(adapter, normalized)
+    if resolved is not None:
+        return resolved
+
+    target = Path(normalized)
+    for prefix in reversed(existing):
+        candidate = _call_long_path_resolver(adapter, prefix)
+        if candidate is None:
+            continue
+        try:
+            remainder = target.relative_to(Path(prefix))
+        except ValueError:
+            continue
+        return normalize_path(str(Path(candidate) / remainder))
+    return normalized
 
 
 def normalize_secret_pattern(pattern: str) -> str:
@@ -329,7 +480,7 @@ def _validate_named_components(entries: Iterable[str]) -> tuple[str, ...]:
         if not isinstance(entry, str):
             raise ValueError("deny-list component must be a string")
         component = entry.strip()
-        _validate_path_component(component)
+        validate_path_component(component)
         if any(separator in component for separator in ("/", "\\")):
             raise ValueError("deny-list component must be one path component")
         folded = component.casefold()
@@ -439,13 +590,10 @@ def _contains_sequence(parts: list[str], sequence: tuple[str, ...]) -> bool:
     return False
 
 
-def is_secret_path(
-    path: str | os.PathLike[str],
-    extra_patterns: Iterable[str] | None = None,
+def _is_secret_path_normalized(
+    normalized: str, extra_patterns: Iterable[str] | None = None
 ) -> bool:
-    """Return True for files that may contain credentials (never open them)."""
-
-    _drive, parts = _split_parts(normalize_path(path))
+    _drive, parts = _split_parts(normalized)
     if not parts:
         return False
     name = parts[-1]
@@ -466,6 +614,23 @@ def is_secret_path(
                 if fnmatch.fnmatchcase(tail_text, pattern):
                     return True
     return False
+
+
+def is_secret_path(
+    path: str | os.PathLike[str],
+    extra_patterns: Iterable[str] | None = None,
+) -> bool:
+    """Return True for files that may contain credentials (never open them).
+
+    Uses :func:`canonicalize_policy_path` so short names and case/separator
+    variants cannot bypass secret detection.  Invalid path forms fail closed.
+    """
+
+    try:
+        normalized = canonicalize_policy_path(path)
+    except (TypeError, ValueError):
+        return True
+    return _is_secret_path_normalized(normalized, extra_patterns)
 
 
 def _normalize_extra_deny(extra_deny: Iterable[str | os.PathLike[str]] | None) -> list[str]:
@@ -491,7 +656,10 @@ def _is_protected_path(
     policy: GuardrailPolicy | None = None,
     include_cloud_placeholder: bool = True,
 ) -> tuple[bool, str]:
-    normalized = normalize_path(path)
+    try:
+        normalized = canonicalize_policy_path(path)
+    except (TypeError, ValueError) as error:
+        return True, f"invalid path form: {error}"
     _drive, parts = _split_parts(normalized)
 
     for root_norm in _combined_extra_deny(extra_deny, policy):
@@ -529,7 +697,7 @@ def _is_protected_path(
             return True, f"protected location: {label}"
 
     extra_patterns = policy.extra_secret_patterns if policy is not None else None
-    if is_secret_path(normalized, extra_patterns=extra_patterns):
+    if _is_secret_path_normalized(normalized, extra_patterns=extra_patterns):
         return True, "protected location: secret-bearing file"
 
     if include_cloud_placeholder and is_cloud_placeholder(normalized):
@@ -1388,21 +1556,21 @@ def validate_config(config: Mapping[str, Any]) -> None:
         "components",
         components,
         COMPONENT_FLOOR,
-        validator=_validate_path_component,
+        validator=validate_path_component,
     )
     root_directories = _require_deny_list_array(deny_list, "root_directories")
     _retain_floor(
         "root_directories",
         root_directories,
         ROOT_DIRECTORY_FLOOR,
-        validator=_validate_path_component,
+        validator=validate_path_component,
     )
     cloud_sync_roots = _require_deny_list_array(deny_list, "cloud_sync_roots")
     _retain_floor(
         "cloud_sync_roots",
         cloud_sync_roots,
         CLOUD_SYNC_ROOT_FLOOR,
-        validator=_validate_path_component,
+        validator=validate_path_component,
     )
     secret_files = _require_deny_list_array(deny_list, "secret_files")
     _retain_floor(
