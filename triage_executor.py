@@ -55,6 +55,7 @@ DEFAULT_PURGE_AFTER_DAYS = 30
 COPY_CHUNK_BYTES = 1024 * 1024
 _PARTIAL_PREFIX = ".triage-part-"
 _BATCH_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _WINDOWS_RESERVED_NAMES = frozenset(
     {
         "CON",
@@ -97,6 +98,72 @@ class QuarantineItem:
             "size_bytes": self.size_bytes,
             "status": self.status,
             "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
+class JournalReconciliationItem:
+    """Outcome for one interrupted journal intent."""
+
+    journal_id: int
+    operation: str
+    previous_phase: str
+    phase: str
+    batch_id: str
+    action_id: int | None
+    file_id: int | None
+    original_path: str
+    quarantine_path: str
+    temp_path: str | None
+    size_bytes: int | None
+    reason: str = ""
+    conflict_state: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "journal_id": self.journal_id,
+            "operation": self.operation,
+            "previous_phase": self.previous_phase,
+            "phase": self.phase,
+            "batch_id": self.batch_id,
+            "action_id": self.action_id,
+            "file_id": self.file_id,
+            "original_path": self.original_path,
+            "quarantine_path": self.quarantine_path,
+            "temp_path": self.temp_path,
+            "size_bytes": self.size_bytes,
+            "reason": self.reason,
+            "conflict_state": self.conflict_state,
+        }
+
+
+@dataclass(frozen=True)
+class JournalReconciliationResult:
+    """Aggregate result of reconciling interrupted quarantine journal rows."""
+
+    items: tuple[JournalReconciliationItem, ...] = ()
+
+    def _count(self, phase: str) -> int:
+        return sum(1 for item in self.items if item.phase == phase)
+
+    @property
+    def needs_operator(self) -> int:
+        return self._count("needs_operator")
+
+    def as_dict(self) -> dict[str, Any]:
+        counts = {
+            "processed": len(self.items),
+            "needs_operator": self.needs_operator,
+            "aborted": self._count("aborted"),
+            "moved": self._count("moved"),
+            "rollback_blocked": self._count("rollback_blocked"),
+            "restored": self._count("restored"),
+            "purge_blocked": self._count("purge_blocked"),
+            "purged": self._count("purged"),
+        }
+        return {
+            "counts": counts,
+            "items": [item.as_dict() for item in self.items],
         }
 
 
@@ -342,14 +409,29 @@ def _discard_partial(path: str) -> None:
         _delete_file(path)
 
 
-def _copy_verify_then_remove(source: str, destination: str) -> None:
-    """Cross-volume move: copy, verify size + SHA-256, rename, then remove source."""
+def _new_partial_path(destination: str) -> str:
+    """Return a unique temporary sibling path for a cross-volume copy."""
 
-    destination_dir = os.path.dirname(destination)
-    partial = os.path.join(
-        destination_dir,
+    return os.path.join(
+        os.path.dirname(destination),
         f"{_PARTIAL_PREFIX}{os.path.basename(destination)}-{uuid.uuid4().hex}",
     )
+
+
+def _copy_verify_then_remove(
+    source: str, destination: str, *, temp_path: str | None = None
+) -> None:
+    """Cross-volume move: copy, verify size + SHA-256, rename, then remove source."""
+
+    destination_dir = _absolute(os.path.dirname(destination))
+    partial = _absolute(temp_path) if temp_path is not None else _new_partial_path(destination)
+    if (
+        _absolute(os.path.dirname(partial)) != destination_dir
+        or not os.path.basename(partial).startswith(_PARTIAL_PREFIX)
+    ):
+        raise OSError("invalid temporary copy path")
+    if os.path.lexists(partial):
+        raise FileExistsError(f"temporary copy path already exists: {partial}")
     try:
         shutil.copy2(source, partial)
         source_size = os.path.getsize(source)
@@ -371,7 +453,9 @@ def _copy_verify_then_remove(source: str, destination: str) -> None:
         raise
 
 
-def _atomic_move(source: str, destination: str) -> str:
+def _atomic_move(
+    source: str, destination: str, *, temp_path: str | None = None
+) -> str:
     """Move ``source`` to ``destination``; return ``"rename"`` or ``"copy"``."""
 
     if os.path.lexists(destination):
@@ -383,7 +467,7 @@ def _atomic_move(source: str, destination: str) -> str:
         except OSError as error:
             if error.errno != errno.EXDEV:
                 raise
-            _copy_verify_then_remove(source, destination)
+            _copy_verify_then_remove(source, destination, temp_path=temp_path)
         else:
             if not os.path.exists(destination):
                 raise OSError("quarantine move did not produce the destination file")
@@ -392,7 +476,7 @@ def _atomic_move(source: str, destination: str) -> str:
             raise OSError("quarantine copy did not produce the destination file")
         return "copy"
 
-    _copy_verify_then_remove(source, destination)
+    _copy_verify_then_remove(source, destination, temp_path=temp_path)
     if not os.path.exists(destination):
         raise OSError("quarantine copy did not produce the destination file")
     return "copy"
@@ -418,6 +502,1067 @@ def _prune_empty_parents(start: str, stop: str | None) -> None:
 def _clean_reason(value: Any) -> str:
     text = guardrails.redact_text(str(value or ""))
     return " ".join(text.replace("\r", " ").replace("\n", " ").split())[:500]
+
+
+# --------------------------------------------------------------------------- #
+# Durable quarantine journal and crash reconciliation
+# --------------------------------------------------------------------------- #
+
+_JOURNAL_ACTIVE_PHASES: dict[str, str] = {
+    "prepared": "move",
+    "rollback_prepared": "rollback",
+    "purge_prepared": "purge",
+}
+
+
+def _utc_iso_for(now: datetime | None = None) -> str:
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    return schema.to_utc_iso(current.timestamp()) or schema.utc_now_iso()
+
+
+def _journal_sha(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip().lower()
+    return text if _SHA256_RE.fullmatch(text) else None
+
+
+def _journal_path_key(value: Any) -> str | None:
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        return guardrails.normalize_path(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _journal_conflict_index(
+    connection: sqlite3.Connection, *, exclude_journal_id: int | None = None
+) -> tuple[frozenset[int], frozenset[int], frozenset[int], frozenset[str]]:
+    """Load unresolved journal conflicts for read-only path blocking."""
+
+    decision_ids: set[int] = set()
+    file_ids: set[int] = set()
+    action_ids: set[int] = set()
+    paths: set[str] = set()
+    sql = (
+        "SELECT journal_id, decision_id, file_id, action_id, original_path, "
+        "quarantine_path FROM quarantine_journal WHERE phase = 'needs_operator'"
+    )
+    params: list[Any] = []
+    if exclude_journal_id is not None:
+        sql += " AND journal_id <> ?"
+        params.append(int(exclude_journal_id))
+    for row in connection.execute(sql, params).fetchall():
+        if row["decision_id"] is not None:
+            decision_ids.add(int(row["decision_id"]))
+        if row["file_id"] is not None:
+            file_ids.add(int(row["file_id"]))
+        if row["action_id"] is not None:
+            action_ids.add(int(row["action_id"]))
+        for column in ("original_path", "quarantine_path"):
+            key = _journal_path_key(row[column])
+            if key is not None:
+                paths.add(key)
+    return (
+        frozenset(decision_ids),
+        frozenset(file_ids),
+        frozenset(action_ids),
+        frozenset(paths),
+    )
+
+
+def _has_journal_conflict(
+    index: tuple[frozenset[int], frozenset[int], frozenset[int], frozenset[str]],
+    *,
+    decision_id: int | None = None,
+    file_id: int | None = None,
+    action_id: int | None = None,
+    paths: Iterable[Any] = (),
+) -> bool:
+    decision_ids, file_ids, action_ids, blocked_paths = index
+    if decision_id is not None and int(decision_id) in decision_ids:
+        return True
+    if file_id is not None and int(file_id) in file_ids:
+        return True
+    if action_id is not None and int(action_id) in action_ids:
+        return True
+    for value in paths:
+        key = _journal_path_key(value)
+        if key is not None and key in blocked_paths:
+            return True
+    return False
+
+
+@dataclass(frozen=True)
+class _JournalPathState:
+    state: str
+    reason: str = ""
+    info: os.stat_result | None = None
+
+
+def _observe_journal_path(
+    path: str,
+    *,
+    extra_deny: Iterable[str | os.PathLike[str]] | None,
+    policy: guardrails.GuardrailPolicy | None,
+) -> _JournalPathState:
+    try:
+        guardrails.validate_path_form(path, require_absolute=True)
+    except (TypeError, ValueError) as error:
+        return _JournalPathState("unsafe", f"invalid path form: {error}")
+    if not _drive_available(path):
+        return _JournalPathState("offline", "drive offline or unavailable")
+    result = guardrails.check_guarded_path(
+        path,
+        extra_deny=extra_deny,
+        policy=policy,
+        allow_missing=True,
+    )
+    if not result.safe:
+        if result.reason == "path does not exist":
+            return _JournalPathState("absent")
+        if result.reason in ("anchor path does not exist", "anchor is not a directory"):
+            if not _drive_available(path):
+                return _JournalPathState("offline", "drive offline or unavailable")
+        return _JournalPathState("unsafe", result.reason)
+    if not result.exists:
+        return _JournalPathState("absent")
+    if result.info is None or not stat.S_ISREG(result.info.st_mode):
+        return _JournalPathState("unsafe", "path is not a regular file")
+    return _JournalPathState("present", info=result.info)
+
+
+def _verify_journal_file(
+    path: str,
+    info: os.stat_result,
+    *,
+    expected_size: Any,
+    expected_sha256: Any,
+) -> tuple[bool, str]:
+    if expected_size is None:
+        return False, "size_unavailable"
+    try:
+        if int(info.st_size) != int(expected_size):
+            return False, "size_mismatch"
+    except (TypeError, ValueError):
+        return False, "size_unavailable"
+    expected_sha = _journal_sha(expected_sha256)
+    if expected_sha is None:
+        return False, "hash_unavailable"
+    try:
+        actual = _sha256(path)
+    except (OSError, ValueError):
+        return False, "hash_unreadable"
+    if actual.lower() != expected_sha:
+        return False, "hash_mismatch"
+    return True, ""
+
+
+def _validated_journal_paths(row: sqlite3.Row) -> dict[str, Any]:
+    batch_id = validate_batch_id(row["batch_id"])
+    original_raw = guardrails.validate_path_form(
+        row["original_path"], require_absolute=True
+    )
+    quarantine_raw = guardrails.validate_path_form(
+        row["quarantine_path"], require_absolute=True
+    )
+    original = _absolute(original_raw)
+    quarantine = _absolute(quarantine_raw)
+    derived_root, qroot, batch_root = _quarantine_path_structure(
+        quarantine_raw, batch_id
+    )
+    if row["drive_root"] is not None:
+        drive_raw = guardrails.validate_path_form(
+            row["drive_root"], require_absolute=True
+        )
+        if guardrails.normalize_path(_absolute(drive_raw)) != guardrails.normalize_path(
+            derived_root
+        ):
+            raise ValueError("journal drive_root does not match quarantine path")
+    if row["quarantine_root"] is not None:
+        qroot_raw = guardrails.validate_path_form(
+            row["quarantine_root"], require_absolute=True
+        )
+        if guardrails.normalize_path(
+            _absolute(qroot_raw)
+        ) != guardrails.normalize_path(qroot):
+            raise ValueError("journal quarantine_root does not match quarantine path")
+    if row["batch_rel_path"] is not None:
+        if not str(row["batch_rel_path"]).strip():
+            raise ValueError("journal batch_rel_path is empty")
+        relative = _validate_relative_path(Path(str(row["batch_rel_path"])))
+        expected_path = batch_root / relative
+        if guardrails.normalize_path(str(expected_path)) != guardrails.normalize_path(
+            quarantine
+        ):
+            raise ValueError("journal batch_rel_path does not match quarantine path")
+    if not _is_within(original, str(derived_root)):
+        raise ValueError("journal original path is outside its drive root")
+    return {
+        "batch_id": batch_id,
+        "original": original,
+        "quarantine": quarantine,
+        "drive_root": derived_root,
+        "quarantine_root": qroot,
+        "batch_root": batch_root,
+    }
+
+
+def _journal_item_from_row(
+    row: sqlite3.Row,
+    *,
+    phase: str,
+    reason: str = "",
+    conflict_state: str | None = None,
+    action_id: int | None = None,
+) -> JournalReconciliationItem:
+    return JournalReconciliationItem(
+        journal_id=int(row["journal_id"]),
+        operation=str(row["operation"]),
+        previous_phase=str(row["phase"]),
+        phase=phase,
+        batch_id=str(row["batch_id"]),
+        action_id=action_id
+        if action_id is not None
+        else (int(row["action_id"]) if row["action_id"] is not None else None),
+        file_id=int(row["file_id"]) if row["file_id"] is not None else None,
+        original_path=str(row["original_path"] or ""),
+        quarantine_path=str(row["quarantine_path"] or ""),
+        temp_path=str(row["temp_path"]) if row["temp_path"] else None,
+        size_bytes=int(row["size_bytes"]) if row["size_bytes"] is not None else None,
+        reason=_clean_reason(reason),
+        conflict_state=conflict_state,
+    )
+
+
+def _mark_journal_needs_operator(
+    connection: sqlite3.Connection,
+    row: sqlite3.Row,
+    *,
+    conflict_state: str,
+    detail: str,
+    now_iso: str,
+) -> JournalReconciliationItem:
+    safe_detail = _clean_reason(detail)
+    with schema.durable_write(connection):
+        with connection:
+            connection.execute(
+                "UPDATE quarantine_journal SET phase = 'needs_operator', "
+                "conflict_state = ?, error = ?, updated_at = ?, completed_at = ? "
+                "WHERE journal_id = ?",
+                (
+                    conflict_state,
+                    safe_detail or None,
+                    now_iso,
+                    now_iso,
+                    int(row["journal_id"]),
+                ),
+            )
+    return _journal_item_from_row(
+        row,
+        phase="needs_operator",
+        reason=safe_detail or conflict_state,
+        conflict_state=conflict_state,
+    )
+
+
+def _mark_journal_terminal(
+    connection: sqlite3.Connection,
+    row: sqlite3.Row,
+    *,
+    phase: str,
+    reason: str,
+    now_iso: str,
+    conflict_state: str | None = None,
+    error: str | None = None,
+) -> JournalReconciliationItem:
+    safe_error = _clean_reason(error) if error else None
+    with schema.durable_write(connection):
+        with connection:
+            connection.execute(
+                "UPDATE quarantine_journal SET phase = ?, conflict_state = ?, "
+                "error = ?, updated_at = ?, completed_at = ? WHERE journal_id = ?",
+                (
+                    phase,
+                    conflict_state,
+                    safe_error,
+                    now_iso,
+                    now_iso,
+                    int(row["journal_id"]),
+                ),
+            )
+    return _journal_item_from_row(
+        row,
+        phase=phase,
+        reason=reason,
+        conflict_state=conflict_state,
+    )
+
+
+def _action_matches_journal(
+    action: sqlite3.Row, validated: dict[str, Any]
+) -> bool:
+    return (
+        _journal_path_key(action["original_path"])
+        == _journal_path_key(validated["original"])
+        and _journal_path_key(action["quarantine_path"])
+        == _journal_path_key(validated["quarantine"])
+    )
+
+
+def _reconcile_move_entry(
+    connection: sqlite3.Connection,
+    row: sqlite3.Row,
+    validated: dict[str, Any],
+    *,
+    now_iso: str,
+    extra_deny: Iterable[str | os.PathLike[str]] | None,
+    policy: guardrails.GuardrailPolicy | None,
+) -> JournalReconciliationItem:
+    original_state = _observe_journal_path(
+        validated["original"], extra_deny=extra_deny, policy=policy
+    )
+    destination_state = _observe_journal_path(
+        validated["quarantine"], extra_deny=extra_deny, policy=policy
+    )
+    for state in (original_state, destination_state):
+        if state.state == "offline":
+            return _mark_journal_needs_operator(
+                connection,
+                row,
+                conflict_state="drive_offline",
+                detail=state.reason,
+                now_iso=now_iso,
+            )
+        if state.state == "unsafe":
+            return _mark_journal_needs_operator(
+                connection,
+                row,
+                conflict_state="path_unsafe",
+                detail=state.reason,
+                now_iso=now_iso,
+            )
+
+    if original_state.state == "present" and destination_state.state == "absent":
+        existing = connection.execute(
+            "SELECT action_id FROM quarantine_actions "
+            "WHERE original_path = ? AND status = 'quarantined' LIMIT 1",
+            (validated["original"],),
+        ).fetchone()
+        if existing is not None or row["action_id"] is not None:
+            return _mark_journal_needs_operator(
+                connection,
+                row,
+                conflict_state="action_conflict",
+                detail="a live quarantine action already exists for this source",
+                now_iso=now_iso,
+            )
+        return _mark_journal_terminal(
+            connection,
+            row,
+            phase="aborted",
+            reason="move intent aborted; source is intact",
+            now_iso=now_iso,
+        )
+
+    if original_state.state == "absent" and destination_state.state == "present":
+        verified, why = _verify_journal_file(
+            validated["quarantine"],
+            destination_state.info,  # type: ignore[arg-type]
+            expected_size=row["size_bytes"],
+            expected_sha256=row["expected_sha256"],
+        )
+        if not verified:
+            return _mark_journal_needs_operator(
+                connection,
+                row,
+                conflict_state=why,
+                detail=f"quarantined destination failed verification: {why}",
+                now_iso=now_iso,
+            )
+        expected_sha = _journal_sha(row["expected_sha256"])
+        if expected_sha is None:
+            return _mark_journal_needs_operator(
+                connection,
+                row,
+                conflict_state="hash_unavailable",
+                detail="journal expected SHA-256 is unavailable",
+                now_iso=now_iso,
+            )
+        decision = (
+            connection.execute(
+                "SELECT * FROM triage_decisions WHERE decision_id = ?",
+                (int(row["decision_id"]),),
+            ).fetchone()
+            if row["decision_id"] is not None
+            else None
+        )
+        if decision is None:
+            return _mark_journal_needs_operator(
+                connection,
+                row,
+                conflict_state="missing_decision",
+                detail="triage decision metadata is unavailable",
+                now_iso=now_iso,
+            )
+        file_id = int(decision["file_id"])
+        if row["file_id"] is not None and int(row["file_id"]) != file_id:
+            return _mark_journal_needs_operator(
+                connection,
+                row,
+                conflict_state="metadata_mismatch",
+                detail="journal file_id does not match the triage decision",
+                now_iso=now_iso,
+            )
+        if str(decision["verdict"]) != "quarantine" or str(decision["status"]) != "pending":
+            return _mark_journal_needs_operator(
+                connection,
+                row,
+                conflict_state="decision_changed",
+                detail="triage decision changed while the move intent was open",
+                now_iso=now_iso,
+            )
+        file_row = connection.execute(
+            "SELECT * FROM files WHERE file_id = ?", (file_id,)
+        ).fetchone()
+        if file_row is None or str(file_row["status"]) != "active":
+            return _mark_journal_needs_operator(
+                connection,
+                row,
+                conflict_state="file_state_conflict",
+                detail="file inventory state changed while the move intent was open",
+                now_iso=now_iso,
+            )
+        existing = connection.execute(
+            "SELECT action_id FROM quarantine_actions "
+            "WHERE original_path = ? AND status = 'quarantined' LIMIT 1",
+            (validated["original"],),
+        ).fetchone()
+        if existing is not None or row["action_id"] is not None:
+            return _mark_journal_needs_operator(
+                connection,
+                row,
+                conflict_state="action_conflict",
+                detail="a live quarantine action already exists for this source",
+                now_iso=now_iso,
+            )
+        relative_destination = _relative_to_root(
+            validated["quarantine"], str(validated["batch_root"])
+        )
+        batch_rel_path = (
+            relative_destination.as_posix() if relative_destination is not None else ""
+        )
+        with schema.durable_write(connection):
+            with connection:
+                cursor = connection.execute(
+                    "INSERT INTO quarantine_actions ("
+                    "batch_id, file_id, original_path, quarantine_path, size_bytes, "
+                    "decision_source, confidence, reason, status, moved_at, sha256, "
+                    "drive_root, drive_serial, quarantine_root, batch_rel_path"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'quarantined', ?, ?, ?, ?, ?, ?)",
+                    (
+                        validated["batch_id"],
+                        file_id,
+                        validated["original"],
+                        validated["quarantine"],
+                        int(row["size_bytes"]),
+                        str(decision["decision_source"]),
+                        float(decision["confidence"]),
+                        _clean_reason(decision["reason"]),
+                        now_iso,
+                        expected_sha,
+                        str(validated["drive_root"]),
+                        row["drive_serial"],
+                        str(validated["quarantine_root"]),
+                        batch_rel_path,
+                    ),
+                )
+                action_id = cursor.lastrowid
+                if action_id is None:
+                    raise sqlite3.IntegrityError("could not allocate action_id")
+                connection.execute(
+                    "UPDATE files SET status = 'quarantined' WHERE file_id = ?",
+                    (file_id,),
+                )
+                connection.execute(
+                    "UPDATE triage_decisions SET status = 'applied', updated_at = ? "
+                    "WHERE decision_id = ?",
+                    (now_iso, int(decision["decision_id"])),
+                )
+                connection.execute(
+                    "UPDATE quarantine_journal SET action_id = ?, phase = 'moved', "
+                    "conflict_state = NULL, error = NULL, updated_at = ?, "
+                    "completed_at = ? WHERE journal_id = ?",
+                    (
+                        int(action_id),
+                        now_iso,
+                        now_iso,
+                        int(row["journal_id"]),
+                    ),
+                )
+        return _journal_item_from_row(
+            row,
+            phase="moved",
+            reason="verified quarantine move finalized",
+            action_id=int(action_id),
+        )
+
+    if original_state.state == "present" and destination_state.state == "present":
+        conflict_state = "both_present"
+        detail = "both the original file and quarantine destination are present"
+    else:
+        conflict_state = "both_absent"
+        detail = "neither the original file nor quarantine destination is present"
+    return _mark_journal_needs_operator(
+        connection,
+        row,
+        conflict_state=conflict_state,
+        detail=detail,
+        now_iso=now_iso,
+    )
+
+
+def _reconcile_rollback_entry(
+    connection: sqlite3.Connection,
+    row: sqlite3.Row,
+    validated: dict[str, Any],
+    *,
+    now_iso: str,
+    extra_deny: Iterable[str | os.PathLike[str]] | None,
+    policy: guardrails.GuardrailPolicy | None,
+) -> JournalReconciliationItem:
+    action = connection.execute(
+        "SELECT * FROM quarantine_actions WHERE action_id = ?",
+        (int(row["action_id"]),)
+        if row["action_id"] is not None
+        else (-1,),
+    ).fetchone()
+    if action is None:
+        return _mark_journal_needs_operator(
+            connection,
+            row,
+            conflict_state="missing_action",
+            detail="linked quarantine action is missing",
+            now_iso=now_iso,
+        )
+    if not _action_matches_journal(action, validated):
+        return _mark_journal_needs_operator(
+            connection,
+            row,
+            conflict_state="metadata_mismatch",
+            detail="linked quarantine action paths do not match the journal",
+            now_iso=now_iso,
+        )
+    if str(action["status"]) != "quarantined":
+        return _mark_journal_needs_operator(
+            connection,
+            row,
+            conflict_state="action_state_conflict",
+            detail="linked quarantine action is no longer quarantined",
+            now_iso=now_iso,
+        )
+
+    source_state = _observe_journal_path(
+        validated["quarantine"], extra_deny=extra_deny, policy=policy
+    )
+    destination_state = _observe_journal_path(
+        validated["original"], extra_deny=extra_deny, policy=policy
+    )
+    for state in (source_state, destination_state):
+        if state.state == "offline":
+            return _mark_journal_needs_operator(
+                connection,
+                row,
+                conflict_state="drive_offline",
+                detail=state.reason,
+                now_iso=now_iso,
+            )
+        if state.state == "unsafe":
+            return _mark_journal_needs_operator(
+                connection,
+                row,
+                conflict_state="path_unsafe",
+                detail=state.reason,
+                now_iso=now_iso,
+            )
+
+    if source_state.state == "absent" and destination_state.state == "present":
+        verified, why = _verify_journal_file(
+            validated["original"],
+            destination_state.info,  # type: ignore[arg-type]
+            expected_size=row["size_bytes"],
+            expected_sha256=row["expected_sha256"],
+        )
+        if not verified:
+            return _mark_journal_needs_operator(
+                connection,
+                row,
+                conflict_state=why,
+                detail=f"restored original failed verification: {why}",
+                now_iso=now_iso,
+            )
+        file_id = (
+            int(action["file_id"])
+            if action["file_id"] is not None
+            else (int(row["file_id"]) if row["file_id"] is not None else None)
+        )
+        with schema.durable_write(connection):
+            with connection:
+                connection.execute(
+                    "UPDATE quarantine_actions SET status = 'restored', "
+                    "restored_at = ? WHERE action_id = ?",
+                    (now_iso, int(action["action_id"])),
+                )
+                if file_id is not None:
+                    connection.execute(
+                        "UPDATE files SET status = 'restored' WHERE file_id = ?",
+                        (file_id,),
+                    )
+                connection.execute(
+                    "UPDATE quarantine_journal SET action_id = ?, phase = 'restored', "
+                    "conflict_state = NULL, error = NULL, updated_at = ?, "
+                    "completed_at = ? WHERE journal_id = ?",
+                    (
+                        int(action["action_id"]),
+                        now_iso,
+                        now_iso,
+                        int(row["journal_id"]),
+                    ),
+                )
+        return _journal_item_from_row(
+            row,
+            phase="restored",
+            reason="verified rollback finalized",
+            action_id=int(action["action_id"]),
+        )
+
+    if source_state.state == "present" and destination_state.state == "absent":
+        verified, why = _verify_journal_file(
+            validated["quarantine"],
+            source_state.info,  # type: ignore[arg-type]
+            expected_size=row["size_bytes"],
+            expected_sha256=row["expected_sha256"],
+        )
+        if not verified:
+            return _mark_journal_needs_operator(
+                connection,
+                row,
+                conflict_state=why,
+                detail=f"quarantined source failed verification: {why}",
+                now_iso=now_iso,
+            )
+        return _mark_journal_terminal(
+            connection,
+            row,
+            phase="rollback_blocked",
+            reason="rollback did not complete; quarantined source is intact",
+            now_iso=now_iso,
+            error="rollback did not complete; quarantined source is intact",
+        )
+
+    if source_state.state == "present" and destination_state.state == "present":
+        conflict_state = "both_present"
+        detail = "both the original path and quarantined source are present"
+    else:
+        conflict_state = "both_absent"
+        detail = "neither the original path nor quarantined source is present"
+    return _mark_journal_needs_operator(
+        connection,
+        row,
+        conflict_state=conflict_state,
+        detail=detail,
+        now_iso=now_iso,
+    )
+
+
+def _reconcile_purge_entry(
+    connection: sqlite3.Connection,
+    row: sqlite3.Row,
+    validated: dict[str, Any],
+    *,
+    now_iso: str,
+    extra_deny: Iterable[str | os.PathLike[str]] | None,
+    policy: guardrails.GuardrailPolicy | None,
+) -> JournalReconciliationItem:
+    action = connection.execute(
+        "SELECT * FROM quarantine_actions WHERE action_id = ?",
+        (int(row["action_id"]),)
+        if row["action_id"] is not None
+        else (-1,),
+    ).fetchone()
+    if action is None:
+        return _mark_journal_needs_operator(
+            connection,
+            row,
+            conflict_state="missing_action",
+            detail="linked quarantine action is missing",
+            now_iso=now_iso,
+        )
+    if not _action_matches_journal(action, validated):
+        return _mark_journal_needs_operator(
+            connection,
+            row,
+            conflict_state="metadata_mismatch",
+            detail="linked quarantine action paths do not match the journal",
+            now_iso=now_iso,
+        )
+    if str(action["status"]) != "quarantined":
+        return _mark_journal_needs_operator(
+            connection,
+            row,
+            conflict_state="action_state_conflict",
+            detail="linked quarantine action is no longer quarantined",
+            now_iso=now_iso,
+        )
+    if _journal_sha(row["expected_sha256"]) is None:
+        return _mark_journal_needs_operator(
+            connection,
+            row,
+            conflict_state="hash_unavailable",
+            detail="purge journal expected SHA-256 is unavailable",
+            now_iso=now_iso,
+        )
+
+    source_state = _observe_journal_path(
+        validated["quarantine"], extra_deny=extra_deny, policy=policy
+    )
+    if source_state.state == "offline":
+        return _mark_journal_needs_operator(
+            connection,
+            row,
+            conflict_state="drive_offline",
+            detail=source_state.reason,
+            now_iso=now_iso,
+        )
+    if source_state.state == "unsafe":
+        return _mark_journal_needs_operator(
+            connection,
+            row,
+            conflict_state="path_unsafe",
+            detail=source_state.reason,
+            now_iso=now_iso,
+        )
+    if source_state.state == "present":
+        verified, why = _verify_journal_file(
+            validated["quarantine"],
+            source_state.info,  # type: ignore[arg-type]
+            expected_size=row["size_bytes"],
+            expected_sha256=row["expected_sha256"],
+        )
+        if not verified:
+            return _mark_journal_needs_operator(
+                connection,
+                row,
+                conflict_state=why,
+                detail=f"quarantined source failed verification: {why}",
+                now_iso=now_iso,
+            )
+        return _mark_journal_terminal(
+            connection,
+            row,
+            phase="purge_blocked",
+            reason="purge did not execute; quarantined source is intact",
+            now_iso=now_iso,
+            error="purge did not execute; quarantined source is intact",
+        )
+
+    file_id = (
+        int(action["file_id"])
+        if action["file_id"] is not None
+        else (int(row["file_id"]) if row["file_id"] is not None else None)
+    )
+    with schema.durable_write(connection):
+        with connection:
+            connection.execute(
+                "UPDATE quarantine_actions SET status = 'purged', purged_at = ? "
+                "WHERE action_id = ?",
+                (now_iso, int(action["action_id"])),
+            )
+            if file_id is not None:
+                connection.execute(
+                    "UPDATE files SET status = 'missing' WHERE file_id = ?",
+                    (file_id,),
+                )
+            connection.execute(
+                "UPDATE quarantine_journal SET action_id = ?, phase = 'purged', "
+                "conflict_state = NULL, error = NULL, updated_at = ?, "
+                "completed_at = ? WHERE journal_id = ?",
+                (
+                    int(action["action_id"]),
+                    now_iso,
+                    now_iso,
+                    int(row["journal_id"]),
+                ),
+            )
+    return _journal_item_from_row(
+        row,
+        phase="purged",
+        reason="interrupted purge finalized",
+        action_id=int(action["action_id"]),
+    )
+
+
+def _reconcile_journal_entry(
+    connection: sqlite3.Connection,
+    row: sqlite3.Row,
+    *,
+    now_iso: str,
+    extra_deny: Iterable[str | os.PathLike[str]] | None,
+    policy: guardrails.GuardrailPolicy | None,
+) -> JournalReconciliationItem | None:
+    previous_phase = str(row["phase"])
+    expected_operation = _JOURNAL_ACTIVE_PHASES.get(previous_phase)
+    if expected_operation is None:
+        return None
+    operation = str(row["operation"])
+    if operation != expected_operation:
+        return _mark_journal_needs_operator(
+            connection,
+            row,
+            conflict_state="invalid_journal",
+            detail="journal operation does not match its active phase",
+            now_iso=now_iso,
+        )
+    try:
+        validated = _validated_journal_paths(row)
+    except (TypeError, ValueError) as error:
+        return _mark_journal_needs_operator(
+            connection,
+            row,
+            conflict_state="invalid_journal",
+            detail=f"journal path metadata failed validation: {error}",
+            now_iso=now_iso,
+        )
+
+    other_conflicts = _journal_conflict_index(
+        connection, exclude_journal_id=int(row["journal_id"])
+    )
+    if _has_journal_conflict(
+        other_conflicts,
+        decision_id=int(row["decision_id"]) if row["decision_id"] is not None else None,
+        file_id=int(row["file_id"]) if row["file_id"] is not None else None,
+        action_id=int(row["action_id"]) if row["action_id"] is not None else None,
+        paths=(validated["original"], validated["quarantine"]),
+    ):
+        return _mark_journal_needs_operator(
+            connection,
+            row,
+            conflict_state="existing_conflict",
+            detail="another unresolved journal conflict blocks this path",
+            now_iso=now_iso,
+        )
+
+    if operation == "move":
+        return _reconcile_move_entry(
+            connection,
+            row,
+            validated,
+            now_iso=now_iso,
+            extra_deny=extra_deny,
+            policy=policy,
+        )
+    if operation == "rollback":
+        return _reconcile_rollback_entry(
+            connection,
+            row,
+            validated,
+            now_iso=now_iso,
+            extra_deny=extra_deny,
+            policy=policy,
+        )
+    if operation == "purge":
+        return _reconcile_purge_entry(
+            connection,
+            row,
+            validated,
+            now_iso=now_iso,
+            extra_deny=extra_deny,
+            policy=policy,
+        )
+    return _mark_journal_needs_operator(
+        connection,
+        row,
+        conflict_state="invalid_journal",
+        detail="unknown journal operation",
+        now_iso=now_iso,
+    )
+
+
+def _finalize_move_audit(
+    connection: sqlite3.Connection,
+    *,
+    journal_id: int,
+    batch_id: str,
+    file_id: int,
+    decision_id: int,
+    original_path: str,
+    quarantine_path: str,
+    size_bytes: int,
+    decision_source: str,
+    confidence: float,
+    reason: str,
+    sha256: str,
+    drive_root: str,
+    drive_serial: Any,
+    quarantine_root: str,
+    batch_rel_path: str,
+    now_iso: str,
+) -> int:
+    with connection:
+        cursor = connection.execute(
+            "INSERT INTO quarantine_actions ("
+            "batch_id, file_id, original_path, quarantine_path, size_bytes, "
+            "decision_source, confidence, reason, status, moved_at, sha256, "
+            "drive_root, drive_serial, quarantine_root, batch_rel_path"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'quarantined', ?, ?, ?, ?, ?, ?)",
+            (
+                batch_id,
+                file_id,
+                original_path,
+                quarantine_path,
+                size_bytes,
+                decision_source,
+                confidence,
+                _clean_reason(reason),
+                now_iso,
+                sha256,
+                drive_root,
+                drive_serial,
+                quarantine_root,
+                batch_rel_path,
+            ),
+        )
+        if cursor.lastrowid is None:
+            raise sqlite3.IntegrityError("could not allocate quarantine action id")
+        action_id = int(cursor.lastrowid)
+        connection.execute(
+            "UPDATE files SET status = 'quarantined' WHERE file_id = ?",
+            (file_id,),
+        )
+        connection.execute(
+            "UPDATE triage_decisions SET status = 'applied', updated_at = ? "
+            "WHERE decision_id = ?",
+            (now_iso, decision_id),
+        )
+        connection.execute(
+            "UPDATE quarantine_journal SET action_id = ?, phase = 'moved', "
+            "conflict_state = NULL, error = NULL, updated_at = ?, "
+            "completed_at = ? WHERE journal_id = ?",
+            (action_id, now_iso, now_iso, journal_id),
+        )
+    return action_id
+
+
+def _finalize_rollback_audit(
+    connection: sqlite3.Connection,
+    *,
+    journal_id: int,
+    action_id: int,
+    file_id: int | None,
+    now_iso: str,
+) -> None:
+    with connection:
+        connection.execute(
+            "UPDATE quarantine_actions SET status = 'restored', restored_at = ? "
+            "WHERE action_id = ?",
+            (now_iso, action_id),
+        )
+        if file_id is not None:
+            connection.execute(
+                "UPDATE files SET status = 'restored' WHERE file_id = ?",
+                (file_id,),
+            )
+        connection.execute(
+            "UPDATE quarantine_journal SET action_id = ?, phase = 'restored', "
+            "conflict_state = NULL, error = NULL, updated_at = ?, "
+            "completed_at = ? WHERE journal_id = ?",
+            (action_id, now_iso, now_iso, journal_id),
+        )
+
+
+def _finalize_purge_audit(
+    connection: sqlite3.Connection,
+    *,
+    journal_id: int,
+    action_id: int,
+    file_id: int | None,
+    now_iso: str,
+) -> None:
+    with connection:
+        connection.execute(
+            "UPDATE quarantine_actions SET status = 'purged', purged_at = ? "
+            "WHERE action_id = ?",
+            (now_iso, action_id),
+        )
+        if file_id is not None:
+            connection.execute(
+                "UPDATE files SET status = 'missing' WHERE file_id = ?",
+                (file_id,),
+            )
+        connection.execute(
+            "UPDATE quarantine_journal SET action_id = ?, phase = 'purged', "
+            "conflict_state = NULL, error = NULL, updated_at = ?, "
+            "completed_at = ? WHERE journal_id = ?",
+            (action_id, now_iso, now_iso, journal_id),
+        )
+
+
+def _reconcile_quarantine_journal_locked(
+    connection: sqlite3.Connection,
+    *,
+    now_iso: str,
+    extra_deny: Iterable[str | os.PathLike[str]] | None = None,
+    policy: guardrails.GuardrailPolicy | None = None,
+) -> JournalReconciliationResult:
+    if connection.row_factory is None:
+        connection.row_factory = sqlite3.Row
+    rows = connection.execute(
+        "SELECT * FROM quarantine_journal "
+        "WHERE phase IN ('prepared', 'rollback_prepared', 'purge_prepared') "
+        "ORDER BY journal_id"
+    ).fetchall()
+    items: list[JournalReconciliationItem] = []
+    for row in rows:
+        item = _reconcile_journal_entry(
+            connection,
+            row,
+            now_iso=now_iso,
+            extra_deny=extra_deny,
+            policy=policy,
+        )
+        if item is not None:
+            items.append(item)
+    return JournalReconciliationResult(items=tuple(items))
+
+
+def reconcile_quarantine_journal(
+    connection: sqlite3.Connection,
+    *,
+    extra_deny: Iterable[str | os.PathLike[str]] | None = None,
+    policy: guardrails.GuardrailPolicy | None = None,
+    now: datetime | None = None,
+) -> JournalReconciliationResult:
+    """Classify and finalize interrupted move/rollback/purge journal intents.
+
+    The entire reconciliation runs under the single-writer lock.  It only updates
+    journal/audit rows based on read-only filesystem observations; it never moves,
+    overwrites, or deletes user files or orphan temporary copy files.  Conflicts
+    are recorded as ``needs_operator`` and block later operations on those paths.
+    """
+
+    if connection.row_factory is None:
+        connection.row_factory = sqlite3.Row
+    now_iso = _utc_iso_for(now)
+    with schema.writer_lock(connection):
+        return _reconcile_quarantine_journal_locked(
+            connection,
+            now_iso=now_iso,
+            extra_deny=extra_deny,
+            policy=policy,
+        )
 
 
 def new_batch_id(
@@ -620,7 +1765,7 @@ def _candidate_rows(
     sql = (
         "SELECT d.decision_id, d.file_id, d.group_id, d.decision_source, "
         "       d.confidence, d.reason, f.abs_path, f.size_bytes AS db_size, "
-        "       f.mtime_utc, f.full_hash, f.status AS file_status "
+        "       f.mtime_utc, f.full_hash, f.drive_serial, f.status AS file_status "
         "FROM triage_decisions d "
         "JOIN files f ON f.file_id = d.file_id "
         "WHERE d.verdict = 'quarantine' "
@@ -736,6 +1881,14 @@ def _execute_quarantine_locked(
     explicit_root = explicit_qroot.parent if explicit_qroot is not None else None
     current = now or datetime.now(timezone.utc)
     now_iso = schema.to_utc_iso(current.timestamp()) or schema.utc_now_iso()
+    if not dry_run:
+        _reconcile_quarantine_journal_locked(
+            connection,
+            now_iso=now_iso,
+            extra_deny=extra_deny,
+            policy=policy,
+        )
+    conflict_index = _journal_conflict_index(connection)
     if batch_id is not None:
         batch = validate_batch_id(batch_id)
     else:
@@ -770,6 +1923,26 @@ def _execute_quarantine_locked(
                 _block_decision(connection, int(row["decision_id"]), now_iso)
             continue
         original = _absolute(raw_original)
+        if _has_journal_conflict(
+            conflict_index,
+            decision_id=int(row["decision_id"]),
+            file_id=file_id,
+            paths=(original,),
+        ):
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=original,
+                    quarantine_path="",
+                    size_bytes=size,
+                    status="blocked",
+                    reason=(
+                        "unresolved quarantine journal conflict blocks this path; "
+                        "operator review required"
+                    ),
+                )
+            )
+            continue
 
         # Guardrails run before *any* filesystem metadata call so a forged
         # protected-path row is rejected without even stat-ing the path.
@@ -1038,42 +2211,102 @@ def _execute_quarantine_locked(
             continue
 
         try:
+            expected_sha256 = _sha256(original)
+        except (OSError, ValueError):
+            _return_decision_to_review(connection, int(row["decision_id"]), now_iso)
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=original,
+                    quarantine_path=destination,
+                    size_bytes=size,
+                    status="blocked",
+                    reason="source changed since analysis: full hash unreadable",
+                )
+            )
+            continue
+
+        temp_path = (
+            _new_partial_path(destination)
+            if not _same_device(original, os.path.dirname(destination))
+            else None
+        )
+        root_text = _absolute(root)
+        qroot_text = _absolute(qroot)
+        batch_rel_path = relative.as_posix()
+        journal_id: int | None = None
+        try:
             with schema.durable_write(connection):
-                _atomic_move(original, destination)
                 with connection:
-                    connection.execute(
-                        "INSERT INTO quarantine_actions ("
-                        "batch_id, file_id, original_path, quarantine_path, size_bytes, "
-                        "decision_source, confidence, reason, status, moved_at"
-                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'quarantined', ?)",
+                    cursor = connection.execute(
+                        "INSERT INTO quarantine_journal ("
+                        "batch_id, decision_id, file_id, operation, phase, "
+                        "drive_root, drive_serial, quarantine_root, batch_rel_path, "
+                        "original_path, quarantine_path, temp_path, size_bytes, "
+                        "expected_sha256, created_at, updated_at"
+                        ") VALUES (?, ?, ?, 'move', 'prepared', ?, ?, ?, ?, "
+                        "?, ?, ?, ?, ?, ?, ?)",
                         (
                             batch,
+                            int(row["decision_id"]),
                             file_id,
+                            root_text,
+                            row["drive_serial"],
+                            qroot_text,
+                            batch_rel_path,
                             original,
                             destination,
+                            temp_path,
                             size,
-                            str(row["decision_source"]),
-                            float(row["confidence"]),
-                            _clean_reason(row["reason"]),
+                            expected_sha256,
+                            now_iso,
                             now_iso,
                         ),
                     )
-                    connection.execute(
-                        "UPDATE files SET status = 'quarantined' WHERE file_id = ?",
-                        (file_id,),
-                    )
-                    connection.execute(
-                        "UPDATE triage_decisions SET status = 'applied', updated_at = ? "
-                        "WHERE decision_id = ?",
-                        (now_iso, int(row["decision_id"])),
-                    )
+                    if cursor.lastrowid is None:
+                        raise sqlite3.IntegrityError(
+                            "could not allocate quarantine journal id"
+                        )
+                    journal_id = int(cursor.lastrowid)
+                if temp_path is not None:
+                    _atomic_move(original, destination, temp_path=temp_path)
+                else:
+                    _atomic_move(original, destination)
+                _finalize_move_audit(
+                    connection,
+                    journal_id=journal_id,
+                    batch_id=batch,
+                    file_id=file_id,
+                    decision_id=int(row["decision_id"]),
+                    original_path=original,
+                    quarantine_path=destination,
+                    size_bytes=size,
+                    decision_source=str(row["decision_source"]),
+                    confidence=float(row["confidence"]),
+                    reason=str(row["reason"]),
+                    sha256=expected_sha256,
+                    drive_root=root_text,
+                    drive_serial=row["drive_serial"],
+                    quarantine_root=qroot_text,
+                    batch_rel_path=batch_rel_path,
+                    now_iso=now_iso,
+                )
         except (OSError, sqlite3.Error) as error:
-            # Best-effort undo so a failed audit write cannot strand the file.
-            if os.path.exists(destination) and not os.path.exists(original):
+            if journal_id is not None:
                 try:
-                    os.makedirs(os.path.dirname(original), exist_ok=True)
-                    _atomic_move(destination, original)
-                except OSError:
+                    journal_row = connection.execute(
+                        "SELECT * FROM quarantine_journal WHERE journal_id = ?",
+                        (journal_id,),
+                    ).fetchone()
+                    if journal_row is not None:
+                        _reconcile_journal_entry(
+                            connection,
+                            journal_row,
+                            now_iso=now_iso,
+                            extra_deny=extra_deny,
+                            policy=policy,
+                        )
+                except (OSError, sqlite3.Error, ValueError):
                     pass
             items.append(
                 QuarantineItem(
@@ -1117,6 +2350,7 @@ def _rollback_rows(
 ) -> QuarantineResult:
     items: list[QuarantineItem] = []
     batch_id = str(rows[0]["batch_id"]) if rows else None
+    conflict_index = _journal_conflict_index(connection)
 
     for row in rows:
         action_id = int(row["action_id"])
@@ -1127,7 +2361,7 @@ def _rollback_rows(
         try:
             guardrails.validate_path_form(raw_destination)
             guardrails.validate_path_form(raw_source)
-            structure_root, qroot, _batch_root = _quarantine_path_structure(
+            structure_root, qroot, batch_root = _quarantine_path_structure(
                 raw_source, row["batch_id"]
             )
         except (TypeError, ValueError) as error:
@@ -1146,6 +2380,26 @@ def _rollback_rows(
             continue
         source = _absolute(raw_source)
         destination = _absolute(raw_destination)
+        if _has_journal_conflict(
+            conflict_index,
+            action_id=action_id,
+            file_id=file_id,
+            paths=(destination, source),
+        ):
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=destination,
+                    quarantine_path=source,
+                    size_bytes=size,
+                    status="blocked",
+                    reason=(
+                        "unresolved quarantine journal conflict blocks this path; "
+                        "operator review required"
+                    ),
+                )
+            )
+            continue
 
         source_result = guardrails.check_guarded_path(
             source,
@@ -1294,29 +2548,156 @@ def _rollback_rows(
             continue
 
         try:
+            source_info = os.lstat(source)
+        except OSError as error:
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=destination,
+                    quarantine_path=source,
+                    size_bytes=size,
+                    status="failed",
+                    reason=guardrails.redact_text(str(error)),
+                )
+            )
+            continue
+        stored_sha = _journal_sha(row["sha256"]) if row["sha256"] else None
+        if row["sha256"] and stored_sha is None:
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=destination,
+                    quarantine_path=source,
+                    size_bytes=size,
+                    status="blocked",
+                    reason="stored quarantine SHA-256 is invalid",
+                )
+            )
+            continue
+        if stored_sha is not None:
+            verified, why = _verify_journal_file(
+                source,
+                source_info,
+                expected_size=size,
+                expected_sha256=stored_sha,
+            )
+            if not verified:
+                items.append(
+                    QuarantineItem(
+                        file_id=file_id,
+                        original_path=destination,
+                        quarantine_path=source,
+                        size_bytes=size,
+                        status="blocked",
+                        reason=f"quarantined file failed verification: {why}",
+                    )
+                )
+                continue
+            expected_sha256 = stored_sha
+        else:
+            try:
+                expected_sha256 = _sha256(source)
+            except (OSError, ValueError) as error:
+                items.append(
+                    QuarantineItem(
+                        file_id=file_id,
+                        original_path=destination,
+                        quarantine_path=source,
+                        size_bytes=size,
+                        status="failed",
+                        reason=guardrails.redact_text(str(error)),
+                    )
+                )
+                continue
+
+        temp_path = (
+            _new_partial_path(destination)
+            if not _same_device(source, os.path.dirname(destination))
+            else None
+        )
+        relative_source = _relative_to_root(source, str(batch_root))
+        batch_rel_path = str(
+            row["batch_rel_path"]
+            or (relative_source.as_posix() if relative_source is not None else "")
+        )
+        root_text = str(row["drive_root"] or _absolute(structure_root))
+        qroot_text = str(row["quarantine_root"] or _absolute(qroot))
+        decision_row = (
+            connection.execute(
+                "SELECT decision_id FROM triage_decisions WHERE file_id = ? "
+                "ORDER BY decision_id DESC LIMIT 1",
+                (file_id,),
+            ).fetchone()
+            if file_id is not None
+            else None
+        )
+        decision_id = (
+            int(decision_row["decision_id"]) if decision_row is not None else None
+        )
+        journal_id: int | None = None
+        try:
             with schema.durable_write(connection):
-                _atomic_move(source, destination)
-                try:
-                    with connection:
-                        connection.execute(
-                            "UPDATE quarantine_actions SET status = 'restored', "
-                            "restored_at = ? WHERE action_id = ?",
-                            (now_iso, action_id),
+                with connection:
+                    cursor = connection.execute(
+                        "INSERT INTO quarantine_journal ("
+                        "action_id, batch_id, decision_id, file_id, operation, phase, "
+                        "drive_root, drive_serial, quarantine_root, batch_rel_path, "
+                        "original_path, quarantine_path, temp_path, size_bytes, "
+                        "expected_sha256, created_at, updated_at"
+                        ") VALUES (?, ?, ?, ?, 'rollback', 'rollback_prepared', "
+                        "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            action_id,
+                            str(row["batch_id"]),
+                            decision_id,
+                            file_id,
+                            root_text,
+                            row["drive_serial"],
+                            qroot_text,
+                            batch_rel_path,
+                            destination,
+                            source,
+                            temp_path,
+                            size,
+                            expected_sha256,
+                            now_iso,
+                            now_iso,
+                        ),
+                    )
+                    if cursor.lastrowid is None:
+                        raise sqlite3.IntegrityError(
+                            "could not allocate quarantine journal id"
                         )
-                        if file_id is not None:
-                            connection.execute(
-                                "UPDATE files SET status = 'restored' WHERE file_id = ?",
-                                (file_id,),
-                            )
-                except sqlite3.Error:
-                    # Never leave a restored file recorded as still quarantined.
-                    try:
-                        _atomic_move(destination, source)
-                    except OSError:
-                        pass
-                    raise
+                    journal_id = int(cursor.lastrowid)
+                if temp_path is not None:
+                    _atomic_move(source, destination, temp_path=temp_path)
+                else:
+                    _atomic_move(source, destination)
+                _finalize_rollback_audit(
+                    connection,
+                    journal_id=journal_id,
+                    action_id=action_id,
+                    file_id=file_id,
+                    now_iso=now_iso,
+                )
                 _prune_empty_parents(os.path.dirname(source), str(qroot))
         except (OSError, sqlite3.Error) as error:
+            if journal_id is not None:
+                try:
+                    journal_row = connection.execute(
+                        "SELECT * FROM quarantine_journal WHERE journal_id = ?",
+                        (journal_id,),
+                    ).fetchone()
+                    if journal_row is not None:
+                        _reconcile_journal_entry(
+                            connection,
+                            journal_row,
+                            now_iso=now_iso,
+                            extra_deny=extra_deny,
+                            policy=policy,
+                        )
+                except (OSError, sqlite3.Error, ValueError):
+                    pass
             items.append(
                 QuarantineItem(
                     file_id=file_id,
@@ -1380,6 +2761,13 @@ def _rollback_batch_locked(
     policy: guardrails.GuardrailPolicy | None,
     now_iso: str,
 ) -> QuarantineResult:
+    if not dry_run:
+        _reconcile_quarantine_journal_locked(
+            connection,
+            now_iso=now_iso,
+            extra_deny=extra_deny,
+            policy=policy,
+        )
     rows = connection.execute(
         "SELECT * FROM quarantine_actions "
         "WHERE batch_id = ? AND status = 'quarantined' ORDER BY action_id",
@@ -1432,6 +2820,13 @@ def _rollback_path_locked(
     policy: guardrails.GuardrailPolicy | None,
     now_iso: str,
 ) -> QuarantineResult:
+    if not dry_run:
+        _reconcile_quarantine_journal_locked(
+            connection,
+            now_iso=now_iso,
+            extra_deny=extra_deny,
+            policy=policy,
+        )
     rows = connection.execute(
         "SELECT * FROM quarantine_actions "
         "WHERE original_path = ? AND status = 'quarantined' ORDER BY action_id DESC",
@@ -1519,6 +2914,15 @@ def _purge_quarantine_locked(
     if cutoff is None:
         raise ValueError("could not compute purge cutoff")
 
+    if not dry_run:
+        _reconcile_quarantine_journal_locked(
+            connection,
+            now_iso=now_iso,
+            extra_deny=extra_deny,
+            policy=policy,
+        )
+    conflict_index = _journal_conflict_index(connection)
+
     sql = (
         "SELECT * FROM quarantine_actions "
         "WHERE status = 'quarantined' AND moved_at <= ?"
@@ -1543,7 +2947,7 @@ def _purge_quarantine_locked(
             guardrails.validate_path_form(raw_original)
             original = _absolute(raw_original)
             guardrails.validate_path_form(raw_source)
-            structure_root, qroot, _batch_root = _quarantine_path_structure(
+            structure_root, qroot, batch_root = _quarantine_path_structure(
                 raw_source, row["batch_id"]
             )
         except (TypeError, ValueError) as error:
@@ -1561,6 +2965,26 @@ def _purge_quarantine_locked(
             )
             continue
         source = _absolute(raw_source)
+        if _has_journal_conflict(
+            conflict_index,
+            action_id=action_id,
+            file_id=file_id,
+            paths=(original, source),
+        ):
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=original,
+                    quarantine_path=source,
+                    size_bytes=size,
+                    status="blocked",
+                    reason=(
+                        "unresolved quarantine journal conflict blocks this path; "
+                        "operator review required"
+                    ),
+                )
+            )
+            continue
 
         source_result = guardrails.check_guarded_path(
             source,
@@ -1642,21 +3066,147 @@ def _purge_quarantine_locked(
             )
             continue
 
+        stored_sha = _journal_sha(row["sha256"]) if row["sha256"] else None
+        if row["sha256"] and stored_sha is None:
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=original,
+                    quarantine_path=source,
+                    size_bytes=size,
+                    status="blocked",
+                    reason="stored quarantine SHA-256 is invalid",
+                )
+            )
+            continue
+        if stored_sha is not None:
+            try:
+                source_info = os.lstat(source)
+            except OSError as error:
+                items.append(
+                    QuarantineItem(
+                        file_id=file_id,
+                        original_path=original,
+                        quarantine_path=source,
+                        size_bytes=size,
+                        status="failed",
+                        reason=guardrails.redact_text(str(error)),
+                    )
+                )
+                continue
+            verified, why = _verify_journal_file(
+                source,
+                source_info,
+                expected_size=size,
+                expected_sha256=stored_sha,
+            )
+            if not verified:
+                items.append(
+                    QuarantineItem(
+                        file_id=file_id,
+                        original_path=original,
+                        quarantine_path=source,
+                        size_bytes=size,
+                        status="blocked",
+                        reason=f"quarantined file failed verification: {why}",
+                    )
+                )
+                continue
+            expected_sha256 = stored_sha
+        else:
+            try:
+                expected_sha256 = _sha256(source)
+            except (OSError, ValueError) as error:
+                items.append(
+                    QuarantineItem(
+                        file_id=file_id,
+                        original_path=original,
+                        quarantine_path=source,
+                        size_bytes=size,
+                        status="failed",
+                        reason=guardrails.redact_text(str(error)),
+                    )
+                )
+                continue
+
+        relative_source = _relative_to_root(source, str(batch_root))
+        batch_rel_path = str(
+            row["batch_rel_path"]
+            or (relative_source.as_posix() if relative_source is not None else "")
+        )
+        root_text = str(row["drive_root"] or _absolute(structure_root))
+        qroot_text = str(row["quarantine_root"] or _absolute(qroot))
+        decision_row = (
+            connection.execute(
+                "SELECT decision_id FROM triage_decisions WHERE file_id = ? "
+                "ORDER BY decision_id DESC LIMIT 1",
+                (file_id,),
+            ).fetchone()
+            if file_id is not None
+            else None
+        )
+        decision_id = (
+            int(decision_row["decision_id"]) if decision_row is not None else None
+        )
+        journal_id: int | None = None
         try:
             with schema.durable_write(connection):
-                _delete_file(source)
                 with connection:
-                    connection.execute(
-                        "UPDATE quarantine_actions SET status = 'purged', purged_at = ? "
-                        "WHERE action_id = ?",
-                        (now_iso, action_id),
+                    cursor = connection.execute(
+                        "INSERT INTO quarantine_journal ("
+                        "action_id, batch_id, decision_id, file_id, operation, phase, "
+                        "drive_root, drive_serial, quarantine_root, batch_rel_path, "
+                        "original_path, quarantine_path, temp_path, size_bytes, "
+                        "expected_sha256, created_at, updated_at"
+                        ") VALUES (?, ?, ?, ?, 'purge', 'purge_prepared', "
+                        "?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)",
+                        (
+                            action_id,
+                            str(row["batch_id"]),
+                            decision_id,
+                            file_id,
+                            root_text,
+                            row["drive_serial"],
+                            qroot_text,
+                            batch_rel_path,
+                            original,
+                            source,
+                            size,
+                            expected_sha256,
+                            now_iso,
+                            now_iso,
+                        ),
                     )
-                    if file_id is not None:
-                        connection.execute(
-                            "UPDATE files SET status = 'missing' WHERE file_id = ?",
-                            (file_id,),
+                    if cursor.lastrowid is None:
+                        raise sqlite3.IntegrityError(
+                            "could not allocate quarantine journal id"
                         )
+                    journal_id = int(cursor.lastrowid)
+                _delete_file(source)
+                _finalize_purge_audit(
+                    connection,
+                    journal_id=journal_id,
+                    action_id=action_id,
+                    file_id=file_id,
+                    now_iso=now_iso,
+                )
         except (OSError, sqlite3.Error) as error:
+            if journal_id is not None:
+                try:
+                    journal_row = connection.execute(
+                        "SELECT * FROM quarantine_journal WHERE journal_id = ?",
+                        (journal_id,),
+                    ).fetchone()
+                    if journal_row is not None:
+                        _reconcile_journal_entry(
+                            connection,
+                            journal_row,
+                            now_iso=now_iso,
+                            extra_deny=extra_deny,
+                            policy=policy,
+                        )
+                except (OSError, sqlite3.Error, ValueError):
+                    pass
             items.append(
                 QuarantineItem(
                     file_id=file_id,

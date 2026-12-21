@@ -11,6 +11,7 @@ import contextlib
 import hashlib
 import inspect
 import io
+import json
 import os
 import sqlite3
 import subprocess
@@ -35,6 +36,10 @@ from tests.helpers import (
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURE_PARENT = REPO_ROOT / ".runtime" / "test-tmp"
 NOW = datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc)
+
+
+class CrashInjected(BaseException):
+    """Simulate process loss between durable journal steps."""
 
 
 class ExecutorTestCase(unittest.TestCase):
@@ -137,6 +142,16 @@ class ExecutorTestCase(unittest.TestCase):
             ).fetchall()
         return self.connection.execute(
             "SELECT * FROM quarantine_actions WHERE batch_id = ? ORDER BY action_id",
+            (batch_id,),
+        ).fetchall()
+
+    def journals(self, batch_id: str | None = None) -> list[sqlite3.Row]:
+        if batch_id is None:
+            return self.connection.execute(
+                "SELECT * FROM quarantine_journal ORDER BY journal_id"
+            ).fetchall()
+        return self.connection.execute(
+            "SELECT * FROM quarantine_journal WHERE batch_id = ? ORDER BY journal_id",
             (batch_id,),
         ).fetchall()
 
@@ -1916,6 +1931,760 @@ class ExecutorTestCase(unittest.TestCase):
             now=NOW,
         )
         self.assertEqual(moved.moved, 1)
+
+    # -- journal ordering and crash reconciliation ------------------------
+
+    def test_move_prepares_durable_journal_before_filesystem_move(self) -> None:
+        payload = b"prepared journal payload"
+        path = self.write("Archive/prepared-order.bin", payload)
+        file_id = self.add_decision(path)
+        self.connection.execute(
+            "UPDATE files SET drive_serial = 'FAKE-D' WHERE file_id = ?",
+            (file_id,),
+        )
+        self.connection.commit()
+        original_move = executor._atomic_move
+        observed: dict[str, object] = {}
+
+        def observing_move(source: str, destination: str, *args: object, **kwargs: object) -> str:
+            observer = schema.connect_database(self.db_path, initialize=False)
+            try:
+                row = observer.execute(
+                    "SELECT * FROM quarantine_journal ORDER BY journal_id"
+                ).fetchone()
+                actions_count = observer.execute(
+                    "SELECT COUNT(*) AS count FROM quarantine_actions"
+                ).fetchone()["count"]
+            finally:
+                observer.close()
+            observed["phase"] = row["phase"]
+            observed["expected_sha256"] = row["expected_sha256"]
+            observed["actions_count"] = int(actions_count)
+            observed["source_exists"] = Path(source).exists()
+            observed["destination_exists"] = Path(destination).exists()
+            return original_move(source, destination, *args, **kwargs)
+
+        with mock.patch.object(executor, "_atomic_move", side_effect=observing_move):
+            result = executor.execute_quarantine(
+                self.connection,
+                dry_run=False,
+                drive_root=self.drive,
+                batch_id="batch-prepared-order",
+                now=NOW,
+            )
+
+        self.assertEqual(result.moved, 1)
+        self.assertEqual(observed["phase"], "prepared")
+        self.assertEqual(observed["expected_sha256"], self.digest(payload))
+        self.assertEqual(observed["actions_count"], 0)
+        self.assertTrue(observed["source_exists"])
+        self.assertFalse(observed["destination_exists"])
+
+        journal = self.journals("batch-prepared-order")
+        self.assertEqual(len(journal), 1)
+        row = journal[0]
+        self.assertEqual(row["operation"], "move")
+        self.assertEqual(row["phase"], "moved")
+        self.assertIsNotNone(row["action_id"])
+        self.assertIsNotNone(row["completed_at"])
+        self.assertEqual(row["expected_sha256"], self.digest(payload))
+        self.assertEqual(guardrails.normalize_path(row["drive_root"]), guardrails.normalize_path(self.drive))
+        self.assertEqual(
+            guardrails.normalize_path(row["quarantine_root"]),
+            guardrails.normalize_path(self.drive / "_QUARANTINE"),
+        )
+        self.assertEqual(row["batch_rel_path"], "Archive/prepared-order.bin")
+        self.assertEqual(row["drive_serial"], "FAKE-D")
+
+        action = self.actions("batch-prepared-order")[0]
+        self.assertEqual(action["sha256"], self.digest(payload))
+        self.assertEqual(action["batch_rel_path"], "Archive/prepared-order.bin")
+        self.assertEqual(action["drive_serial"], "FAKE-D")
+        self.assertEqual(action["status"], "quarantined")
+
+    def test_crash_after_prepare_aborts_intent_and_retry_moves(self) -> None:
+        path = self.write("Archive/abort-intent.bin", b"abort payload")
+        file_id = self.add_decision(path)
+        expected = (
+            self.drive
+            / "_QUARANTINE"
+            / "batch-abort-intent"
+            / "Archive"
+            / "abort-intent.bin"
+        )
+
+        with mock.patch.object(
+            executor, "_atomic_move", side_effect=CrashInjected("before move")
+        ):
+            with self.assertRaises(CrashInjected):
+                executor.execute_quarantine(
+                    self.connection,
+                    dry_run=False,
+                    drive_root=self.drive,
+                    batch_id="batch-abort-intent",
+                    now=NOW,
+                )
+
+        self.assertTrue(path.exists())
+        self.assertFalse(expected.exists())
+        self.assertEqual(self.actions(), [])
+        self.assertEqual(self.decision(file_id)["status"], "pending")
+        self.assertEqual(self.file_status(file_id), "active")
+        row = self.journals()[0]
+        self.assertEqual(row["phase"], "prepared")
+        self.assertIsNone(row["action_id"])
+
+        reconciled = executor.reconcile_quarantine_journal(self.connection, now=NOW)
+        self.assertEqual(len(reconciled.items), 1)
+        self.assertEqual(reconciled.items[0].phase, "aborted")
+        self.assertEqual(reconciled.as_dict()["counts"]["aborted"], 1)
+        self.assertEqual(self.journals()[0]["phase"], "aborted")
+        self.assertIsNotNone(self.journals()[0]["completed_at"])
+        self.assertTrue(path.exists())
+        self.assertEqual(self.actions(), [])
+        self.assertEqual(self.decision(file_id)["status"], "pending")
+        self.assertEqual(
+            executor.reconcile_quarantine_journal(self.connection, now=NOW).items, ()
+        )
+
+        moved = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-abort-retry",
+            now=NOW,
+        )
+        self.assertEqual(moved.moved, 1)
+        retry_destination = Path(moved.items[0].quarantine_path)
+        self.assertEqual(retry_destination.read_bytes(), b"abort payload")
+        self.assertEqual(len(self.journals("batch-abort-retry")), 1)
+        self.assertEqual(self.journals("batch-abort-retry")[0]["phase"], "moved")
+
+    def test_crash_after_rename_reconcile_finalizes_verified_action(self) -> None:
+        payload = b"rename done payload"
+        path = self.write("Archive/rename-before-finalize.bin", payload)
+        file_id = self.add_decision(path)
+        destination = (
+            self.drive
+            / "_QUARANTINE"
+            / "batch-finalize-recovery"
+            / "Archive"
+            / "rename-before-finalize.bin"
+        )
+
+        with mock.patch.object(
+            executor, "_finalize_move_audit", side_effect=CrashInjected("before finalize")
+        ):
+            with self.assertRaises(CrashInjected):
+                executor.execute_quarantine(
+                    self.connection,
+                    dry_run=False,
+                    drive_root=self.drive,
+                    batch_id="batch-finalize-recovery",
+                    now=NOW,
+                )
+
+        self.assertFalse(path.exists())
+        self.assertEqual(destination.read_bytes(), payload)
+        self.assertEqual(self.actions(), [])
+        self.assertEqual(self.journals()[0]["phase"], "prepared")
+        self.assertEqual(self.decision(file_id)["status"], "pending")
+        self.assertEqual(self.file_status(file_id), "active")
+
+        reconciled = executor.reconcile_quarantine_journal(self.connection, now=NOW)
+        self.assertEqual(len(reconciled.items), 1)
+        self.assertEqual(reconciled.items[0].phase, "moved")
+        actions = self.actions("batch-finalize-recovery")
+        self.assertEqual(len(actions), 1)
+        action = actions[0]
+        self.assertEqual(action["status"], "quarantined")
+        self.assertEqual(action["sha256"], self.digest(payload))
+        self.assertEqual(Path(action["quarantine_path"]), destination)
+        self.assertEqual(self.decision(file_id)["status"], "applied")
+        self.assertEqual(self.file_status(file_id), "quarantined")
+        journal = self.journals("batch-finalize-recovery")[0]
+        self.assertEqual(journal["phase"], "moved")
+        self.assertEqual(int(journal["action_id"]), int(action["action_id"]))
+        self.assertIsNotNone(journal["completed_at"])
+
+    def test_cross_volume_crash_records_temp_path_and_keeps_orphan(self) -> None:
+        payload = b"cross volume crash payload"
+        path = self.write("Archive/orphan-temp.bin", payload)
+        file_id = self.add_decision(path)
+
+        def crashing_copy(
+            source: str,
+            destination: str,
+            *,
+            temp_path: str | None = None,
+        ) -> str:
+            self.assertIsNotNone(temp_path)
+            Path(str(temp_path)).write_bytes(Path(source).read_bytes())
+            raise CrashInjected("during cross-volume copy")
+
+        with mock.patch.object(executor, "_same_device", return_value=False):
+            with mock.patch.object(executor, "_atomic_move", side_effect=crashing_copy):
+                with self.assertRaises(CrashInjected):
+                    executor.execute_quarantine(
+                        self.connection,
+                        dry_run=False,
+                        drive_root=self.drive,
+                        batch_id="batch-orphan-temp",
+                        now=NOW,
+                    )
+
+        row = self.journals()[0]
+        temp_path = Path(row["temp_path"])
+        self.assertEqual(temp_path.name[: len(executor._PARTIAL_PREFIX)], executor._PARTIAL_PREFIX)
+        self.assertTrue(temp_path.exists())
+        self.assertTrue(path.exists())
+
+        reconciled = executor.reconcile_quarantine_journal(self.connection, now=NOW)
+        self.assertEqual(reconciled.items[0].phase, "aborted")
+        self.assertTrue(temp_path.exists())
+        self.assertEqual(temp_path.read_bytes(), payload)
+        self.assertTrue(path.exists())
+        self.assertEqual(self.journals()[0]["phase"], "aborted")
+        self.assertEqual(self.journals()[0]["temp_path"], str(temp_path))
+        self.assertEqual(self.actions(), [])
+        self.assertEqual(self.decision(file_id)["status"], "pending")
+
+    def test_move_conflict_becomes_needs_operator_without_overwrite_or_delete(self) -> None:
+        path = self.write("Archive/conflict-source.bin", b"source payload")
+        file_id = self.add_decision(path)
+        destination = (
+            self.drive
+            / "_QUARANTINE"
+            / "batch-conflict"
+            / "Archive"
+            / "conflict-source.bin"
+        )
+
+        with mock.patch.object(
+            executor, "_atomic_move", side_effect=CrashInjected("before move")
+        ):
+            with self.assertRaises(CrashInjected):
+                executor.execute_quarantine(
+                    self.connection,
+                    dry_run=False,
+                    drive_root=self.drive,
+                    batch_id="batch-conflict",
+                    now=NOW,
+                )
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(b"other payload")
+
+        reconciled = executor.reconcile_quarantine_journal(self.connection, now=NOW)
+        self.assertEqual(reconciled.items[0].phase, "needs_operator")
+        self.assertEqual(reconciled.items[0].conflict_state, "both_present")
+        self.assertEqual(self.journals()[0]["phase"], "needs_operator")
+        self.assertEqual(self.journals()[0]["conflict_state"], "both_present")
+        self.assertTrue(path.exists())
+        self.assertEqual(path.read_bytes(), b"source payload")
+        self.assertTrue(destination.exists())
+        self.assertEqual(destination.read_bytes(), b"other payload")
+        self.assertEqual(self.actions(), [])
+        self.assertEqual(self.decision(file_id)["status"], "pending")
+        self.assertEqual(
+            executor.reconcile_quarantine_journal(self.connection, now=NOW).items, ()
+        )
+
+        blocked = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-conflict-retry",
+            now=NOW,
+        )
+        self.assertEqual(blocked.blocked, 1)
+        self.assertEqual(blocked.moved, 0)
+        self.assertIn("journal conflict", blocked.items[0].reason)
+        self.assertTrue(path.exists())
+        self.assertTrue(destination.exists())
+        self.assertEqual(self.actions(), [])
+        self.assertEqual(len(self.journals()), 1)
+
+    def test_move_both_absent_and_hash_mismatch_become_needs_operator(self) -> None:
+        absent_path = self.write("Archive/both-absent.bin", b"absent source")
+        self.add_decision(absent_path)
+        with mock.patch.object(
+            executor, "_atomic_move", side_effect=CrashInjected("before move")
+        ):
+            with self.assertRaises(CrashInjected):
+                executor.execute_quarantine(
+                    self.connection,
+                    dry_run=False,
+                    drive_root=self.drive,
+                    batch_id="batch-both-absent",
+                    now=NOW,
+                )
+        absent_path.unlink()
+        absent_result = executor.reconcile_quarantine_journal(self.connection, now=NOW)
+        self.assertEqual(absent_result.items[0].phase, "needs_operator")
+        self.assertEqual(absent_result.items[0].conflict_state, "both_absent")
+        self.assertEqual(self.actions(), [])
+
+        payload = b"substituted data"
+        path = self.write("Archive/hash-mismatch.bin", payload)
+        self.add_decision(path)
+        destination = (
+            self.drive
+            / "_QUARANTINE"
+            / "batch-hash-mismatch"
+            / "Archive"
+            / "hash-mismatch.bin"
+        )
+        with mock.patch.object(
+            executor, "_finalize_move_audit", side_effect=CrashInjected("before finalize")
+        ):
+            with self.assertRaises(CrashInjected):
+                executor.execute_quarantine(
+                    self.connection,
+                    dry_run=False,
+                    drive_root=self.drive,
+                    batch_id="batch-hash-mismatch",
+                    now=NOW,
+                )
+        replacement = b"tampered content"
+        self.assertEqual(len(replacement), len(payload))
+        destination.write_bytes(replacement)
+        mismatch_result = executor.reconcile_quarantine_journal(
+            self.connection, now=NOW
+        )
+        self.assertEqual(len(mismatch_result.items), 1)
+        self.assertEqual(mismatch_result.items[0].phase, "needs_operator")
+        self.assertEqual(mismatch_result.items[0].conflict_state, "hash_mismatch")
+        self.assertEqual(destination.read_bytes(), replacement)
+        self.assertFalse(path.exists())
+        self.assertEqual(self.actions("batch-hash-mismatch"), [])
+
+    def test_rollback_crash_before_move_reconciles_blocked_then_retry(self) -> None:
+        payload = b"rollback blocked payload"
+        path = self.write("Archive/rollback-before.bin", payload)
+        file_id = self.add_decision(path)
+        moved = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-rb-before",
+            now=NOW,
+        )
+        self.assertEqual(moved.moved, 1)
+        source = Path(moved.items[0].quarantine_path)
+
+        with mock.patch.object(
+            executor, "_atomic_move", side_effect=CrashInjected("during rollback")
+        ):
+            with self.assertRaises(CrashInjected):
+                executor.rollback_batch(
+                    self.connection,
+                    "batch-rb-before",
+                    dry_run=False,
+                    now=NOW,
+                )
+
+        rollback_journal = [
+            row
+            for row in self.journals()
+            if row["operation"] == "rollback"
+        ]
+        self.assertEqual(len(rollback_journal), 1)
+        self.assertEqual(rollback_journal[0]["phase"], "rollback_prepared")
+        self.assertTrue(source.exists())
+        self.assertFalse(path.exists())
+        self.assertEqual(self.actions("batch-rb-before")[0]["status"], "quarantined")
+        self.assertEqual(self.file_status(file_id), "quarantined")
+
+        reconciled = executor.reconcile_quarantine_journal(self.connection, now=NOW)
+        self.assertEqual(len(reconciled.items), 1)
+        self.assertEqual(reconciled.items[0].phase, "rollback_blocked")
+        self.assertTrue(source.exists())
+        self.assertFalse(path.exists())
+        self.assertEqual(self.actions("batch-rb-before")[0]["status"], "quarantined")
+        self.assertEqual(self.file_status(file_id), "quarantined")
+        blocked_row = [
+            row
+            for row in self.journals()
+            if row["operation"] == "rollback"
+        ][0]
+        self.assertEqual(blocked_row["phase"], "rollback_blocked")
+        self.assertIsNotNone(blocked_row["completed_at"])
+
+        restored = executor.rollback_batch(
+            self.connection, "batch-rb-before", dry_run=False, now=NOW
+        )
+        self.assertEqual(restored.restored, 1)
+        self.assertEqual(path.read_bytes(), payload)
+        self.assertFalse(source.exists())
+        self.assertEqual(self.actions("batch-rb-before")[0]["status"], "restored")
+        self.assertEqual(self.file_status(file_id), "restored")
+
+    def test_rollback_crash_after_move_reconcile_finalizes_restored(self) -> None:
+        payload = b"rollback done payload"
+        path = self.write("Archive/rollback-after.bin", payload)
+        file_id = self.add_decision(path)
+        moved = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-rb-after",
+            now=NOW,
+        )
+        source = Path(moved.items[0].quarantine_path)
+
+        with mock.patch.object(
+            executor, "_finalize_rollback_audit", side_effect=CrashInjected("before finalize")
+        ):
+            with self.assertRaises(CrashInjected):
+                executor.rollback_batch(
+                    self.connection,
+                    "batch-rb-after",
+                    dry_run=False,
+                    now=NOW,
+                )
+
+        self.assertEqual(path.read_bytes(), payload)
+        self.assertFalse(source.exists())
+        action = self.actions("batch-rb-after")[0]
+        self.assertEqual(action["status"], "quarantined")
+        self.assertEqual(self.file_status(file_id), "quarantined")
+        rollback_row = [
+            row
+            for row in self.journals()
+            if row["operation"] == "rollback"
+        ][0]
+        self.assertEqual(rollback_row["phase"], "rollback_prepared")
+
+        reconciled = executor.reconcile_quarantine_journal(self.connection, now=NOW)
+        self.assertEqual(len(reconciled.items), 1)
+        self.assertEqual(reconciled.items[0].phase, "restored")
+        self.assertEqual(self.actions("batch-rb-after")[0]["status"], "restored")
+        self.assertIsNotNone(self.actions("batch-rb-after")[0]["restored_at"])
+        self.assertEqual(self.file_status(file_id), "restored")
+        self.assertEqual(path.read_bytes(), payload)
+        restored_row = [
+            row
+            for row in self.journals()
+            if row["operation"] == "rollback"
+        ][0]
+        self.assertEqual(restored_row["phase"], "restored")
+        self.assertIsNotNone(restored_row["completed_at"])
+
+    def test_rollback_conflict_needs_operator_and_blocks_rollback_and_purge(self) -> None:
+        payload = b"rollback conflict payload"
+        path = self.write("Archive/rollback-conflict.bin", payload)
+        file_id = self.add_decision(path)
+        moved = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-rb-conflict",
+            now=NOW,
+        )
+        source = Path(moved.items[0].quarantine_path)
+        with mock.patch.object(
+            executor, "_atomic_move", side_effect=CrashInjected("during rollback")
+        ):
+            with self.assertRaises(CrashInjected):
+                executor.rollback_batch(
+                    self.connection,
+                    "batch-rb-conflict",
+                    dry_run=False,
+                    now=NOW,
+                )
+        path.write_bytes(b"operator replacement")
+        reconciled = executor.reconcile_quarantine_journal(self.connection, now=NOW)
+        self.assertEqual(reconciled.items[0].phase, "needs_operator")
+        self.assertEqual(reconciled.items[0].conflict_state, "both_present")
+        self.assertEqual(path.read_bytes(), b"operator replacement")
+        self.assertEqual(source.read_bytes(), payload)
+        self.assertEqual(self.actions("batch-rb-conflict")[0]["status"], "quarantined")
+        self.assertEqual(self.file_status(file_id), "quarantined")
+
+        blocked_rollback = executor.rollback_batch(
+            self.connection, "batch-rb-conflict", dry_run=False, now=NOW
+        )
+        self.assertEqual(blocked_rollback.blocked, 1)
+        self.assertEqual(blocked_rollback.restored, 0)
+        self.assertIn("journal conflict", blocked_rollback.items[0].reason)
+        self.assertEqual(path.read_bytes(), b"operator replacement")
+        self.assertEqual(source.read_bytes(), payload)
+
+        blocked_purge = executor.purge_quarantine(
+            self.connection,
+            batch_id="batch-rb-conflict",
+            older_than_days=0,
+            confirm=True,
+            dry_run=False,
+            now=NOW,
+        )
+        self.assertEqual(blocked_purge.blocked, 1)
+        self.assertEqual(blocked_purge.purged, 0)
+        self.assertTrue(source.exists())
+        self.assertEqual(self.actions("batch-rb-conflict")[0]["status"], "quarantined")
+
+    def test_rollback_hash_mismatch_after_move_needs_operator_without_overwrite(self) -> None:
+        payload = b"rollback payload"
+        path = self.write("Archive/rollback-hash.bin", payload)
+        file_id = self.add_decision(path)
+        executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-rb-hash",
+            now=NOW,
+        )
+        with mock.patch.object(
+            executor, "_finalize_rollback_audit", side_effect=CrashInjected("before finalize")
+        ):
+            with self.assertRaises(CrashInjected):
+                executor.rollback_batch(
+                    self.connection,
+                    "batch-rb-hash",
+                    dry_run=False,
+                    now=NOW,
+                )
+        replacement = b"tampered content"
+        self.assertEqual(len(replacement), len(payload))
+        path.write_bytes(replacement)
+
+        reconciled = executor.reconcile_quarantine_journal(self.connection, now=NOW)
+        self.assertEqual(len(reconciled.items), 1)
+        self.assertEqual(reconciled.items[0].phase, "needs_operator")
+        self.assertEqual(reconciled.items[0].conflict_state, "hash_mismatch")
+        self.assertEqual(path.read_bytes(), replacement)
+        action = self.actions("batch-rb-hash")[0]
+        self.assertEqual(action["status"], "quarantined")
+        self.assertEqual(self.file_status(file_id), "quarantined")
+        blocked = executor.rollback_batch(
+            self.connection, "batch-rb-hash", dry_run=False, now=NOW
+        )
+        self.assertEqual(blocked.blocked, 1)
+        self.assertEqual(blocked.restored, 0)
+        self.assertEqual(path.read_bytes(), replacement)
+
+    def test_purge_crash_before_delete_reconciles_blocked_then_retry(self) -> None:
+        path = self.write("Archive/purge-before.iso", b"purge before payload")
+        file_id = self.add_decision(path)
+        moved = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-purge-before",
+            now=NOW,
+        )
+        source = Path(moved.items[0].quarantine_path)
+        aged = schema.to_utc_iso((NOW - timedelta(days=31)).timestamp())
+        self.connection.execute(
+            "UPDATE quarantine_actions SET moved_at = ? WHERE batch_id = ?",
+            (aged, "batch-purge-before"),
+        )
+        self.connection.commit()
+
+        with mock.patch.object(
+            executor, "_delete_file", side_effect=CrashInjected("before purge delete")
+        ):
+            with self.assertRaises(CrashInjected):
+                executor.purge_quarantine(
+                    self.connection,
+                    batch_id="batch-purge-before",
+                    older_than_days=30,
+                    confirm=True,
+                    dry_run=False,
+                    now=NOW,
+                )
+        self.assertTrue(source.exists())
+        self.assertEqual(self.actions("batch-purge-before")[0]["status"], "quarantined")
+        self.assertEqual(self.file_status(file_id), "quarantined")
+        purge_row = [
+            row for row in self.journals() if row["operation"] == "purge"
+        ][0]
+        self.assertEqual(purge_row["phase"], "purge_prepared")
+
+        reconciled = executor.reconcile_quarantine_journal(self.connection, now=NOW)
+        self.assertEqual(len(reconciled.items), 1)
+        self.assertEqual(reconciled.items[0].phase, "purge_blocked")
+        self.assertTrue(source.exists())
+        self.assertEqual(self.actions("batch-purge-before")[0]["status"], "quarantined")
+        self.assertEqual(self.file_status(file_id), "quarantined")
+        blocked_row = [
+            row for row in self.journals() if row["operation"] == "purge"
+        ][0]
+        self.assertEqual(blocked_row["phase"], "purge_blocked")
+        self.assertIsNotNone(blocked_row["completed_at"])
+
+        purged = executor.purge_quarantine(
+            self.connection,
+            batch_id="batch-purge-before",
+            older_than_days=30,
+            confirm=True,
+            dry_run=False,
+            now=NOW,
+        )
+        self.assertEqual(purged.purged, 1)
+        self.assertFalse(source.exists())
+        self.assertEqual(self.actions("batch-purge-before")[0]["status"], "purged")
+        self.assertEqual(self.file_status(file_id), "missing")
+
+    def test_purge_crash_after_delete_reconcile_finalizes_purged(self) -> None:
+        path = self.write("Archive/purge-after.iso", b"purge after payload")
+        file_id = self.add_decision(path)
+        moved = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-purge-after",
+            now=NOW,
+        )
+        source = Path(moved.items[0].quarantine_path)
+        aged = schema.to_utc_iso((NOW - timedelta(days=31)).timestamp())
+        self.connection.execute(
+            "UPDATE quarantine_actions SET moved_at = ? WHERE batch_id = ?",
+            (aged, "batch-purge-after"),
+        )
+        self.connection.commit()
+
+        with mock.patch.object(
+            executor, "_finalize_purge_audit", side_effect=CrashInjected("before finalize")
+        ):
+            with self.assertRaises(CrashInjected):
+                executor.purge_quarantine(
+                    self.connection,
+                    batch_id="batch-purge-after",
+                    older_than_days=30,
+                    confirm=True,
+                    dry_run=False,
+                    now=NOW,
+                )
+        self.assertFalse(source.exists())
+        self.assertEqual(self.actions("batch-purge-after")[0]["status"], "quarantined")
+        self.assertEqual(self.file_status(file_id), "quarantined")
+        purge_row = [
+            row for row in self.journals() if row["operation"] == "purge"
+        ][0]
+        self.assertEqual(purge_row["phase"], "purge_prepared")
+
+        reconciled = executor.reconcile_quarantine_journal(self.connection, now=NOW)
+        self.assertEqual(len(reconciled.items), 1)
+        self.assertEqual(reconciled.items[0].phase, "purged")
+        action = self.actions("batch-purge-after")[0]
+        self.assertEqual(action["status"], "purged")
+        self.assertIsNotNone(action["purged_at"])
+        self.assertEqual(self.file_status(file_id), "missing")
+        purged_row = [
+            row for row in self.journals() if row["operation"] == "purge"
+        ][0]
+        self.assertEqual(purged_row["phase"], "purged")
+        self.assertIsNotNone(purged_row["completed_at"])
+
+    def test_mutating_operations_reconcile_journal_before_work(self) -> None:
+        first = self.write("Archive/startup-first.bin", b"first payload")
+        self.add_decision(first)
+        first_dest = (
+            self.drive
+            / "_QUARANTINE"
+            / "batch-startup-old"
+            / "Archive"
+            / "startup-first.bin"
+        )
+        with mock.patch.object(
+            executor, "_finalize_move_audit", side_effect=CrashInjected("before finalize")
+        ):
+            with self.assertRaises(CrashInjected):
+                executor.execute_quarantine(
+                    self.connection,
+                    dry_run=False,
+                    drive_root=self.drive,
+                    batch_id="batch-startup-old",
+                    now=NOW,
+                )
+        self.assertFalse(first.exists())
+        self.assertEqual(first_dest.read_bytes(), b"first payload")
+
+        second = self.write("Archive/startup-second.bin", b"second payload")
+        second_id = self.add_decision(second)
+        result = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-startup-new",
+            now=NOW,
+        )
+        self.assertEqual(result.moved, 1)
+        self.assertEqual(len(self.actions("batch-startup-old")), 1)
+        self.assertEqual(len(self.actions("batch-startup-new")), 1)
+        self.assertEqual(self.journals("batch-startup-old")[0]["phase"], "moved")
+        self.assertEqual(self.journals("batch-startup-new")[0]["phase"], "moved")
+        self.assertEqual(self.decision(second_id)["status"], "applied")
+
+    def test_reconcile_command_reports_aborted_intent_and_respects_writer_lock(self) -> None:
+        path = self.write("Archive/cli-reconcile.bin", b"cli reconcile payload")
+        file_id = self.add_decision(path)
+        with mock.patch.object(
+            executor, "_atomic_move", side_effect=CrashInjected("before move")
+        ):
+            with self.assertRaises(CrashInjected):
+                executor.execute_quarantine(
+                    self.connection,
+                    dry_run=False,
+                    drive_root=self.drive,
+                    batch_id="batch-cli-reconcile",
+                    now=NOW,
+                )
+
+        with schema.writer_lock(self.connection):
+            with self.assertRaises(schema.WriterLockBusy):
+                executor.reconcile_quarantine_journal(self.connection, now=NOW)
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = cli.main(["reconcile", "--db", str(self.db_path)])
+        self.assertEqual(code, 0, stderr.getvalue())
+        payload = json.loads(stdout.getvalue())
+        self.assertEqual(payload["counts"]["aborted"], 1)
+        self.assertEqual(payload["items"][0]["phase"], "aborted")
+        self.assertEqual(self.journals("batch-cli-reconcile")[0]["phase"], "aborted")
+        self.assertTrue(path.exists())
+        self.assertEqual(self.actions(), [])
+        self.assertEqual(self.decision(file_id)["status"], "pending")
+
+    def test_invalid_journal_provenance_becomes_needs_operator(self) -> None:
+        path = self.write("Archive/invalid-journal.bin", b"invalid journal")
+        valid_quarantine = (
+            self.drive
+            / "_QUARANTINE"
+            / "batch-invalid-journal"
+            / "Archive"
+            / "invalid-journal.bin"
+        )
+        self.connection.execute(
+            "INSERT INTO quarantine_journal ("
+            "batch_id, operation, phase, drive_root, quarantine_root, "
+            "original_path, quarantine_path, size_bytes, expected_sha256, "
+            "created_at, updated_at"
+            ") VALUES (?, 'move', 'prepared', ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "batch-invalid-journal",
+                str(self.root / "OtherDrive"),
+                str(self.drive / "_QUARANTINE"),
+                str(path),
+                str(valid_quarantine),
+                len(b"invalid journal"),
+                self.digest(b"invalid journal"),
+                schema.to_utc_iso(NOW.timestamp()),
+                schema.to_utc_iso(NOW.timestamp()),
+            ),
+        )
+        self.connection.commit()
+
+        reconciled = executor.reconcile_quarantine_journal(self.connection, now=NOW)
+        self.assertEqual(len(reconciled.items), 1)
+        self.assertEqual(reconciled.items[0].phase, "needs_operator")
+        self.assertEqual(reconciled.items[0].conflict_state, "invalid_journal")
+        self.assertTrue(path.exists())
+        self.assertFalse(valid_quarantine.exists())
+        self.assertEqual(self.actions(), [])
 
 
 if __name__ == "__main__":

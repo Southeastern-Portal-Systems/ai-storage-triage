@@ -16,6 +16,7 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import triage_dedupe as dedupe
 import triage_dossier as dossier
@@ -42,6 +43,10 @@ NOW = datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc)
 
 EVIL_FILENAME = "<img src=x onerror=alert(1)>.txt"
 EVIL_REASON = '<script>alert("review me")</script>'
+
+
+class CrashInjected(BaseException):
+    """Simulate process loss between durable journal steps."""
 
 
 class ReplayTransport:
@@ -739,6 +744,56 @@ class ServerTestCase(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(payload["result"]["counts"]["restored"], 1)
         self.assertEqual(original.read_bytes(), b"quarantined while locked")
+
+    def test_server_rollback_reconciles_prepared_move_before_restoring(self) -> None:
+        payload = b"server reconcile payload"
+        file_id, original = self.add_file(
+            "recover.bin", parent="Archive", content=payload
+        )
+        self.add_decision(file_id, verdict="quarantine", confidence=0.95)
+        destination = (
+            self.drive
+            / "_QUARANTINE"
+            / "batch-server-recover"
+            / "Archive"
+            / "recover.bin"
+        )
+        with mock.patch.object(
+            executor, "_finalize_move_audit", side_effect=CrashInjected("before finalize")
+        ):
+            with self.assertRaises(CrashInjected):
+                executor.execute_quarantine(
+                    self.connection,
+                    dry_run=False,
+                    drive_root=self.drive,
+                    batch_id="batch-server-recover",
+                    now=NOW,
+                )
+        self.assertFalse(original.exists())
+        self.assertEqual(destination.read_bytes(), payload)
+        self.assertEqual(self.connection.execute(
+            "SELECT COUNT(*) AS count FROM quarantine_actions"
+        ).fetchone()["count"], 0)
+        self.start_server()
+
+        status, _headers, response = self.json_call(
+            "POST",
+            "/api/quarantine/batches/batch-server-recover/rollback",
+            {"dry_run": False, "confirm": True},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(response["result"]["counts"]["restored"], 1)
+        self.assertEqual(original.read_bytes(), payload)
+        self.assertFalse(destination.exists())
+        action = self.connection.execute(
+            "SELECT status FROM quarantine_actions WHERE batch_id = 'batch-server-recover'"
+        ).fetchone()
+        self.assertEqual(action["status"], "restored")
+        journal = self.connection.execute(
+            "SELECT phase FROM quarantine_journal WHERE batch_id = 'batch-server-recover' "
+            "AND operation = 'move'"
+        ).fetchone()
+        self.assertEqual(journal["phase"], "moved")
 
     def test_cross_origin_and_content_type_are_rejected(self) -> None:
         file_id, _path = self.add_file("origin.txt", content=b"origin")

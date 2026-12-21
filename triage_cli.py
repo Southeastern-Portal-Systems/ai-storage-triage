@@ -8,6 +8,7 @@ Commands:
 * ``execute`` — move high-confidence quarantine decisions (dry run by default).
 * ``rollback`` — restore one batch or one original path.
 * ``purge-quarantine`` — approval-gated permanent deletion of aged quarantine files.
+* ``reconcile`` — classify interrupted quarantine journal intents.
 * ``batches`` — read-only quarantine batch summary.
 
 Secrets are never read from files.  Run the LLM commands under
@@ -177,6 +178,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     subparsers.add_parser(
+        "reconcile",
+        parents=[common],
+        help="classify and finalize interrupted quarantine journal intents",
+    )
+
+    subparsers.add_parser(
         "batches", parents=[common], help="list quarantine batches (read-only)"
     )
     return parser
@@ -325,6 +332,26 @@ def _run_purge(args: argparse.Namespace, config: dict[str, Any]) -> int:
     return 0
 
 
+def _run_reconcile(args: argparse.Namespace, config: dict[str, Any]) -> int:
+    policy = guardrails.policy_from_config(config)
+    connection = schema.connect_database(_resolve_db(args, config))
+    try:
+        result = executor.reconcile_quarantine_journal(
+            connection, policy=policy
+        )
+    finally:
+        connection.close()
+    _print(result.as_dict())
+    if result.needs_operator:
+        print(
+            "reconciliation left conflict(s) in needs_operator; review the journal "
+            "before retrying affected paths",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
 def _run_batches(args: argparse.Namespace, config: dict[str, Any]) -> int:
     connection = schema.connect_database(_resolve_db(args, config))
     try:
@@ -341,6 +368,7 @@ _HANDLERS = {
     "execute": _run_execute,
     "rollback": _run_rollback,
     "purge-quarantine": _run_purge,
+    "reconcile": _run_reconcile,
     "batches": _run_batches,
 }
 
