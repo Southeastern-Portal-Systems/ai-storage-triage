@@ -268,6 +268,13 @@ def insert_file_row(
             size_bytes = os.stat(path, follow_symlinks=False).st_size
         except OSError:
             size_bytes = 0
+    if mtime_utc is None:
+        try:
+            mtime_utc = datetime.fromtimestamp(
+                os.lstat(path).st_mtime, timezone.utc
+            ).strftime(_UTC_FORMAT)
+        except OSError:
+            mtime_utc = datetime.now(timezone.utc).strftime(_UTC_FORMAT)
     cursor = connection.execute(
         "INSERT INTO files ("
         "drive_serial, drive_label, rel_path, abs_path, parent_dir, filename, ext, "
@@ -282,7 +289,7 @@ def insert_file_row(
             name,
             os.path.splitext(name)[1].lower(),
             size_bytes,
-            mtime_utc or datetime.now(timezone.utc).strftime(_UTC_FORMAT),
+            mtime_utc,
             datetime.now(timezone.utc).strftime(_UTC_FORMAT),
             inode_id,
             max(1, int(nlink)),

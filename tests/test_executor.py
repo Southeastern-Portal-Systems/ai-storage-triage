@@ -8,6 +8,7 @@ must block it before any filesystem call, so the real file is never inspected.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import inspect
 import io
 import os
@@ -67,20 +68,30 @@ class ExecutorTestCase(unittest.TestCase):
         status: str = "pending",
         size_bytes: int | None = None,
         absolute: bool = False,
+        group_id: int | None = None,
+        full_hash: str | None = None,
+        mtime_utc: str | None = None,
+        inode_id: str | None = None,
+        nlink: int = 1,
     ) -> int:
         file_id = insert_file_row(
             self.connection,
             str(path) if absolute else path,
             run_id=self.run_id,
             size_bytes=size_bytes,
+            full_hash=full_hash,
+            mtime_utc=mtime_utc,
+            inode_id=inode_id,
+            nlink=nlink,
         )
         self.connection.execute(
             "INSERT INTO triage_decisions ("
-            "file_id, verdict, confidence, category, reason, decision_source, "
-            "status, created_at, updated_at"
-            ") VALUES (?, ?, ?, 'stale_installer_or_download', ?, ?, ?, ?, ?)",
+            "file_id, group_id, verdict, confidence, category, reason, "
+            "decision_source, status, created_at, updated_at"
+            ") VALUES (?, ?, ?, ?, 'stale_installer_or_download', ?, ?, ?, ?, ?)",
             (
                 file_id,
+                group_id,
                 verdict,
                 confidence,
                 "synthetic executor fixture",
@@ -92,6 +103,30 @@ class ExecutorTestCase(unittest.TestCase):
         )
         self.connection.commit()
         return file_id
+
+    def add_group(self, full_hash: str, *, size_bytes: int, file_count: int) -> int:
+        cursor = self.connection.execute(
+            "INSERT INTO duplicate_groups ("
+            "full_hash, size_bytes, file_count, reclaimable_bytes, "
+            "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                full_hash,
+                size_bytes,
+                file_count,
+                size_bytes * max(0, file_count - 1),
+                schema.utc_now_iso(),
+                schema.utc_now_iso(),
+            ),
+        )
+        self.connection.commit()
+        group_id = cursor.lastrowid
+        if group_id is None:
+            raise RuntimeError("SQLite did not return a group id")
+        return int(group_id)
+
+    @staticmethod
+    def digest(payload: bytes) -> str:
+        return hashlib.sha256(payload).hexdigest()
 
     def actions(self, batch_id: str | None = None) -> list[sqlite3.Row]:
         if batch_id is None:
@@ -1029,6 +1064,391 @@ class ExecutorTestCase(unittest.TestCase):
         self.assertEqual(result.items, ())
         self.assertEqual(result.purged, 0)
         self.assertTrue(Path(quarantined).exists())
+
+    def test_changed_source_is_blocked_and_returned_to_review(self) -> None:
+        size_path = self.write("Archive/changed-size.bin", b"original payload")
+        size_id = self.add_decision(
+            size_path, full_hash=self.digest(b"original payload")
+        )
+        size_path.write_bytes(b"changed payload that is much longer")
+
+        mtime_path = self.write("Archive/changed-mtime.bin", b"mtime payload")
+        mtime_id = self.add_decision(mtime_path)
+        info = os.lstat(mtime_path)
+        os.utime(mtime_path, (info.st_atime + 30, info.st_mtime + 30))
+
+        hash_path = self.write("Archive/changed-hash.bin", b"AAAA")
+        hash_id = self.add_decision(hash_path, full_hash=self.digest(b"AAAA"))
+        before_hash_edit = os.lstat(hash_path)
+        hash_path.write_bytes(b"BBBB")
+        os.utime(
+            hash_path,
+            ns=(before_hash_edit.st_atime_ns, before_hash_edit.st_mtime_ns),
+        )
+
+        result = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-stale",
+            now=NOW,
+        )
+
+        self.assertEqual(result.blocked, 3)
+        self.assertEqual(result.moved, 0)
+        self.assertEqual(result.planned, 0)
+        self.assertTrue(size_path.exists())
+        self.assertTrue(mtime_path.exists())
+        self.assertEqual(hash_path.read_bytes(), b"BBBB")
+        self.assertEqual(self.actions(), [])
+        self.assertFalse((self.drive / "_QUARANTINE").exists())
+        for file_id in (size_id, mtime_id, hash_id):
+            row = self.decision(file_id)
+            self.assertEqual(row["verdict"], "review")
+            self.assertEqual(row["status"], "pending")
+            self.assertEqual(self.file_status(file_id), "active")
+
+        second = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-stale-again",
+            now=NOW,
+        )
+        self.assertEqual(second.items, ())
+
+    def test_stale_dry_run_does_not_mutate_database(self) -> None:
+        path = self.write("Archive/stale-dry.bin", b"dry stale payload")
+        file_id = self.add_decision(path)
+        path.write_bytes(b"changed after scan")
+
+        result = executor.execute_quarantine(
+            self.connection,
+            dry_run=True,
+            drive_root=self.drive,
+            batch_id="batch-stale-dry",
+            now=NOW,
+        )
+
+        self.assertEqual(result.blocked, 1)
+        self.assertEqual(result.moved, 0)
+        self.assertEqual(self.decision(file_id)["verdict"], "quarantine")
+        self.assertEqual(self.decision(file_id)["status"], "pending")
+        self.assertEqual(self.actions(), [])
+
+    def test_duplicate_group_moves_copy_only_with_surviving_keeper(self) -> None:
+        payload = b"duplicate payload v1"
+        digest = self.digest(payload)
+        keeper = self.write("Archive/keeper.bin", payload)
+        copy = self.write("Downloads/copy.bin", payload)
+        group_id = self.add_group(digest, size_bytes=len(payload), file_count=2)
+        self.add_decision(
+            keeper,
+            verdict="keep",
+            confidence=1.0,
+            source="rule",
+            group_id=group_id,
+            full_hash=digest,
+        )
+        copy_id = self.add_decision(
+            copy,
+            confidence=0.95,
+            source="rule",
+            group_id=group_id,
+            full_hash=digest,
+        )
+
+        result = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-group-ok",
+            now=NOW,
+        )
+
+        self.assertEqual(result.moved, 1)
+        self.assertEqual(result.blocked, 0)
+        self.assertTrue(keeper.exists())
+        self.assertFalse(copy.exists())
+        self.assertEqual(self.decision(copy_id)["status"], "applied")
+        self.assertEqual(len(self.actions("batch-group-ok")), 1)
+
+    def test_duplicate_group_blocks_when_all_copies_are_targeted(self) -> None:
+        payload = b"all targeted duplicate payload"
+        digest = self.digest(payload)
+        paths = [
+            self.write("Archive/dup-a.bin", payload),
+            self.write("Downloads/dup-b.bin", payload),
+            self.write("Old/dup-c.bin", payload),
+        ]
+        group_id = self.add_group(digest, size_bytes=len(payload), file_count=3)
+        file_ids = [
+            self.add_decision(
+                path,
+                confidence=0.95,
+                source="rule",
+                group_id=group_id,
+                full_hash=digest,
+            )
+            for path in paths
+        ]
+
+        result = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-group-all",
+            now=NOW,
+        )
+
+        self.assertEqual(result.blocked, 3)
+        self.assertEqual(result.moved, 0)
+        self.assertFalse((self.drive / "_QUARANTINE").exists())
+        self.assertEqual(self.actions(), [])
+        for path, file_id in zip(paths, file_ids):
+            self.assertTrue(path.exists())
+            row = self.decision(file_id)
+            self.assertEqual(row["verdict"], "quarantine")
+            self.assertEqual(row["status"], "pending")
+            self.assertEqual(self.file_status(file_id), "active")
+
+    def test_duplicate_group_moves_subset_and_keeps_one_copy(self) -> None:
+        payload = b"partially targeted duplicate payload"
+        digest = self.digest(payload)
+        keeper = self.write("Archive/keep.bin", payload)
+        first = self.write("Downloads/move-one.bin", payload)
+        second = self.write("Old/move-two.bin", payload)
+        group_id = self.add_group(digest, size_bytes=len(payload), file_count=3)
+        self.add_decision(
+            keeper,
+            verdict="keep",
+            confidence=1.0,
+            source="rule",
+            group_id=group_id,
+            full_hash=digest,
+        )
+        for path in (first, second):
+            self.add_decision(
+                path,
+                confidence=0.95,
+                source="rule",
+                group_id=group_id,
+                full_hash=digest,
+            )
+
+        result = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-group-subset",
+            now=NOW,
+        )
+
+        self.assertEqual(result.moved, 2)
+        self.assertEqual(result.blocked, 0)
+        self.assertTrue(keeper.exists())
+        self.assertFalse(first.exists())
+        self.assertFalse(second.exists())
+
+    def test_hardlinked_aliases_never_move_last_physical_copy(self) -> None:
+        payload = b"hardlinked duplicate payload"
+        digest = self.digest(payload)
+        original = self.write("Archive/hardlink-a.bin", payload)
+        alias = self.drive / "Archive" / "hardlink-b.bin"
+        try:
+            os.link(original, alias)
+        except OSError:
+            self.skipTest("host could not create a hardlink")
+        info = os.lstat(original)
+        inode_id = f"{info.st_dev}:{info.st_ino}"
+        group_id = self.add_group(digest, size_bytes=len(payload), file_count=2)
+        ids = [
+            self.add_decision(
+                path,
+                confidence=0.95,
+                source="rule",
+                group_id=group_id,
+                full_hash=digest,
+                inode_id=inode_id,
+                nlink=2,
+            )
+            for path in (original, alias)
+        ]
+
+        result = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-hardlinks",
+            now=NOW,
+        )
+
+        self.assertEqual(result.blocked, 2)
+        self.assertEqual(result.moved, 0)
+        self.assertEqual(original.read_bytes(), payload)
+        self.assertEqual(alias.read_bytes(), payload)
+        self.assertEqual(self.actions(), [])
+        for file_id in ids:
+            self.assertEqual(self.decision(file_id)["status"], "pending")
+
+    def test_hardlinked_alias_counts_as_surviving_copy(self) -> None:
+        payload = b"hardlinked alias keeper payload"
+        digest = self.digest(payload)
+        original = self.write("Archive/hardlink-target.bin", payload)
+        alias = self.drive / "Archive" / "hardlink-keeper.bin"
+        try:
+            os.link(original, alias)
+        except OSError:
+            self.skipTest("host could not create a hardlink")
+        info = os.lstat(original)
+        inode_id = f"{info.st_dev}:{info.st_ino}"
+        group_id = self.add_group(digest, size_bytes=len(payload), file_count=2)
+        self.add_decision(
+            alias,
+            verdict="keep",
+            confidence=1.0,
+            source="rule",
+            group_id=group_id,
+            full_hash=digest,
+            inode_id=inode_id,
+            nlink=2,
+        )
+        target_id = self.add_decision(
+            original,
+            confidence=0.95,
+            source="rule",
+            group_id=group_id,
+            full_hash=digest,
+            inode_id=inode_id,
+            nlink=2,
+        )
+
+        result = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-hardlink-keeper",
+            now=NOW,
+        )
+
+        self.assertEqual(result.moved, 1)
+        self.assertEqual(result.blocked, 0)
+        self.assertEqual(self.decision(target_id)["status"], "applied")
+        self.assertTrue(alias.exists())
+        self.assertEqual(alias.read_bytes(), payload)
+
+    def test_missing_keeper_blocks_group_move_and_keeps_decision_pending(self) -> None:
+        payload = b"missing keeper payload"
+        digest = self.digest(payload)
+        keeper = self.write("Archive/missing-keeper.bin", payload)
+        copy = self.write("Downloads/copy.bin", payload)
+        group_id = self.add_group(digest, size_bytes=len(payload), file_count=2)
+        self.add_decision(
+            keeper,
+            verdict="keep",
+            confidence=1.0,
+            source="rule",
+            group_id=group_id,
+            full_hash=digest,
+        )
+        copy_id = self.add_decision(
+            copy,
+            confidence=0.95,
+            source="rule",
+            group_id=group_id,
+            full_hash=digest,
+        )
+        keeper.unlink()
+
+        result = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-missing-keeper",
+            now=NOW,
+        )
+
+        self.assertEqual(result.blocked, 1)
+        self.assertEqual(result.moved, 0)
+        self.assertTrue(copy.exists())
+        self.assertEqual(self.actions(), [])
+        item = result.items[0]
+        self.assertIn("unavailable", item.reason)
+        self.assertIn("missing", item.reason)
+        row = self.decision(copy_id)
+        self.assertEqual(row["verdict"], "quarantine")
+        self.assertEqual(row["status"], "pending")
+        self.assertEqual(self.file_status(copy_id), "active")
+
+    def test_offline_keeper_blocks_group_move_with_explicit_reason(self) -> None:
+        payload = b"offline keeper payload"
+        digest = self.digest(payload)
+        keeper = self.write("Archive/offline-keeper.bin", payload)
+        copy = self.write("Downloads/offline-copy.bin", payload)
+        group_id = self.add_group(digest, size_bytes=len(payload), file_count=2)
+        self.add_decision(
+            keeper,
+            verdict="keep",
+            confidence=1.0,
+            source="rule",
+            group_id=group_id,
+            full_hash=digest,
+        )
+        copy_id = self.add_decision(
+            copy,
+            confidence=0.95,
+            source="rule",
+            group_id=group_id,
+            full_hash=digest,
+        )
+        original_drive_available = executor._drive_available
+
+        def fake_drive_available(path: object) -> bool:
+            if guardrails.normalize_path(str(path)) == guardrails.normalize_path(
+                str(keeper)
+            ):
+                return False
+            return original_drive_available(path)
+
+        with mock.patch.object(
+            executor, "_drive_available", side_effect=fake_drive_available
+        ):
+            result = executor.execute_quarantine(
+                self.connection,
+                dry_run=False,
+                drive_root=self.drive,
+                batch_id="batch-offline-keeper",
+                now=NOW,
+            )
+
+        self.assertEqual(result.blocked, 1)
+        self.assertEqual(result.moved, 0)
+        self.assertTrue(copy.exists())
+        self.assertIn("offline", result.items[0].reason)
+        self.assertEqual(self.decision(copy_id)["status"], "pending")
+        self.assertEqual(self.actions(), [])
+
+    def test_offline_source_blocks_without_changing_decision_status(self) -> None:
+        path = self.write("Archive/offline-source.bin", b"offline source payload")
+        file_id = self.add_decision(path)
+        path.unlink()
+
+        with mock.patch.object(executor, "_drive_available", return_value=False):
+            result = executor.execute_quarantine(
+                self.connection,
+                dry_run=False,
+                drive_root=self.drive,
+                batch_id="batch-offline-source",
+                now=NOW,
+            )
+
+        self.assertEqual(result.blocked, 1)
+        self.assertEqual(result.moved, 0)
+        self.assertIn("offline", result.items[0].reason)
+        row = self.decision(file_id)
+        self.assertEqual(row["verdict"], "quarantine")
+        self.assertEqual(row["status"], "pending")
+        self.assertEqual(self.actions(), [])
 
     def test_cli_execute_is_dry_run_by_default(self) -> None:
         path = self.write("Archive/cli.bin", b"cli payload")

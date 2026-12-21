@@ -11,6 +11,10 @@ conservative:
 * Every candidate is re-checked against the hard deny-list, reparse points, and
   cloud placeholders immediately before the move, even when the database row and
   LLM verdict disagree.
+* Sources must still match the analyzed inventory size/mtime (and stored full
+  hash when present); stale decisions are returned to ``review``.  Duplicate
+  group moves require a verified surviving active copy, and offline drives are
+  blocked rather than treated as empty.
 * Same-volume moves use :func:`os.replace` (no copy).  Cross-volume moves copy to a
   temporary sibling, verify size and SHA-256, rename into place, and only then
   remove the source.
@@ -171,6 +175,19 @@ def _volume_root(path: str | os.PathLike[str]) -> Path:
     absolute = _absolute(path)
     drive, _tail = os.path.splitdrive(absolute)
     return Path(drive + os.sep) if drive else Path(os.sep)
+
+
+def _drive_available(path: str | os.PathLike[str]) -> bool:
+    """Return whether the volume anchor for ``path`` is present.
+
+    A missing volume must never be treated as an empty drive or as a reason to
+    continue moving copies of files that live there.
+    """
+
+    try:
+        return os.path.exists(_volume_root(path))
+    except OSError:
+        return False
 
 
 def validate_batch_id(batch_id: Any) -> str:
@@ -433,6 +450,162 @@ def _block_decision(
         )
 
 
+def _return_decision_to_review(
+    connection: sqlite3.Connection, decision_id: int, now_iso: str
+) -> None:
+    with connection:
+        connection.execute(
+            "UPDATE triage_decisions SET verdict = 'review', status = 'pending', "
+            "updated_at = ? WHERE decision_id = ?",
+            (now_iso, decision_id),
+        )
+
+
+def _check_source_freshness(
+    path: str,
+    *,
+    expected_size: int,
+    expected_mtime: Any,
+    expected_hash: Any,
+) -> tuple[str, str, os.stat_result | None]:
+    """Verify the source still matches the analyzed inventory row."""
+
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        if not _drive_available(path):
+            return "offline", "source drive is offline or unavailable", None
+        return "missing", "source file is missing", None
+    except OSError:
+        return "blocked", "source file became unavailable", None
+    if not stat.S_ISREG(info.st_mode):
+        return "skipped", "source is not a regular file", info
+    if int(info.st_size) != int(expected_size):
+        return (
+            "stale",
+            f"source changed since analysis: size {int(info.st_size)} "
+            f"!= inventory {int(expected_size)}",
+            info,
+        )
+    expected_mtime_text = str(expected_mtime or "")
+    actual_mtime_text = schema.to_utc_iso(info.st_mtime) or ""
+    if not expected_mtime_text or actual_mtime_text != expected_mtime_text:
+        return (
+            "stale",
+            "source changed since analysis: mtime differs from inventory",
+            info,
+        )
+    stored_hash = str(expected_hash) if expected_hash else ""
+    if stored_hash:
+        try:
+            actual_hash = _sha256(path)
+        except OSError:
+            return "stale", "source changed since analysis: full hash unreadable", info
+        if actual_hash != stored_hash:
+            return (
+                "stale",
+                "source changed since analysis: full hash differs from inventory",
+                info,
+            )
+    return "ok", "", info
+
+
+def _survivor_unavailable_reason(
+    path: str,
+    *,
+    expected_size: int,
+    expected_hash: Any,
+    extra_deny: Iterable[str | os.PathLike[str]] | None,
+    policy: guardrails.GuardrailPolicy | None,
+) -> str:
+    """Return an explicit reason when a keeper copy cannot be verified."""
+
+    if not _drive_available(path):
+        return "drive offline or unavailable"
+    result = guardrails.check_guarded_path(
+        path,
+        extra_deny=extra_deny,
+        policy=policy,
+        allow_missing=False,
+    )
+    if not result.safe:
+        if result.reason in ("path does not exist", "anchor path does not exist"):
+            if not _drive_available(path):
+                return "drive offline or unavailable"
+            return "missing"
+        return guardrails.redact_text(result.reason)
+    info = result.info
+    if info is None or not stat.S_ISREG(info.st_mode):
+        return "not a regular file"
+    if int(info.st_size) != int(expected_size):
+        return "size mismatch"
+    if expected_hash:
+        try:
+            actual_hash = _sha256(path)
+        except OSError:
+            return "unreadable"
+        if actual_hash != str(expected_hash):
+            return "hash mismatch"
+    return ""
+
+
+def _check_group_survivor(
+    connection: sqlite3.Connection,
+    *,
+    group_id: Any,
+    candidate_file_id: int,
+    planned_paths: frozenset[str],
+    extra_deny: Iterable[str | os.PathLike[str]] | None,
+    policy: guardrails.GuardrailPolicy | None,
+) -> tuple[str, str]:
+    """Ensure a duplicate-group decision never removes the last live copy."""
+
+    group = connection.execute(
+        "SELECT full_hash FROM duplicate_groups WHERE group_id = ?",
+        (int(group_id),),
+    ).fetchone()
+    if group is None:
+        return "blocked", "duplicate group metadata is unavailable"
+    members = connection.execute(
+        "SELECT file_id, abs_path, size_bytes, full_hash, status "
+        "FROM files WHERE full_hash = ? ORDER BY file_id",
+        (str(group["full_hash"]),),
+    ).fetchall()
+    failures: list[str] = []
+    for member in members:
+        if int(member["file_id"]) == int(candidate_file_id):
+            continue
+        if str(member["status"]) != "active":
+            continue
+        member_path = _absolute(str(member["abs_path"] or ""))
+        if guardrails.normalize_path(member_path) in planned_paths:
+            continue
+        if connection.execute(
+            "SELECT 1 FROM quarantine_actions "
+            "WHERE original_path = ? AND status = 'quarantined' LIMIT 1",
+            (member_path,),
+        ).fetchone():
+            continue
+        unavailable = _survivor_unavailable_reason(
+            member_path,
+            expected_size=int(member["size_bytes"] or 0),
+            expected_hash=member["full_hash"],
+            extra_deny=extra_deny,
+            policy=policy,
+        )
+        if not unavailable:
+            return "ok", ""
+        failures.append(unavailable)
+    if failures:
+        return "blocked", (
+            f"surviving duplicate copy unavailable: {failures[0]}"
+        )
+    return (
+        "blocked",
+        "no surviving active duplicate copy remains; refusing to move the last copy",
+    )
+
+
 # --------------------------------------------------------------------------- #
 # Execute (quarantine)
 # --------------------------------------------------------------------------- #
@@ -444,8 +617,9 @@ def _candidate_rows(
     limit: int | None,
 ) -> Sequence[sqlite3.Row]:
     sql = (
-        "SELECT d.decision_id, d.file_id, d.decision_source, d.confidence, d.reason, "
-        "       f.abs_path, f.size_bytes AS db_size, f.status AS file_status "
+        "SELECT d.decision_id, d.file_id, d.group_id, d.decision_source, "
+        "       d.confidence, d.reason, f.abs_path, f.size_bytes AS db_size, "
+        "       f.mtime_utc, f.full_hash, f.status AS file_status "
         "FROM triage_decisions d "
         "JOIN files f ON f.file_id = d.file_id "
         "WHERE d.verdict = 'quarantine' "
@@ -476,12 +650,13 @@ def _evaluate_source(
         allow_missing=False,
     )
     if not result.safe:
-        if result.reason == "path does not exist":
+        if result.reason in ("path does not exist", "anchor path does not exist"):
+            if not _drive_available(original):
+                return "offline", "source drive is offline or unavailable"
             return "skipped", "source file is missing"
         if result.reason in (
             "path ancestor is not a directory",
             "anchor is not a directory",
-            "anchor path does not exist",
         ):
             return "skipped", result.reason
         return "blocked", result.reason
@@ -527,11 +702,17 @@ def execute_quarantine(
     else:
         batch = new_batch_id(connection, now=current)
     rows = _candidate_rows(connection, float(min_confidence), limit)
+    planned_paths = frozenset(
+        guardrails.normalize_path(_absolute(str(row["abs_path"] or "")))
+        for row in rows
+        if row["abs_path"]
+    )
 
     items: list[QuarantineItem] = []
     for row in rows:
         file_id = int(row["file_id"])
-        size = int(row["db_size"] or 0)
+        db_size = int(row["db_size"] or 0)
+        size = db_size
         raw_original = row["abs_path"]
         try:
             guardrails.validate_path_form(raw_original)
@@ -556,11 +737,6 @@ def execute_quarantine(
         state, reason = _evaluate_source(
             original, extra_deny=extra_deny, policy=policy
         )
-        if state == "ok":
-            try:
-                size = int(os.lstat(original).st_size)
-            except OSError:
-                pass
         if state != "ok":
             if state == "blocked" and not dry_run:
                 _block_decision(connection, int(row["decision_id"]), now_iso)
@@ -570,11 +746,62 @@ def execute_quarantine(
                     original_path=original,
                     quarantine_path="",
                     size_bytes=size,
-                    status=state,
+                    status="blocked" if state == "offline" else state,
                     reason=reason,
                 )
             )
             continue
+
+        freshness, freshness_reason, source_info = _check_source_freshness(
+            original,
+            expected_size=db_size,
+            expected_mtime=row["mtime_utc"],
+            expected_hash=row["full_hash"],
+        )
+        if freshness != "ok":
+            if freshness == "stale" and not dry_run:
+                _return_decision_to_review(
+                    connection, int(row["decision_id"]), now_iso
+                )
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=original,
+                    quarantine_path="",
+                    size_bytes=size,
+                    status=(
+                        "blocked"
+                        if freshness in ("stale", "offline", "blocked")
+                        else "skipped"
+                    ),
+                    reason=freshness_reason,
+                )
+            )
+            continue
+        if source_info is not None:
+            size = int(source_info.st_size)
+
+        if row["group_id"] is not None:
+            survivor_state, survivor_reason = _check_group_survivor(
+                connection,
+                group_id=row["group_id"],
+                candidate_file_id=file_id,
+                planned_paths=planned_paths,
+                extra_deny=extra_deny,
+                policy=policy,
+            )
+            if survivor_state != "ok":
+                items.append(
+                    QuarantineItem(
+                        file_id=file_id,
+                        original_path=original,
+                        quarantine_path="",
+                        size_bytes=size,
+                        status="blocked",
+                        reason=survivor_reason,
+                    )
+                )
+                continue
 
         if explicit_root is not None and not _is_within(original, explicit_root):
             items.append(
