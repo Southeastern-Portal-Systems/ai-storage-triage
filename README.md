@@ -7,10 +7,10 @@ OpenAI-compatible LLM for schema-validated verdicts, moves approved items into a
 loopback-only web review console with operator overrides and one-click restores.
 
 **Status:** Phase 6 complete, with mandatory Phase 7A/7B quarantine, guardrail, and pre-live
-safety hardening complete. Optional Phase 7C scale and ergonomics work (bounded-memory
-resumable scanning, grouped cleanup previews and bulk approval, and a consolidated
-adversarial regression suite) remains future work. Live-drive onboarding is operator-run;
-automated tests never scan a real volume or call a live model endpoint.
+safety hardening complete. Optional Phase 7C.1 bounded-memory resumable scan checkpointing
+is complete; grouped cleanup previews/bulk approval (7C.2) and the consolidated adversarial
+regression suite (7C.4) remain future work. Live-drive onboarding is operator-run; automated
+tests never scan a real volume or call a live model endpoint.
 
 Operator acceptance and live-drive onboarding: `docs/ACCEPTANCE.md`.
 
@@ -115,6 +115,14 @@ walks only configured roots, prunes the hard deny-list and ancestor/leaf reparse
 counts hardlinked bytes once via `(st_dev, st_ino)`, identifies volumes by Windows serial
 number, and skips unchanged rows on rescan. `scan_configured()` refuses to run while
 `scan.roots` is empty.
+
+Scan traversal is checkpointed to SQLite in bounded batches (`scan.checkpoint_batch_size`,
+default 500 entries): pending directories, seen paths, and inode state live in checkpoint
+tables instead of unbounded in-memory sets, and unchanged files are still not rewritten.
+An interrupted or failed scan resumes from its last committed checkpoint on the next run
+for the same roots (or with `--resume-run`); missing-file reconciliation runs only after a
+complete pass. `--fresh` supersedes an interrupted checkpoint, and `scan` prints throttled
+progress/ETA lines (files, bytes, skipped, errors) to stderr; `--no-progress` disables them.
 
 `triage_dedupe.py` hashes only size-collision candidates, then full-hashes only
 partial-hash collisions. `triage_rules.py` keeps canonical archive copies, quarantines
@@ -224,7 +232,7 @@ py -m unittest tests.test_executor tests.test_server -q
 git diff --check
 ```
 
-The full synthetic suite is 277 tests and uses temporary trees, injected LLM transports,
+The full synthetic suite is 283 tests and uses temporary trees, injected LLM transports,
 and ephemeral loopback-only server bindings. It never scans a live volume or makes a live
 network request.
 
@@ -234,8 +242,9 @@ network request.
 Infisical (`secrets.provider = "infisical"`, `api_key_secret_ref`); the base URL is read
 from the environment variable named by `llm.base_url_env`. `llm.max_retries`,
 `llm.backoff_seconds`, and `llm.max_consecutive_failures` tune retry/circuit behaviour.
-`scan.roots` is empty so no live volume is scanned by default. `load_config()` rejects
-plaintext secret fields.
+`scan.roots` is empty so no live volume is scanned by default, and
+`scan.checkpoint_batch_size` (default 500) bounds how many directory entries are committed
+per scan checkpoint. `load_config()` rejects plaintext secret fields.
 
 ## License
 

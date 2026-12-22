@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -96,6 +97,43 @@ def _print(payload: Any) -> None:
     print(json.dumps(payload, indent=2, ensure_ascii=True))
 
 
+class _ScanProgressPrinter:
+    """Throttled one-line scan progress/ETA reporter for stderr."""
+
+    def __init__(self, stream: Any, *, min_interval: float = 1.0) -> None:
+        self.stream = stream
+        self.min_interval = min_interval
+        self._last_emit: float | None = None
+
+    def __call__(self, progress: scanner.ScanProgress) -> None:
+        now = time.monotonic()
+        is_final = progress.status == "completed"
+        if (
+            not is_final
+            and self._last_emit is not None
+            and now - self._last_emit < self.min_interval
+        ):
+            return
+        self._last_emit = now
+        skipped = (
+            progress.skipped_protected
+            + progress.skipped_reparse
+            + progress.skipped_roots
+        )
+        eta = (
+            "unknown"
+            if progress.eta_seconds is None
+            else f"{progress.eta_seconds:.1f}s"
+        )
+        print(
+            f"scan progress: status={progress.status} files={progress.files_scanned} "
+            f"bytes={progress.bytes_scanned} skipped={skipped} "
+            f"errors={progress.errors} elapsed={progress.elapsed_seconds:.1f}s "
+            f"eta={eta}",
+            file=self.stream,
+        )
+
+
 def _infisical_hint() -> None:
     print(
         "hint: LLM commands require Infisical-injected environment variables; "
@@ -119,6 +157,23 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="*",
         default=None,
         help="explicit roots to scan (default: config scan.roots; empty refuses to run)",
+    )
+    scan_mode = scan.add_mutually_exclusive_group()
+    scan_mode.add_argument(
+        "--resume-run",
+        type=int,
+        default=None,
+        help="resume a specific interrupted scan run from its last checkpoint",
+    )
+    scan_mode.add_argument(
+        "--fresh",
+        action="store_true",
+        help="ignore interrupted checkpoints for these roots and start a new run",
+    )
+    scan.add_argument(
+        "--no-progress",
+        action="store_true",
+        help="disable progress/ETA lines on stderr",
     )
 
     subparsers.add_parser(
@@ -220,10 +275,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _run_scan(args: argparse.Namespace, config: dict[str, Any]) -> int:
+    progress = None if args.no_progress else _ScanProgressPrinter(sys.stderr)
     stats = scanner.scan_configured(
         args.config,
         roots=args.roots if args.roots else None,
         database_path=_resolve_db(args, config),
+        resume=not bool(args.fresh),
+        resume_run_id=args.resume_run,
+        progress_callback=progress,
     )
     _print(stats.as_dict())
     return 0

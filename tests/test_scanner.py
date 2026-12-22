@@ -6,10 +6,14 @@ drive, opens a secret file, or mutates a real user file.
 
 from __future__ import annotations
 
+import contextlib
+import gc
+import io
 import json
 import os
 import sqlite3
 import tempfile
+import tracemalloc
 import unittest
 from collections.abc import Callable
 from pathlib import Path
@@ -31,6 +35,28 @@ CONFIG_PATH = REPO_ROOT / "config" / "triage.config.json"
 FIXTURE_PARENT = REPO_ROOT / ".runtime" / "test-tmp"
 
 PROTECTED_NAMES = {".env", ".git", ".ssh", "AppData", "Windows", "known_hosts", "session.tmp"}
+
+
+class SimulatedInterruption(RuntimeError):
+    """Deterministic interruption raised from a scan progress callback."""
+
+
+def build_bulk_tree(
+    root: Path, *, directories: int = 8, files_per_directory: int = 15
+) -> list[Path]:
+    """Create a synthetic multi-directory tree with many small files."""
+
+    created: list[Path] = []
+    for index in range(directories):
+        folder = root / "bulk" / f"group-{index % 3}" / f"dir-{index:02d}"
+        folder.mkdir(parents=True, exist_ok=True)
+        for file_index in range(files_per_directory):
+            path = folder / f"file-{file_index:03d}.txt"
+            path.write_text(
+                f"synthetic bulk file {index}-{file_index}\n", encoding="utf-8", newline="\n"
+            )
+            created.append(path)
+    return created
 
 
 def resolver_for(volumes: dict[str, str]) -> Callable[[str], scanner.VolumeIdentity]:
@@ -151,7 +177,7 @@ class SchemaTests(DatabaseTestCase):
         ):
             self.assertIn(required, indexes)
 
-    def test_v1_database_upgrades_additively_to_v3(self) -> None:
+    def test_v1_database_upgrades_additively_to_v4(self) -> None:
         legacy_path = self.db_path.parent / "legacy-v1.sqlite3"
         legacy = sqlite3.connect(legacy_path)
         legacy.executescript(
@@ -274,8 +300,21 @@ class SchemaTests(DatabaseTestCase):
 
         upgraded = schema.connect_database(legacy_path)
         self.addCleanup(upgraded.close)
-        self.assertEqual(schema.schema_version(upgraded), 3)
+        self.assertEqual(schema.schema_version(upgraded), 4)
         schema.verify_schema(upgraded)
+        checkpoint_tables = {
+            row["name"]
+            for row in upgraded.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        for table in (
+            "scan_checkpoints",
+            "scan_queue",
+            "scan_seen_paths",
+            "scan_seen_inodes",
+        ):
+            self.assertIn(table, checkpoint_tables)
 
         file_columns = {
             row["name"] for row in upgraded.execute("PRAGMA table_info('files')")
@@ -344,13 +383,13 @@ class SchemaTests(DatabaseTestCase):
         self.assertEqual(legacy_file["content_generation"], 1)
 
         schema.initialize_schema(upgraded)
-        self.assertEqual(schema.schema_version(upgraded), 3)
+        self.assertEqual(schema.schema_version(upgraded), 4)
         preserved = upgraded.execute(
             "SELECT COUNT(*) FROM quarantine_actions WHERE batch_id = 'batch-v1'"
         ).fetchone()[0]
         self.assertEqual(preserved, 1)
 
-    def test_v2_database_upgrades_additively_to_v3(self) -> None:
+    def test_v2_database_upgrades_additively_to_v4(self) -> None:
         legacy_path = self.db_path.parent / "legacy-v2.sqlite3"
         legacy = sqlite3.connect(legacy_path)
         legacy.executescript(
@@ -495,7 +534,7 @@ class SchemaTests(DatabaseTestCase):
 
         upgraded = schema.connect_database(legacy_path)
         self.addCleanup(upgraded.close)
-        self.assertEqual(schema.schema_version(upgraded), 3)
+        self.assertEqual(schema.schema_version(upgraded), 4)
         schema.verify_schema(upgraded)
 
         file_row = upgraded.execute(
@@ -512,7 +551,7 @@ class SchemaTests(DatabaseTestCase):
         self.assertIsNone(decision["source_content_identity"])
 
         schema.initialize_schema(upgraded)
-        self.assertEqual(schema.schema_version(upgraded), 3)
+        self.assertEqual(schema.schema_version(upgraded), 4)
         self.assertEqual(
             upgraded.execute("SELECT COUNT(*) FROM files").fetchone()[0], 1
         )
@@ -969,6 +1008,336 @@ class IncrementalRescanTests(DatabaseTestCase):
                 self.assertTrue(Path(row["abs_path"]).is_relative_to(renamed))
 
 
+class CheckpointedScanTests(DatabaseTestCase):
+    def bulk_inventory(
+        self, root: Path, *, batch_size: int = 11
+    ) -> scanner.InventoryScanner:
+        return scanner.InventoryScanner(
+            self.connection,
+            volume_resolver=resolver_for({str(root): "FAKE-BULK"}),
+            checkpoint_batch_size=batch_size,
+        )
+
+    def checkpoint_counts(self, run_id: int) -> tuple[int, int, int]:
+        return tuple(
+            int(
+                self.rows(
+                    f"SELECT COUNT(*) AS n FROM {table} WHERE run_id = ?", (run_id,)
+                )[0]["n"]
+            )
+            for table in ("scan_queue", "scan_seen_paths", "scan_seen_inodes")
+        )  # type: ignore[return-value]
+
+    def test_large_tree_uses_bounded_checkpoints_and_rescan_is_unchanged(
+        self,
+    ) -> None:
+        root = Path(self._temp.name) / "bulk-drive"
+        files = build_bulk_tree(root, directories=8, files_per_directory=15)
+        events: list[scanner.ScanProgress] = []
+        seen_during_scan: list[int] = []
+
+        def on_progress(event: scanner.ScanProgress) -> None:
+            events.append(event)
+            if event.status == "running":
+                seen_during_scan.append(
+                    int(
+                        self.rows(
+                            "SELECT COUNT(*) AS n FROM scan_seen_paths WHERE run_id = ?",
+                            (event.run_id,),
+                        )[0]["n"]
+                    )
+                )
+
+        gc.collect()
+        tracemalloc.start()
+        try:
+            stats = self.bulk_inventory(root, batch_size=11).scan(
+                [root], progress_callback=on_progress
+            )
+        finally:
+            _current, peak = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+
+        self.assertEqual(stats.status, "completed")
+        self.assertEqual(stats.files_scanned, len(files))
+        self.assertEqual(stats.inserted, len(files))
+        self.assertEqual(stats.errors, 0)
+        self.assertEqual(self.rows("SELECT COUNT(*) AS n FROM files")[0]["n"], len(files))
+        self.assertEqual(
+            self.rows("SELECT COUNT(DISTINCT abs_path) AS n FROM files")[0]["n"],
+            len(files),
+        )
+        self.assertGreater(len(events), 2)
+        self.assertTrue(all(event.status == "running" for event in events[:-1]))
+        self.assertEqual(events[-1].status, "completed")
+        self.assertEqual(events[-1].eta_seconds, 0.0)
+        self.assertTrue(any(count > 0 for count in seen_during_scan))
+        # Structural memory check: state lives in SQLite checkpoints, not an
+        # unbounded in-memory set; the peak stays modest for the synthetic tree.
+        self.assertLess(peak, 32 * 1024 * 1024)
+        self.assertFalse(hasattr(self.bulk_inventory(root), "_seen_paths"))
+        self.assertEqual(self.checkpoint_counts(stats.run_id), (0, 0, 0))
+        checkpoint = self.rows(
+            "SELECT * FROM scan_checkpoints WHERE run_id = ?", (stats.run_id,)
+        )[0]
+        self.assertEqual(checkpoint["status"], "completed")
+        self.assertEqual(checkpoint["phase"], "completed")
+        self.assertEqual(checkpoint["pending_directories"], 0)
+
+        first_file = self.rows("SELECT file_id FROM files ORDER BY file_id LIMIT 1")[0]
+        self.connection.execute(
+            "UPDATE files SET partial_hash = 'deadbeef' WHERE file_id = ?",
+            (int(first_file["file_id"]),),
+        )
+        self.connection.commit()
+        before = {
+            row["abs_path"]: row["scan_run_id"]
+            for row in self.rows("SELECT abs_path, scan_run_id FROM files")
+        }
+
+        second = self.bulk_inventory(root, batch_size=11).scan([root])
+        self.assertGreater(second.run_id, stats.run_id)
+        self.assertEqual(second.status, "completed")
+        self.assertEqual(second.inserted, 0)
+        self.assertEqual(second.updated, 0)
+        self.assertEqual(second.unchanged, len(files))
+        self.assertEqual(second.missing_marked, 0)
+        self.assertEqual(second.errors, 0)
+        after = {
+            row["abs_path"]: row["scan_run_id"]
+            for row in self.rows("SELECT abs_path, scan_run_id FROM files")
+        }
+        self.assertEqual(after, before)
+        preserved = self.rows(
+            "SELECT partial_hash FROM files WHERE file_id = ?",
+            (int(first_file["file_id"]),),
+        )[0]
+        self.assertEqual(preserved["partial_hash"], "deadbeef")
+
+    def test_interrupted_scan_resumes_without_duplicates_or_premature_missing(
+        self,
+    ) -> None:
+        root = Path(self._temp.name) / "interrupt-drive"
+        files = build_bulk_tree(root, directories=8, files_per_directory=15)
+        baseline = self.bulk_inventory(root, batch_size=17).scan([root])
+        self.assertEqual(baseline.inserted, len(files))
+
+        deleted = files[len(files) // 2]
+        deleted.unlink()
+        calls = {"count": 0}
+
+        def interrupt(event: scanner.ScanProgress) -> None:
+            if event.status == "running" and event.files_scanned >= 10:
+                calls["count"] += 1
+                if calls["count"] == 1:
+                    raise SimulatedInterruption("simulated interruption")
+
+        with self.assertLogs(scanner.logger, level="ERROR"):
+            with self.assertRaises(SimulatedInterruption):
+                self.bulk_inventory(root, batch_size=5).scan(
+                    [root], progress_callback=interrupt
+                )
+
+        failed_run = self.rows(
+            "SELECT * FROM scan_runs ORDER BY run_id DESC LIMIT 1"
+        )[0]
+        failed_id = int(failed_run["run_id"])
+        self.assertGreater(failed_id, baseline.run_id)
+        self.assertEqual(failed_run["status"], "failed")
+        checkpoint = self.rows(
+            "SELECT * FROM scan_checkpoints WHERE run_id = ?", (failed_id,)
+        )[0]
+        self.assertEqual(checkpoint["status"], "failed")
+        self.assertNotEqual(checkpoint["phase"], "completed")
+        partial_seen = int(
+            self.rows(
+                "SELECT COUNT(*) AS n FROM scan_seen_paths WHERE run_id = ?",
+                (failed_id,),
+            )[0]["n"]
+        )
+        self.assertGreater(partial_seen, 0)
+        self.assertLess(partial_seen, len(files))
+        # Partial checkpoints must never reconcile missing rows early.
+        statuses = {
+            row["status"] for row in self.rows("SELECT DISTINCT status FROM files")
+        }
+        self.assertEqual(statuses, {"active"})
+        self.assertEqual(
+            self.rows("SELECT COUNT(*) AS n FROM files")[0]["n"], len(files)
+        )
+
+        resume_events: list[scanner.ScanProgress] = []
+        resumed = self.bulk_inventory(root, batch_size=5).scan(
+            [root], progress_callback=resume_events.append
+        )
+        self.assertEqual(resumed.run_id, failed_id)
+        self.assertTrue(resume_events[0].resumed)
+        self.assertGreater(resume_events[0].files_scanned, 0)
+        self.assertEqual(resumed.status, "completed")
+        self.assertEqual(resumed.inserted, 0)
+        self.assertEqual(resumed.updated, 0)
+        self.assertEqual(resumed.unchanged, len(files) - 1)
+        self.assertEqual(resumed.missing_marked, 1)
+        self.assertEqual(
+            self.rows("SELECT COUNT(*) AS n FROM files")[0]["n"], len(files)
+        )
+        self.assertEqual(
+            self.rows("SELECT COUNT(DISTINCT abs_path) AS n FROM files")[0]["n"],
+            len(files),
+        )
+        deleted_norm = os.path.normcase(os.path.abspath(deleted))
+        for row in self.rows("SELECT abs_path, status FROM files"):
+            expected = (
+                "missing"
+                if os.path.normcase(str(row["abs_path"])) == deleted_norm
+                else "active"
+            )
+            self.assertEqual(row["status"], expected)
+        checkpoint = self.rows(
+            "SELECT * FROM scan_checkpoints WHERE run_id = ?", (failed_id,)
+        )[0]
+        self.assertEqual(checkpoint["status"], "completed")
+        self.assertEqual(checkpoint["phase"], "completed")
+        self.assertEqual(self.checkpoint_counts(failed_id), (0, 0, 0))
+
+    def test_stale_running_checkpoint_resumes_after_power_loss_state(self) -> None:
+        root = Path(self._temp.name) / "power-loss-drive"
+        files = build_bulk_tree(root, directories=4, files_per_directory=8)
+
+        def interrupt(event: scanner.ScanProgress) -> None:
+            if event.status == "running" and event.files_scanned >= 4:
+                raise SimulatedInterruption("power-loss simulation")
+
+        with self.assertLogs(scanner.logger, level="ERROR"):
+            with self.assertRaises(SimulatedInterruption):
+                self.bulk_inventory(root, batch_size=3).scan(
+                    [root], progress_callback=interrupt
+                )
+        run_id = int(
+            self.rows("SELECT run_id FROM scan_runs ORDER BY run_id DESC LIMIT 1")[0][
+                "run_id"
+            ]
+        )
+        # Simulate a process kill: no failure handler ran, so the persistent
+        # checkpoint still says "running" with its last committed cursor.
+        with self.connection:
+            self.connection.execute(
+                "UPDATE scan_checkpoints SET status = 'running', finished_at = NULL "
+                "WHERE run_id = ?",
+                (run_id,),
+            )
+            self.connection.execute(
+                "UPDATE scan_runs SET status = 'running', finished_at = NULL "
+                "WHERE run_id = ?",
+                (run_id,),
+            )
+
+        resumed = self.bulk_inventory(root, batch_size=3).scan([root])
+        self.assertEqual(resumed.run_id, run_id)
+        self.assertEqual(resumed.status, "completed")
+        self.assertEqual(resumed.files_scanned, len(files))
+        self.assertEqual(self.rows("SELECT COUNT(*) AS n FROM files")[0]["n"], len(files))
+        self.assertEqual(resumed.missing_marked, 0)
+
+    def test_fresh_scan_supersedes_interrupted_checkpoint(self) -> None:
+        root = Path(self._temp.name) / "fresh-drive"
+        files = build_bulk_tree(root, directories=4, files_per_directory=8)
+
+        def interrupt(event: scanner.ScanProgress) -> None:
+            if event.status == "running" and event.files_scanned >= 4:
+                raise SimulatedInterruption("simulated interruption")
+
+        with self.assertLogs(scanner.logger, level="ERROR"):
+            with self.assertRaises(SimulatedInterruption):
+                self.bulk_inventory(root, batch_size=3).scan(
+                    [root], progress_callback=interrupt
+                )
+        old_run = int(
+            self.rows("SELECT run_id FROM scan_runs ORDER BY run_id DESC LIMIT 1")[0][
+                "run_id"
+            ]
+        )
+        fresh = self.bulk_inventory(root, batch_size=3).scan([root], resume=False)
+        self.assertGreater(fresh.run_id, old_run)
+        self.assertEqual(fresh.status, "completed")
+        self.assertEqual(fresh.files_scanned, len(files))
+        old_checkpoint = self.rows(
+            "SELECT * FROM scan_checkpoints WHERE run_id = ?", (old_run,)
+        )[0]
+        old_run_row = self.rows(
+            "SELECT * FROM scan_runs WHERE run_id = ?", (old_run,)
+        )[0]
+        self.assertEqual(old_checkpoint["status"], "aborted")
+        self.assertEqual(old_run_row["status"], "aborted")
+        self.assertEqual(self.checkpoint_counts(old_run), (0, 0, 0))
+        with self.assertRaises(ValueError):
+            self.bulk_inventory(root, batch_size=3).scan(
+                [root], resume_run_id=old_run
+            )
+        with self.assertRaises(ValueError):
+            self.bulk_inventory(root, batch_size=3).scan(
+                [root], resume_run_id=fresh.run_id
+            )
+
+    def test_cli_scan_emits_progress_and_eta_on_stderr(self) -> None:
+        import triage_cli as cli
+
+        root = Path(self._temp.name) / "cli-drive"
+        files = build_bulk_tree(root, directories=3, files_per_directory=6)
+        config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        config["scan"]["exclude_drive_letters"] = []
+        config_path = Path(self._temp.name) / "cli-config.json"
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        fake_volume = scanner.VolumeIdentity(
+            root=str(root), serial="FAKE-CLI", label="Mock CLI"
+        )
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with mock.patch.object(scanner, "resolve_volume", lambda _path: fake_volume):
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = cli.main(
+                    [
+                        "scan",
+                        "--config",
+                        str(config_path),
+                        "--db",
+                        str(self.db_path),
+                        "--roots",
+                        str(root),
+                    ]
+                )
+        self.assertEqual(code, 0, stderr.getvalue())
+        payload = json.loads(stdout.getvalue())
+        self.assertEqual(payload["status"], "completed")
+        self.assertEqual(payload["files_scanned"], len(files))
+        progress_output = stderr.getvalue()
+        self.assertIn("scan progress:", progress_output)
+        for token in ("files=", "bytes=", "skipped=", "errors=", "eta="):
+            self.assertIn(token, progress_output)
+
+        quiet_out = io.StringIO()
+        quiet_err = io.StringIO()
+        with mock.patch.object(scanner, "resolve_volume", lambda _path: fake_volume):
+            with contextlib.redirect_stdout(quiet_out), contextlib.redirect_stderr(
+                quiet_err
+            ):
+                quiet_code = cli.main(
+                    [
+                        "scan",
+                        "--no-progress",
+                        "--fresh",
+                        "--config",
+                        str(config_path),
+                        "--db",
+                        str(self.db_path),
+                        "--roots",
+                        str(root),
+                    ]
+                )
+        self.assertEqual(quiet_code, 0, quiet_err.getvalue())
+        self.assertEqual(quiet_err.getvalue(), "")
+
+
 class ContentIdentityTests(DatabaseTestCase):
     def bind_pending_decision(
         self,
@@ -1220,6 +1589,7 @@ class ConfigAndVolumeTests(DatabaseTestCase):
         self.assertIn("C", settings.exclude_drive_letters)
         self.assertTrue(settings.count_hardlinks_once)
         self.assertEqual(settings.database_path, ".runtime/triage.sqlite3")
+        self.assertEqual(settings.checkpoint_batch_size, 500)
 
     def test_configured_scan_refuses_to_guess_a_volume(self) -> None:
         with self.assertRaises(ValueError):

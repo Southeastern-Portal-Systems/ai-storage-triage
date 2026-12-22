@@ -17,7 +17,8 @@ fail-closed verdicts, request/token budgets, and resumable `llm_batches`, an ato
 `_QUARANTINE` executor with durable journals, verified cross-volume fallback, auditable
 `quarantine_actions`, one-command rollback, and an approval-gated purge, plus a
 loopback-only review console with an operator override queue and quarantine batch
-management. Optional Phase 7C scale and ergonomics work remains future work. Live-drive
+management and Phase 7C.1 bounded-memory resumable scan checkpointing. Optional Phase 7C
+scale and ergonomics work (7C.2, 7C.4) remains future work. Live-drive
 onboarding is documented in `docs/ACCEPTANCE.md` and is operator-run; automated tests
 never scan a live volume or call a live model endpoint.
 

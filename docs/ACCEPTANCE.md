@@ -169,8 +169,11 @@ not the only copy of anything.
    py triage_cli.py scan --roots "D:\Archive"
    ```
 
-   Confirm the summary shows the expected drive and file count. `C:` is excluded
-   by `scan.exclude_drive_letters`.
+   Progress/ETA lines (files, bytes, skipped, errors) are written to stderr; the final
+   JSON summary goes to stdout. Confirm the summary shows the expected drive and file
+   count. `C:` is excluded by `scan.exclude_drive_letters`. If a scan is interrupted, run
+   the same command again to resume from its last committed SQLite checkpoint (or pass
+   `--resume-run <id>` / `--fresh` to select or discard an interrupted run explicitly).
 
 2. **Analyze deterministically.** Dedupe and hard rules only:
 
