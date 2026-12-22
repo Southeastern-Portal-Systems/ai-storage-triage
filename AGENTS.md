@@ -18,9 +18,10 @@ fail-closed verdicts, request/token budgets, and resumable `llm_batches`, an ato
 `quarantine_actions`, one-command rollback, and an approval-gated purge, plus a
 loopback-only review console with an operator override queue and quarantine batch
 management, Phase 7C.1 bounded-memory resumable scan checkpointing (streaming per-directory
-chunks plus mounted-volume identity revalidation on resume), and Phase 7C.2 read-only
-grouped previews and content-binding all-or-nothing bulk pending overrides. Optional Phase
-7C adversarial regression-suite work (7C.4) remains future work. Live-drive
+chunks plus mounted-volume identity revalidation on resume), Phase 7C.2 read-only
+grouped previews and content-binding all-or-nothing bulk pending overrides, and Phase 7C.4
+the consolidated deterministic adversarial regression suite (`tests/test_adversarial.py`).
+Live-drive
 onboarding is documented in `docs/ACCEPTANCE.md` and is operator-run; automated tests
 never scan a live volume or call a live model endpoint.
 

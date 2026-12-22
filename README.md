@@ -7,10 +7,10 @@ OpenAI-compatible LLM for schema-validated verdicts, moves approved items into a
 loopback-only web review console with operator overrides and one-click restores.
 
 **Status:** Phase 6 complete, with mandatory Phase 7A/7B quarantine, guardrail, and pre-live
-safety hardening complete. Optional Phase 7C.1 bounded-memory resumable scan checkpointing
-and Phase 7C.2 grouped cleanup previews/bulk approval are complete; the consolidated
-adversarial regression suite (7C.4) remains future work. Live-drive onboarding is
-operator-run; automated tests never scan a real volume or call a live model endpoint.
+safety hardening complete. Phase 7C.1 bounded-memory resumable scan checkpointing, Phase
+7C.2 grouped cleanup previews/bulk approval, and the Phase 7C.4 consolidated adversarial
+regression suite are complete. Live-drive onboarding is operator-run; automated tests never
+scan a real volume or call a live model endpoint.
 
 Operator acceptance and live-drive onboarding: `docs/ACCEPTANCE.md`.
 
@@ -108,6 +108,7 @@ tests/test_dossier.py            rollup, redaction, and batching tests
 tests/test_llm.py                verdict schema, budget, retry, egress, and secret tests
 tests/test_executor.py           confidence, guardrail, journal, move, rollback, purge tests
 tests/test_server.py             loopback, XSS, override, rollback, and E2E fixture tests
+tests/test_adversarial.py        consolidated Phase 7 adversarial and crash-regression suite
 docs/ACCEPTANCE.md               console API, acceptance checklist, live-drive onboarding
 ```
 
@@ -252,13 +253,18 @@ API reference and the operator-run live-drive onboarding checklist live in
 
 ```powershell
 py -m unittest discover -s tests -q
+py -m unittest tests.test_adversarial -v
 py -m unittest tests.test_executor tests.test_server -q
 git diff --check
 ```
 
-The full synthetic suite is 292 tests and uses temporary trees, injected LLM transports,
+The full synthetic suite is 319 tests and uses temporary trees, injected LLM transports,
 and ephemeral loopback-only server bindings. It never scans a live volume or makes a live
-network request.
+network request. `tests/test_adversarial.py` is the dedicated Phase 7 hardening suite
+covering path/guardrail bypasses, dry-run and AI approval gates, crash/reconciliation
+states, hash/identity replacement, volume serial mismatches, redaction/egress controls,
+skipped-root reconciliation, safe read boundaries, scan resume, and stale preview/bulk
+selection bindings.
 
 ## Configuration
 
