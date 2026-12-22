@@ -7,16 +7,17 @@ approved items into a per-drive `_QUARANTINE\<batch_id>\` folder with a reversib
 journal, and provides a loopback-only web review console with operator overrides and
 one-click restores.
 
-**At a glance:** Python 3.11+ standard library only · 292 synthetic tests · local
+**At a glance:** Python 3.11+ standard library only · 319 synthetic tests · local
 loopback console · dry-run defaults · durable quarantine journal · MIT license
 
 **Status:** `v0.1.0` is the initial public release. `main` also includes Phase 7C.1
-bounded-memory resumable scan checkpointing and Phase 7C.2 read-only grouped cleanup
-previews with content-bound bulk approval. The core pipeline, quarantine executor,
-rollback/purge gates, and review console are complete with the mandatory safety-hardening
-work included. The consolidated adversarial regression suite remains planned; see
-`docs/LIMITATIONS.md` for scope and residual risks. Live-drive onboarding is operator-run;
-automated tests never scan a real volume or call a live model endpoint.
+bounded-memory resumable scan checkpointing, Phase 7C.2 read-only grouped cleanup
+previews with content-bound bulk approval, and the Phase 7C.4 consolidated deterministic
+adversarial regression suite. The core pipeline, quarantine executor, rollback/purge
+gates, and review console are complete with the mandatory safety-hardening work included;
+all planned Phase 7 slices are complete. See `docs/LIMITATIONS.md` for scope and residual
+risks. Live-drive onboarding is operator-run; automated tests never scan a real volume or
+call a live model endpoint.
 
 ![AI Storage Triage review console showing synthetic fixture data](docs/images/console.png)
 
@@ -58,6 +59,8 @@ used in tests, demos, or documentation.*
   library; frontend assets are local and CSP-restricted.
 - **Synthetic-only automated verification:** every test uses temporary trees, injected
   transports, and ephemeral loopback servers — never a live drive or live network call.
+  A dedicated consolidated adversarial suite exercises guardrail bypass, crash recovery,
+  identity replacement, redaction/egress, and stale-review boundaries.
 
 ## Verify in 60 seconds
 
@@ -69,7 +72,7 @@ py -m compileall -q .
 py -m unittest discover -s tests -q
 ```
 
-Expected tail: `Ran 292 tests in ...s` followed by `OK`. For the full operator checklist,
+Expected tail: `Ran 319 tests in ...s` followed by `OK`. For the full operator checklist,
 console API, live-drive onboarding, and rollback/purge procedure, see
 `docs/ACCEPTANCE.md`.
 
@@ -97,7 +100,7 @@ decisions, tradeoffs, and verification approach.
 
 - `docs/ENGINEERING.md` — architecture, threat model, design decisions, verification.
 - `docs/ACCEPTANCE.md` — operator checklist, console API, live-drive onboarding.
-- `docs/LIMITATIONS.md` — scope boundaries, known security notes, planned improvements.
+- `docs/LIMITATIONS.md` — scope boundaries and known security notes.
 - `SECURITY.md` — vulnerability reporting and safe testing expectations.
 - `CHANGELOG.md` — release history.
 
@@ -200,9 +203,10 @@ tests/test_dossier.py            rollup, redaction, and batching tests
 tests/test_llm.py                verdict schema, budget, retry, egress, and secret tests
 tests/test_executor.py           confidence, guardrail, journal, move, preview, rollback, purge tests
 tests/test_server.py             loopback, XSS, override, preview, bulk selection, rollback, and E2E tests
+tests/test_adversarial.py        consolidated Phase 7 adversarial and crash-regression suite
 docs/ENGINEERING.md              architecture, threat model, design decisions, verification
 docs/ACCEPTANCE.md               console API, acceptance checklist, live-drive onboarding
-docs/LIMITATIONS.md              scope boundaries, known security notes, planned improvements
+docs/LIMITATIONS.md              scope boundaries, known security notes
 docs/images/console.png          review console screenshot with synthetic fixture data
 SECURITY.md                      vulnerability reporting and safe testing guidance
 CHANGELOG.md                     release history
@@ -352,17 +356,21 @@ API reference and the operator-run live-drive onboarding checklist live in
 
 ```powershell
 py -m unittest discover -s tests -q
+py -m unittest tests.test_adversarial -v
 py -m unittest tests.test_executor tests.test_server -q
 git diff --check
 ```
 
-The full synthetic suite is 292 tests across guardrails, redaction, scanner/schema,
+The full synthetic suite is 319 tests across guardrails, redaction, scanner/schema,
 streaming checkpoint/resume, dedupe/rules, dossier batching, LLM schema/budgets/egress,
-executor journaling and previews, rollback, purge, bulk pending selection binding, and the
-loopback console. It uses temporary trees, injected LLM transports, and ephemeral
-loopback-only server bindings. It never scans a live volume or makes a live network
-request. See `docs/ENGINEERING.md` for the verification strategy and `docs/LIMITATIONS.md`
-for residual risks and scope boundaries.
+executor journaling and previews, rollback, purge, bulk pending selection binding, the
+loopback console, and a dedicated 27-test adversarial regression suite covering guardrail
+bypasses, crash/reconciliation states, identity/hash replacement, volume mismatches,
+redaction/egress controls, safe read boundaries, and stale preview/selection bindings. It
+uses temporary trees, injected LLM transports, and ephemeral loopback-only server
+bindings. It never scans a live volume or makes a live network request. See
+`docs/ENGINEERING.md` for the verification strategy and `docs/LIMITATIONS.md` for residual
+risks and scope boundaries.
 
 ## Configuration
 

@@ -2,7 +2,7 @@
 
 **Project:** AI Storage Hygiene & Semantic Triage Engine
 **Phase:** 6 — lightweight review console and live multi-drive acceptance (updated through
-Phase 7 hardening and Phase 7C scan/preview/approval slices)
+Phase 7 hardening and Phase 7C scan/preview/approval/adversarial slices)
 **Date:** 2026-12-22
 **Audience:** operator running the console locally
 
@@ -24,6 +24,7 @@ Phase 7 hardening and Phase 7C scan/preview/approval slices)
 | Filters by drive, category, confidence, verdict, search | query builder + `test_queue_filters_pagination_and_duplicate_comparison` |
 | One-command rollback from the console | batch and single-file rollback endpoints; preview by default, real restore requires `confirm` |
 | Full fixture workflow | `scan → dedupe → dossier → llm → execute → review override → rollback` in `test_end_to_end_fixture_workflow` with an in-process LLM transport |
+| Phase 7 adversarial regression suite | `tests/test_adversarial.py` covers guardrail bypasses, crash/failure injection, identity/hash replacement, volume mismatches, redaction/egress, safe reads, scan resume, and stale review bindings |
 | No live-drive scan, `.env` read, or destructive test | every test uses `.runtime/test-tmp` trees and temporary SQLite; no socket leaves loopback |
 
 **Automated tests never scan a live volume and never call a model endpoint.**
@@ -341,7 +342,7 @@ py -m unittest tests.test_server -v
 git diff --check
 ```
 
-Expected: the full discovery suite is green (292 tests at time of writing; the count may
+Expected: the full discovery suite is green (319 tests at time of writing; the count may
 grow). The suite covers the console contract, including:
 
 - loopback binding and rejection of `0.0.0.0` / `localhost` / LAN hosts;
@@ -366,7 +367,17 @@ Phase 7 hardening regressions additionally cover durable journal ordering, store
 and provenance validation, mounted-volume serial checks (including interrupted-scan
 resume refusal after a drive swap under the same root), adjacent identity revalidation,
 replacement-preserving purge, immutable confidence floors, ancestor-junction protection,
-bounded per-directory streaming checkpoints, and scanner log redaction.
+bounded per-directory streaming checkpoints, and scanner log redaction. The dedicated
+`tests/test_adversarial.py` suite consolidates those deterministic synthetic checks:
+malicious batch IDs/roots, source/destination/quarantine junctions, Windows short names,
+ADS/reserved/device path forms, dry-run zero writes, last-copy and offline guards, AI-only
+approval gates, crash/failure injection for move/rollback/purge, reconciliation conflicts,
+rollback/purge hash mismatches, writer locking, rescan identity invalidation, volume serial
+mismatches, verify-to-mutate replacement refusal, replacement-preserving purge, JSON/YAML/
+token redaction and secret paths, LLM egress/redirect/oversize/prompt-injection controls,
+skipped-root reconciliation, internal directory exclusions, safe scanner/dedupe/dossier
+reads, policy extras at all boundaries, scan resume/streaming, and stale preview/bulk
+selection bindings.
 
 `git diff --check` is expected to report only Git's normal LF→CRLF notices, if
 any; no whitespace errors.

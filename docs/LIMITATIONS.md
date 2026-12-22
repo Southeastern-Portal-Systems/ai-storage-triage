@@ -69,8 +69,6 @@ live run, and which improvements are intentionally left for later.
 
 ## Planned improvements
 
-Bounded-memory resumable scanning, grouped cleanup previews, and content-bound bulk pending
-approval shipped after `v0.1.0`. The remaining planned improvement is not a missing safety
-control:
-
-- A consolidated adversarial regression suite alongside the existing focused tests.
+Bounded-memory resumable scanning, grouped cleanup previews, content-bound bulk pending
+approval, and the consolidated Phase 7C.4 adversarial regression suite shipped after
+`v0.1.0`. No planned Phase 7 improvements remain.

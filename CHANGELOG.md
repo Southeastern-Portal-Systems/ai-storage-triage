@@ -17,6 +17,15 @@ All notable changes to this project are documented here.
   review console. `/api/queue` returns a `review_binding` per item, stale or missing
   selections return `409 stale_selection` before any write, and legacy ID-only payloads
   are refused.
+- Consolidated Phase 7C.4 adversarial regression suite (`tests/test_adversarial.py`) with
+  27 deterministic synthetic tests covering malicious batch IDs and quarantine roots,
+  ancestor junctions, Windows path forms, dry-run zero writes, last-copy/offline guards,
+  AI-only approval gates, crash/failure injection and reconciliation conflicts, hash and
+  identity replacement, writer locking, volume serial mismatches, replacement-preserving
+  purge, redaction/secret paths, LLM egress/redirect/oversize/prompt-injection controls,
+  skipped-root reconciliation, internal directory exclusions, safe scanner/dedupe/dossier
+  reads, policy extras at all boundaries, scan resume/streaming, and stale preview/bulk
+  selection bindings.
 
 ### Fixed
 
@@ -31,9 +40,9 @@ All notable changes to this project are documented here.
 
 ### Changed
 
-- Synthetic-only suite expanded to 292 tests with drive-swap resume refusal, streaming
-  checkpoint, stale-selection, and preview-binding regressions; README, engineering notes,
-  acceptance guide, and limitations updated.
+- Synthetic-only suite expanded to 319 tests with drive-swap resume refusal, streaming
+  checkpoint, stale-selection, preview-binding, and consolidated adversarial regressions;
+  README, engineering notes, acceptance guide, changelog, and limitations updated.
 
 ## [0.1.0] - 2026-12-22
 

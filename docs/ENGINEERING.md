@@ -161,8 +161,17 @@ The synthetic suite covers:
 - Loopback binding, Host/Origin/CSRF rules, CSP, text-only rendering, queue/filter math,
   operator overrides, content-bound bulk pending selections and stale-selection refusal,
   rollback previews/restores, and an end-to-end fixture workflow.
+- A dedicated consolidated adversarial regression suite (`tests/test_adversarial.py`)
+  covering malicious batch IDs and quarantine roots, ancestor junctions, Windows path
+  forms, dry-run zero writes, last-copy/offline guards, AI-only approval gates, crash and
+  failure injection across move/rollback/purge, reconciliation conflicts, hash and identity
+  replacement, writer locking, mounted-volume mismatches, replacement-preserving purge,
+  redaction and expanded secret paths, LLM egress/redirect/oversize/prompt-injection
+  controls, skipped-root reconciliation, internal directory exclusions, safe
+  scanner/dedupe/dossier reads, policy extras at all boundaries, scan resume/streaming, and
+  stale preview/bulk selection bindings.
 
 Each slice ends with focused tests, the full synthetic suite, `git diff --check`, and a
 review of unintended file changes. Major milestones receive an independent read-only
 review before publication or live operation. See `docs/LIMITATIONS.md` for residual risks
-and planned improvements.
+and scope boundaries.
