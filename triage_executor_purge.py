@@ -18,6 +18,7 @@ from triage_executor_journal import (
     _has_journal_conflict,
     _journal_conflict_index,
     _mark_journal_needs_operator,
+    _purge_file_inventory_scope,
     _reconcile_journal_entry,
     _reconcile_quarantine_journal_locked,
     _stored_action_hash,
@@ -311,6 +312,24 @@ def _purge_quarantine_locked(
             )
             continue
         expected_sha256 = stored_sha
+
+        inventory_scope, inventory_detail, _inventory_file_id = (
+            _purge_file_inventory_scope(connection, row)
+        )
+        if inventory_scope == "ambiguous":
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=original,
+                    quarantine_path=source,
+                    size_bytes=size,
+                    status="blocked",
+                    reason=guardrails.redact_text(
+                        f"{inventory_detail}; operator review required"
+                    ),
+                )
+            )
+            continue
 
         if not approved:
             items.append(

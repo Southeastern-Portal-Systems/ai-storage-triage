@@ -3145,6 +3145,314 @@ class ExecutorTestCase(unittest.TestCase):
         self.assertEqual(purged_row["phase"], "purged")
         self.assertIsNotNone(purged_row["completed_at"])
 
+    def test_purge_preserves_replacement_inventory_at_same_path(self) -> None:
+        payload = b"original quarantined payload"
+        replacement = b"replacement content after quarantine"
+        target = self.write("Archive/replacement-purge.iso", payload)
+        resolver = lambda path: scanner.VolumeIdentity(  # noqa: E731
+            root=str(self.drive), serial="FAKE-D", label="D_mock"
+        )
+        inventory = scanner.InventoryScanner(
+            self.connection, volume_resolver=resolver
+        )
+        first = inventory.scan([str(self.drive)])
+        self.assertEqual(first.errors, 0)
+        row = self.connection.execute(
+            "SELECT * FROM files WHERE abs_path = ?", (str(target),)
+        ).fetchone()
+        file_id = int(row["file_id"])
+        self.assertEqual(row["content_generation"], 1)
+        self.add_decision_for_file(file_id, confidence=0.95, source="operator")
+
+        moved = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-purge-replacement",
+            now=NOW,
+        )
+        self.assertEqual(moved.moved, 1)
+        source = Path(moved.items[0].quarantine_path)
+        aged = schema.to_utc_iso((NOW - timedelta(days=31)).timestamp())
+        self.connection.execute(
+            "UPDATE quarantine_actions SET moved_at = ? WHERE batch_id = ?",
+            (aged, "batch-purge-replacement"),
+        )
+        self.connection.commit()
+
+        target.write_bytes(replacement)
+        future = target.stat().st_mtime + 120
+        os.utime(target, (future, future))
+        second = inventory.scan([str(self.drive)])
+        self.assertEqual(second.updated, 1)
+        replacement_row = self.connection.execute(
+            "SELECT * FROM files WHERE file_id = ?", (file_id,)
+        ).fetchone()
+        self.assertEqual(replacement_row["status"], "active")
+        self.assertEqual(replacement_row["content_generation"], 2)
+        self.assertEqual(replacement_row["size_bytes"], len(replacement))
+        generation, snapshot = identity.decision_binding(replacement_row)
+        self.connection.execute(
+            "UPDATE triage_decisions SET verdict = 'review', confidence = 0.0, "
+            "reason = 'replacement decision state', decision_source = 'operator', "
+            "status = 'pending', source_content_generation = ?, "
+            "source_content_identity = ?, updated_at = ? WHERE file_id = ?",
+            (generation, snapshot, schema.utc_now_iso(), file_id),
+        )
+        self.connection.commit()
+        file_before = dict(replacement_row)
+        decision_before = dict(self.decision(file_id))
+
+        purged = executor.purge_quarantine(
+            self.connection,
+            batch_id="batch-purge-replacement",
+            older_than_days=30,
+            confirm=True,
+            dry_run=False,
+            now=NOW,
+        )
+        self.assertEqual(purged.purged, 1)
+        self.assertFalse(source.exists())
+        action = self.actions("batch-purge-replacement")[0]
+        self.assertEqual(action["status"], "purged")
+        self.assertIsNotNone(action["purged_at"])
+        purge_row = [
+            item
+            for item in self.journals("batch-purge-replacement")
+            if item["operation"] == "purge"
+        ][0]
+        self.assertEqual(purge_row["phase"], "purged")
+        self.assertIsNotNone(purge_row["completed_at"])
+        self.assertTrue(target.exists())
+        self.assertEqual(target.read_bytes(), replacement)
+        file_after = dict(
+            self.connection.execute(
+                "SELECT * FROM files WHERE file_id = ?", (file_id,)
+            ).fetchone()
+        )
+        self.assertEqual(file_after, file_before)
+        self.assertEqual(file_after["status"], "active")
+        self.assertEqual(dict(self.decision(file_id)), decision_before)
+
+    def test_interrupted_purge_reconcile_preserves_replacement_inventory(
+        self,
+    ) -> None:
+        payload = b"original interrupted payload"
+        replacement = b"replacement interrupted content"
+        target = self.write("Archive/interrupted-replacement.iso", payload)
+        resolver = lambda path: scanner.VolumeIdentity(  # noqa: E731
+            root=str(self.drive), serial="FAKE-D", label="D_mock"
+        )
+        inventory = scanner.InventoryScanner(
+            self.connection, volume_resolver=resolver
+        )
+        first = inventory.scan([str(self.drive)])
+        self.assertEqual(first.errors, 0)
+        row = self.connection.execute(
+            "SELECT * FROM files WHERE abs_path = ?", (str(target),)
+        ).fetchone()
+        file_id = int(row["file_id"])
+        self.add_decision_for_file(file_id, confidence=0.95, source="operator")
+        moved = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-interrupted-replacement",
+            now=NOW,
+        )
+        self.assertEqual(moved.moved, 1)
+        source = Path(moved.items[0].quarantine_path)
+        aged = schema.to_utc_iso((NOW - timedelta(days=31)).timestamp())
+        self.connection.execute(
+            "UPDATE quarantine_actions SET moved_at = ? WHERE batch_id = ?",
+            (aged, "batch-interrupted-replacement"),
+        )
+        self.connection.commit()
+
+        target.write_bytes(replacement)
+        future = target.stat().st_mtime + 120
+        os.utime(target, (future, future))
+        second = inventory.scan([str(self.drive)])
+        self.assertEqual(second.updated, 1)
+        replacement_row = self.connection.execute(
+            "SELECT * FROM files WHERE file_id = ?", (file_id,)
+        ).fetchone()
+        self.assertEqual(replacement_row["status"], "active")
+        self.assertEqual(replacement_row["content_generation"], 2)
+        generation, snapshot = identity.decision_binding(replacement_row)
+        self.connection.execute(
+            "UPDATE triage_decisions SET verdict = 'keep', confidence = 1.0, "
+            "reason = 'replacement review state', decision_source = 'operator', "
+            "status = 'pending', source_content_generation = ?, "
+            "source_content_identity = ?, updated_at = ? WHERE file_id = ?",
+            (generation, snapshot, schema.utc_now_iso(), file_id),
+        )
+        self.connection.commit()
+        file_before = dict(replacement_row)
+        decision_before = dict(self.decision(file_id))
+
+        with mock.patch.object(
+            executor, "_finalize_purge_audit", side_effect=CrashInjected("before finalize")
+        ):
+            with self.assertRaises(CrashInjected):
+                executor.purge_quarantine(
+                    self.connection,
+                    batch_id="batch-interrupted-replacement",
+                    older_than_days=30,
+                    confirm=True,
+                    dry_run=False,
+                    now=NOW,
+                )
+        self.assertFalse(source.exists())
+        self.assertEqual(
+            self.actions("batch-interrupted-replacement")[0]["status"],
+            "quarantined",
+        )
+        purge_row = [
+            item
+            for item in self.journals("batch-interrupted-replacement")
+            if item["operation"] == "purge"
+        ][0]
+        self.assertEqual(purge_row["phase"], "purge_prepared")
+
+        reconciled = executor.reconcile_quarantine_journal(self.connection, now=NOW)
+        self.assertEqual(len(reconciled.items), 1)
+        self.assertEqual(reconciled.items[0].phase, "purged")
+        action = self.actions("batch-interrupted-replacement")[0]
+        self.assertEqual(action["status"], "purged")
+        self.assertIsNotNone(action["purged_at"])
+        purge_row = [
+            item
+            for item in self.journals("batch-interrupted-replacement")
+            if item["operation"] == "purge"
+        ][0]
+        self.assertEqual(purge_row["phase"], "purged")
+        self.assertIsNotNone(purge_row["completed_at"])
+        file_after = dict(
+            self.connection.execute(
+                "SELECT * FROM files WHERE file_id = ?", (file_id,)
+            ).fetchone()
+        )
+        self.assertEqual(file_after, file_before)
+        self.assertEqual(file_after["status"], "active")
+        self.assertEqual(dict(self.decision(file_id)), decision_before)
+
+    def test_ambiguous_purge_inventory_binding_blocks_and_needs_operator(
+        self,
+    ) -> None:
+        path = self.write("Archive/ambiguous-purge.iso", b"ambiguous payload")
+        file_id = self.add_decision(path)
+        moved = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-ambiguous-purge",
+            now=NOW,
+        )
+        self.assertEqual(moved.moved, 1)
+        source = Path(moved.items[0].quarantine_path)
+        aged = schema.to_utc_iso((NOW - timedelta(days=31)).timestamp())
+        self.connection.execute(
+            "UPDATE quarantine_actions SET moved_at = ? WHERE batch_id = ?",
+            (aged, "batch-ambiguous-purge"),
+        )
+        self.connection.execute(
+            "UPDATE triage_decisions SET source_content_identity = NULL "
+            "WHERE file_id = ?",
+            (file_id,),
+        )
+        self.connection.commit()
+
+        blocked = executor.purge_quarantine(
+            self.connection,
+            batch_id="batch-ambiguous-purge",
+            older_than_days=30,
+            confirm=True,
+            dry_run=False,
+            now=NOW,
+        )
+        self.assertEqual(blocked.blocked, 1)
+        self.assertEqual(blocked.purged, 0)
+        self.assertIn("operator review required", blocked.items[0].reason)
+        self.assertTrue(source.exists())
+        self.assertEqual(
+            self.actions("batch-ambiguous-purge")[0]["status"], "quarantined"
+        )
+        self.assertEqual(self.file_status(file_id), "quarantined")
+        self.assertEqual(
+            [
+                item
+                for item in self.journals("batch-ambiguous-purge")
+                if item["operation"] == "purge"
+            ],
+            [],
+        )
+
+        original_delete = executor._delete_file
+
+        def delete_then_corrupt(target: str, **kwargs: object) -> None:
+            original_delete(target, **kwargs)
+            self.connection.execute(
+                "UPDATE triage_decisions SET source_content_identity = NULL "
+                "WHERE file_id = ?",
+                (file_id,),
+            )
+            self.connection.commit()
+            raise CrashInjected("before finalize")
+
+        # Restore a valid binding first so the pre-delete gate passes, then
+        # corrupt the linked binding between delete and finalization.
+        generation, snapshot = identity.decision_binding(
+            self.connection.execute(
+                "SELECT * FROM files WHERE file_id = ?", (file_id,)
+            ).fetchone()
+        )
+        self.connection.execute(
+            "UPDATE triage_decisions SET source_content_generation = ?, "
+            "source_content_identity = ? WHERE file_id = ?",
+            (generation, snapshot, file_id),
+        )
+        self.connection.commit()
+        with mock.patch.object(
+            executor, "_delete_file", side_effect=delete_then_corrupt
+        ):
+            with self.assertRaises(CrashInjected):
+                executor.purge_quarantine(
+                    self.connection,
+                    batch_id="batch-ambiguous-purge",
+                    older_than_days=30,
+                    confirm=True,
+                    dry_run=False,
+                    now=NOW,
+                )
+        self.assertFalse(source.exists())
+        purge_row = [
+            item
+            for item in self.journals("batch-ambiguous-purge")
+            if item["operation"] == "purge"
+        ][0]
+        self.assertEqual(purge_row["phase"], "purge_prepared")
+
+        reconciled = executor.reconcile_quarantine_journal(self.connection, now=NOW)
+        self.assertEqual(len(reconciled.items), 1)
+        self.assertEqual(reconciled.items[0].phase, "needs_operator")
+        self.assertEqual(
+            reconciled.items[0].conflict_state, "inventory_identity_ambiguous"
+        )
+        purge_row = [
+            item
+            for item in self.journals("batch-ambiguous-purge")
+            if item["operation"] == "purge"
+        ][0]
+        self.assertEqual(purge_row["phase"], "needs_operator")
+        self.assertEqual(
+            purge_row["conflict_state"], "inventory_identity_ambiguous"
+        )
+        self.assertEqual(
+            self.actions("batch-ambiguous-purge")[0]["status"], "quarantined"
+        )
+        self.assertEqual(self.file_status(file_id), "quarantined")
+
     def test_mutating_operations_reconcile_journal_before_work(self) -> None:
         first = self.write("Archive/startup-first.bin", b"first payload")
         self.add_decision(first)
