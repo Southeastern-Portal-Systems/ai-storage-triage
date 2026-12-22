@@ -42,6 +42,7 @@ from typing import Any
 
 import triage_guardrails as guardrails
 import triage_identity as content_identity
+import triage_scanner as scanner
 import triage_schema as schema
 
 import triage_executor_fs as _fs
@@ -103,6 +104,7 @@ from triage_executor_paths import (
     _is_within,
     _normalized_drive_identity,
     _relative_to_root,
+    _validate_mounted_volume_identity,
     _validate_relative_path,
     _validated_action_provenance,
     _validated_provenance,
@@ -137,6 +139,10 @@ def _volume_root(path: str | os.PathLike[str]) -> Path:
 
 def _drive_available(path: str | os.PathLike[str]) -> bool:
     return _paths._drive_available(path)
+
+
+def _resolve_volume(path: str | os.PathLike[str]) -> scanner.VolumeIdentity:
+    return scanner.resolve_volume(path)
 
 
 def _same_device(first: str, second: str) -> bool:
@@ -638,6 +644,31 @@ def _execute_quarantine_locked(
                     size_bytes=size,
                     status="blocked" if state == "offline" else state,
                     reason=reason,
+                )
+            )
+            continue
+
+        mount_root = (
+            explicit_root if explicit_root is not None else _volume_root(original)
+        )
+        mount_reason = _validate_mounted_volume_identity(
+            (
+                str(mount_root),
+                original,
+                str(mount_root / QUARANTINE_FOLDER_NAME),
+            ),
+            row["drive_serial"],
+            label="quarantine source",
+        )
+        if mount_reason:
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=original,
+                    quarantine_path="",
+                    size_bytes=size,
+                    status="blocked",
+                    reason=guardrails.redact_text(mount_reason),
                 )
             )
             continue

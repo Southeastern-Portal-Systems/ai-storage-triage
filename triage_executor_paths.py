@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import sqlite3
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -194,6 +195,62 @@ def _normalized_drive_identity(value: Any) -> str | None:
     if not isinstance(value, str) or not value.strip():
         raise ValueError("stored drive identity is invalid")
     return value.strip().casefold()
+
+
+def _validate_mounted_volume_identity(
+    paths: Iterable[str | os.PathLike[str] | None],
+    stored_serial: Any,
+    *,
+    label: str = "quarantine action",
+    resolver: Any = None,
+) -> str:
+    """Verify the currently mounted serial matches the stored drive identity.
+
+    The resolver is backed by the same OS volume reader used during scanning,
+    but is patchable on the executor facade so tests never touch a real volume.
+    Missing, invalid, unreadable, or mismatched serials fail closed.
+    """
+
+    try:
+        stored = _normalized_drive_identity(stored_serial)
+    except ValueError:
+        return f"{label} stored drive identity is invalid; volume is unverified"
+    if stored is None:
+        return f"{label} has no stored drive serial; volume is unverified"
+
+    resolve = resolver or executor_facade()._resolve_volume
+    checked: set[str] = set()
+    for raw_path in paths:
+        if raw_path is None:
+            continue
+        try:
+            absolute = _absolute(raw_path)
+        except (TypeError, ValueError):
+            return f"{label} path cannot be resolved for volume verification"
+        key = os.path.normcase(absolute)
+        if key in checked:
+            continue
+        checked.add(key)
+        try:
+            current = getattr(resolve(absolute), "serial", None)
+        except Exception:  # noqa: BLE001 - unreadable volume identity fails closed
+            return (
+                f"{label} mounted volume serial is unavailable or unknown; "
+                "refusing mutation"
+            )
+        if not isinstance(current, str) or not current.strip():
+            return (
+                f"{label} mounted volume serial is unavailable or unknown; "
+                "refusing mutation"
+            )
+        if current.strip().casefold() != stored:
+            return (
+                f"{label} mounted volume serial differs from stored drive "
+                "identity; refusing mutation"
+            )
+    if not checked:
+        return f"{label} has no path to verify against the mounted volume serial"
+    return ""
 
 def _validated_action_provenance(
     connection: sqlite3.Connection,

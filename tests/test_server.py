@@ -83,8 +83,29 @@ class ServerTestCase(unittest.TestCase):
         self.run_id = insert_scan_run(self.connection)
         self.server: server.TriageHTTPServer | None = None
         self.base = ""
+        self._volume_patch = mock.patch.object(
+            executor,
+            "_resolve_volume",
+            side_effect=self.resolve_synthetic_volume,
+        )
+        self._volume_patch.start()
+        self.addCleanup(self._volume_patch.stop)
 
     # -- fixture helpers --------------------------------------------------
+
+    def resolve_synthetic_volume(self, path: Path | str) -> scanner.VolumeIdentity:
+        text = os.fspath(path)
+        upper = text.upper()
+        for letter in ("C", "D", "E"):
+            if f"{letter}_MOCK" in upper:
+                return scanner.VolumeIdentity(
+                    root=str(path),
+                    serial=f"FAKE-{letter}",
+                    label=f"{letter}_mock",
+                )
+        return scanner.VolumeIdentity(
+            root=str(path), serial="FAKE-D", label="D_mock"
+        )
 
     def add_file(
         self,
@@ -96,11 +117,15 @@ class ServerTestCase(unittest.TestCase):
         status: str = "active",
         mtime_utc: str | None = None,
         filename: str | None = None,
+        drive_serial: object = _AUTO,
     ) -> tuple[int, Path]:
         path = self.drive / parent / name
         path.parent.mkdir(parents=True, exist_ok=True)
         if content is not None:
             path.write_bytes(content)
+        resolved_serial = (
+            "FAKE-D" if drive_serial is _AUTO else drive_serial
+        )
         file_id = insert_file_row(
             self.connection,
             path,
@@ -109,6 +134,7 @@ class ServerTestCase(unittest.TestCase):
             status=status,
             mtime_utc=mtime_utc,
             filename=filename,
+            drive_serial=resolved_serial,  # type: ignore[arg-type]
         )
         return file_id, path
 

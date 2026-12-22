@@ -28,7 +28,11 @@ from triage_executor_models import (
     _require_bool,
     executor_facade,
 )
-from triage_executor_paths import _validated_action_provenance, validate_batch_id
+from triage_executor_paths import (
+    _validate_mounted_volume_identity,
+    _validated_action_provenance,
+    validate_batch_id,
+)
 
 def purge_quarantine(
     connection: sqlite3.Connection,
@@ -149,6 +153,23 @@ def _purge_quarantine_locked(
         qroot = validated["quarantine_root"]
         original = validated["original"]
         source = validated["quarantine"]
+        mount_reason = _validate_mounted_volume_identity(
+            (structure_root, original, source, qroot),
+            validated.get("drive_serial"),
+            label="purge action",
+        )
+        if mount_reason:
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=original,
+                    quarantine_path=source,
+                    size_bytes=size,
+                    status="blocked",
+                    reason=guardrails.redact_text(mount_reason),
+                )
+            )
+            continue
         if _has_journal_conflict(
             conflict_index,
             action_id=action_id,

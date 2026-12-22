@@ -24,6 +24,7 @@ from triage_executor_models import (
 from triage_executor_paths import (
     _normalized_drive_identity,
     _relative_to_root,
+    _validate_mounted_volume_identity,
     _validated_provenance,
 )
 
@@ -892,6 +893,25 @@ def _reconcile_journal_entry(
             row,
             conflict_state="invalid_journal",
             detail=f"journal path metadata failed validation: {error}",
+            now_iso=now_iso,
+        )
+
+    mount_reason = _validate_mounted_volume_identity(
+        (
+            validated["drive_root"],
+            validated["original"],
+            validated["quarantine"],
+            validated["quarantine_root"],
+        ),
+        validated.get("drive_serial"),
+        label="journal entry",
+    )
+    if mount_reason:
+        return _mark_journal_needs_operator(
+            connection,
+            row,
+            conflict_state="volume_identity_unverified",
+            detail=mount_reason,
             now_iso=now_iso,
         )
 

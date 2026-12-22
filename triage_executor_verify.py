@@ -32,6 +32,7 @@ from triage_executor_paths import (
     _is_within,
     _normalized_drive_identity,
     _relative_to_root,
+    _validate_mounted_volume_identity,
     _validate_relative_path,
     _validated_action_provenance,
     validate_batch_id,
@@ -118,6 +119,28 @@ def _verify_quarantine_hashes_locked(
         structure_root = validated["drive_root"]
         source = validated["quarantine"]
         original = validated["original"]
+        mount_reason = _validate_mounted_volume_identity(
+            (
+                structure_root,
+                original,
+                source,
+                validated["quarantine_root"],
+            ),
+            validated.get("drive_serial"),
+            label="quarantine action",
+        )
+        if mount_reason:
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=original,
+                    quarantine_path=source,
+                    size_bytes=size,
+                    status="blocked",
+                    reason=guardrails.redact_text(mount_reason),
+                )
+            )
+            continue
         if _has_journal_conflict(
             conflict_index,
             action_id=action_id,
@@ -511,6 +534,28 @@ def _verify_quarantine_provenance_locked(
 
         source = validated["quarantine"]
         original = validated["original"]
+        mount_reason = _validate_mounted_volume_identity(
+            (
+                validated["drive_root"],
+                original,
+                source,
+                validated["quarantine_root"],
+            ),
+            validated.get("drive_serial"),
+            label="quarantine action",
+        )
+        if mount_reason:
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=original,
+                    quarantine_path=source,
+                    size_bytes=size,
+                    status="blocked",
+                    reason=guardrails.redact_text(mount_reason),
+                )
+            )
+            continue
         source_result = guardrails.check_guarded_path(
             source,
             anchor=validated["drive_root"],

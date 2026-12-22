@@ -60,8 +60,29 @@ class ExecutorTestCase(unittest.TestCase):
         self.connection = schema.connect_database(self.db_path)
         self.addCleanup(self.connection.close)
         self.run_id = insert_scan_run(self.connection)
+        self._volume_patch = mock.patch.object(
+            executor,
+            "_resolve_volume",
+            side_effect=self.resolve_synthetic_volume,
+        )
+        self._volume_patch.start()
+        self.addCleanup(self._volume_patch.stop)
 
     # -- fixture helpers -------------------------------------------------
+
+    def resolve_synthetic_volume(self, path: Path | str) -> scanner.VolumeIdentity:
+        text = os.fspath(path)
+        upper = text.upper()
+        for letter in ("C", "D", "E"):
+            if f"{letter}_MOCK" in upper:
+                return scanner.VolumeIdentity(
+                    root=str(path),
+                    serial=f"FAKE-{letter}",
+                    label=f"{letter}_mock",
+                )
+        return scanner.VolumeIdentity(
+            root=str(path), serial="FAKE-D", label="D_mock"
+        )
 
     def write(self, relative: str, payload: bytes) -> Path:
         path = self.drive / relative
@@ -134,7 +155,7 @@ class ExecutorTestCase(unittest.TestCase):
         category: str = "stale_installer_or_download",
         target_type: str | None = "file",
         bind: bool = True,
-        drive_serial: str | None = None,
+        drive_serial: object = _AUTO,
     ) -> int:
         resolved_inode = inode_id
         if resolved_inode is None and not absolute:
@@ -144,6 +165,11 @@ class ExecutorTestCase(unittest.TestCase):
                 pass
             else:
                 resolved_inode = identity.inode_identifier(info)
+        resolved_serial = (
+            "FAKE-D"
+            if drive_serial is _AUTO
+            else drive_serial
+        )
         file_id = insert_file_row(
             self.connection,
             str(path) if absolute else path,
@@ -153,7 +179,7 @@ class ExecutorTestCase(unittest.TestCase):
             mtime_utc=mtime_utc,
             inode_id=resolved_inode,
             nlink=nlink,
-            drive_serial=drive_serial,
+            drive_serial=resolved_serial,  # type: ignore[arg-type]
         )
         return self.add_decision_for_file(
             file_id,
@@ -455,7 +481,7 @@ class ExecutorTestCase(unittest.TestCase):
             "UPDATE files SET abs_path = ? WHERE file_id = ?",
             (str(path) + ":stream", ads_id),
         )
-        trailing_id = self.add_decision(path, absolute=True)
+        trailing_id = self.add_decision(path, absolute=True, drive_serial=None)
         trailing_path = os.path.join(
             str(self.drive), "Archive", "trailing.", "victim.txt"
         )
@@ -3430,6 +3456,392 @@ class ExecutorTestCase(unittest.TestCase):
         self.assertEqual(self.file_status(file_id), "quarantined")
         self.assertEqual(self.decision(file_id)["status"], "applied")
 
+    def test_mounted_volume_serial_mismatch_blocks_move_without_mutation(self) -> None:
+        path = self.write("Archive/mount-mismatch.bin", b"mounted payload")
+        file_id = self.add_decision(path)
+        wrong = scanner.VolumeIdentity(
+            root=str(self.drive), serial="OTHER-D", label="Wrong_mock"
+        )
+        with mock.patch.object(executor, "_resolve_volume", return_value=wrong):
+            dry = executor.execute_quarantine(
+                self.connection,
+                dry_run=True,
+                drive_root=self.drive,
+                batch_id="batch-mount-dry",
+                now=NOW,
+            )
+            self.assertEqual(dry.blocked, 1)
+            self.assertEqual(dry.planned, 0)
+            self.assertIn("mounted volume serial differs", dry.items[0].reason)
+            applied = executor.execute_quarantine(
+                self.connection,
+                dry_run=False,
+                drive_root=self.drive,
+                batch_id="batch-mount-apply",
+                now=NOW,
+            )
+        self.assertEqual(applied.blocked, 1)
+        self.assertEqual(applied.moved, 0)
+        self.assertIn("mounted volume serial differs", applied.items[0].reason)
+        self.assertTrue(path.exists())
+        self.assertEqual(path.read_bytes(), b"mounted payload")
+        self.assertEqual(self.actions(), [])
+        self.assertEqual(self.journals(), [])
+        self.assertEqual(self.file_status(file_id), "active")
+        decision = self.decision(file_id)
+        self.assertEqual(decision["verdict"], "quarantine")
+        self.assertEqual(decision["status"], "pending")
+        self.assertFalse((self.drive / "_QUARANTINE").exists())
+
+    def test_mounted_volume_serial_mismatch_blocks_rollback_and_purge(self) -> None:
+        payload = b"rollback and purge mounted payload"
+        original = self.write("Archive/mount-rollback.bin", payload)
+        file_id = self.add_decision(original)
+        moved = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-mount-restore",
+            now=NOW,
+        )
+        self.assertEqual(moved.moved, 1)
+        source = Path(moved.items[0].quarantine_path)
+        aged = schema.to_utc_iso((NOW - timedelta(days=31)).timestamp())
+        self.connection.execute(
+            "UPDATE quarantine_actions SET moved_at = ? WHERE batch_id = ?",
+            (aged, "batch-mount-restore"),
+        )
+        self.connection.commit()
+        wrong = scanner.VolumeIdentity(
+            root=str(self.drive), serial="OTHER-D", label="Wrong_mock"
+        )
+        with mock.patch.object(executor, "_resolve_volume", return_value=wrong):
+            rollback = executor.rollback_batch(
+                self.connection,
+                "batch-mount-restore",
+                dry_run=False,
+                now=NOW,
+            )
+            path_rollback = executor.rollback_path(
+                self.connection,
+                original,
+                dry_run=False,
+                now=NOW,
+            )
+            purge_preview = executor.purge_quarantine(
+                self.connection,
+                batch_id="batch-mount-restore",
+                older_than_days=30,
+                confirm=True,
+                dry_run=True,
+                now=NOW,
+            )
+            purge = executor.purge_quarantine(
+                self.connection,
+                batch_id="batch-mount-restore",
+                older_than_days=30,
+                confirm=True,
+                dry_run=False,
+                now=NOW,
+            )
+        for result in (rollback, path_rollback, purge_preview, purge):
+            self.assertEqual(result.blocked, 1)
+            self.assertEqual(result.restored, 0)
+            self.assertEqual(result.purged, 0)
+            self.assertIn("mounted volume serial differs", result.items[0].reason)
+        self.assertTrue(source.exists())
+        self.assertEqual(source.read_bytes(), payload)
+        self.assertFalse(original.exists())
+        action = self.actions("batch-mount-restore")[0]
+        self.assertEqual(action["status"], "quarantined")
+        self.assertEqual(self.file_status(file_id), "quarantined")
+        self.assertEqual(self.decision(file_id)["status"], "applied")
+        self.assertEqual(
+            [
+                row
+                for row in self.journals()
+                if row["operation"] in ("rollback", "purge")
+            ],
+            [],
+        )
+
+    def test_unavailable_unreadable_and_missing_volume_serials_fail_closed(self) -> None:
+        path = self.write("Archive/mount-unavailable.bin", b"unavailable payload")
+        file_id = self.add_decision(path)
+        unknown = scanner.VolumeIdentity(
+            root=str(self.drive), serial=None, label=None
+        )
+        with mock.patch.object(executor, "_resolve_volume", return_value=unknown):
+            unknown_result = executor.execute_quarantine(
+                self.connection,
+                dry_run=False,
+                drive_root=self.drive,
+                batch_id="batch-mount-unknown",
+                now=NOW,
+            )
+        self.assertEqual(unknown_result.blocked, 1)
+        self.assertEqual(unknown_result.moved, 0)
+        self.assertIn(
+            "mounted volume serial is unavailable or unknown",
+            unknown_result.items[0].reason,
+        )
+        with mock.patch.object(
+            executor, "_resolve_volume", side_effect=OSError("simulated unreadable")
+        ):
+            unreadable = executor.execute_quarantine(
+                self.connection,
+                dry_run=True,
+                drive_root=self.drive,
+                batch_id="batch-mount-unreadable",
+                now=NOW,
+            )
+        self.assertEqual(unreadable.blocked, 1)
+        self.assertIn(
+            "mounted volume serial is unavailable or unknown",
+            unreadable.items[0].reason,
+        )
+        self.assertTrue(path.exists())
+        self.assertEqual(self.actions(), [])
+        self.assertEqual(self.journals(), [])
+        self.assertEqual(self.decision(file_id)["status"], "pending")
+        with self.connection:
+            self.connection.execute(
+                "UPDATE triage_decisions SET verdict = 'keep' WHERE file_id = ?",
+                (file_id,),
+            )
+
+        unbound_path = self.write("Archive/mount-unbound.bin", b"unbound payload")
+        unbound_id = self.add_decision(unbound_path, drive_serial=None)
+        unbound = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-mount-unbound",
+            now=NOW,
+        )
+        self.assertEqual(unbound.blocked, 1)
+        self.assertEqual(unbound.moved, 0)
+        self.assertIn("has no stored drive serial", unbound.items[0].reason)
+        self.assertTrue(unbound_path.exists())
+        self.assertEqual(self.decision(unbound_id)["status"], "pending")
+
+        source = (
+            self.drive
+            / "_QUARANTINE"
+            / "batch-mount-missing"
+            / "Archive"
+            / "missing-serial.bin"
+        )
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(b"missing serial action")
+        aged = schema.to_utc_iso((NOW - timedelta(days=31)).timestamp())
+        self.add_action(
+            batch_id="batch-mount-missing",
+            original_path=str(self.drive / "Archive" / "missing-serial.bin"),
+            quarantine_path=str(source),
+            size_bytes=len(b"missing serial action"),
+            moved_at=aged,
+            sha256=self.digest(b"missing serial action"),
+            drive_serial=None,
+        )
+        rollback = executor.rollback_batch(
+            self.connection, "batch-mount-missing", dry_run=False, now=NOW
+        )
+        purge = executor.purge_quarantine(
+            self.connection,
+            batch_id="batch-mount-missing",
+            older_than_days=30,
+            confirm=True,
+            dry_run=False,
+            now=NOW,
+        )
+        self.assertEqual(rollback.blocked, 1)
+        self.assertEqual(purge.blocked, 1)
+        self.assertIn("has no stored drive serial", rollback.items[0].reason)
+        self.assertIn("has no stored drive serial", purge.items[0].reason)
+        self.assertTrue(source.exists())
+
+    def test_mounted_volume_serial_match_is_case_insensitive(self) -> None:
+        path = self.write("Archive/mount-case.bin", b"case payload")
+        file_id = self.add_decision(path)
+        matching = scanner.VolumeIdentity(
+            root=str(self.drive), serial="fake-d", label="D_mock"
+        )
+        with mock.patch.object(executor, "_resolve_volume", return_value=matching):
+            result = executor.execute_quarantine(
+                self.connection,
+                dry_run=False,
+                drive_root=self.drive,
+                batch_id="batch-mount-case",
+                now=NOW,
+            )
+        self.assertEqual(result.moved, 1)
+        self.assertEqual(result.blocked, 0)
+        self.assertFalse(path.exists())
+        self.assertEqual(self.file_status(file_id), "quarantined")
+
+    def test_volume_replacement_between_analysis_and_execution_refuses(self) -> None:
+        target = self.write("Archive/volume-swap.bin", b"analyzed content")
+        initial = lambda _path: scanner.VolumeIdentity(  # noqa: E731
+            root=str(self.drive), serial="FAKE-D", label="D_mock"
+        )
+        inventory = scanner.InventoryScanner(
+            self.connection, volume_resolver=initial
+        )
+        stats = inventory.scan([str(self.drive)])
+        self.assertEqual(stats.errors, 0)
+        row = self.connection.execute(
+            "SELECT file_id FROM files WHERE abs_path = ?", (str(target),)
+        ).fetchone()
+        self.assertIsNotNone(row)
+        file_id = int(row["file_id"])
+        self.add_decision_for_file(file_id, confidence=0.95, source="operator")
+        swapped = lambda _path: scanner.VolumeIdentity(  # noqa: E731
+            root=str(self.drive), serial="OTHER-D", label="Wrong_mock"
+        )
+        with mock.patch.object(executor, "_resolve_volume", side_effect=swapped):
+            result = executor.execute_quarantine(
+                self.connection,
+                dry_run=False,
+                drive_root=self.drive,
+                batch_id="batch-volume-swap",
+                now=NOW,
+            )
+        self.assertEqual(result.blocked, 1)
+        self.assertEqual(result.moved, 0)
+        self.assertIn("mounted volume serial differs", result.items[0].reason)
+        self.assertTrue(target.exists())
+        self.assertEqual(target.read_bytes(), b"analyzed content")
+        self.assertEqual(self.actions(), [])
+        self.assertEqual(self.journals(), [])
+        self.assertEqual(self.file_status(file_id), "active")
+        decision = self.decision(file_id)
+        self.assertEqual(decision["status"], "pending")
+        self.assertEqual(decision["verdict"], "quarantine")
+
+    def test_legacy_verify_and_upgrade_refuse_mounted_serial_mismatch(self) -> None:
+        payload = b"legacy root mount payload"
+        original = self.drive / "Archive" / "legacy-mount.bin"
+        source = (
+            self.drive
+            / "_QUARANTINE"
+            / "batch-legacy-mount"
+            / "Archive"
+            / "legacy-mount.bin"
+        )
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(payload)
+        root_action = self.add_action(
+            batch_id="batch-legacy-mount",
+            original_path=str(original),
+            quarantine_path=str(source),
+            size_bytes=len(payload),
+            sha256=self.digest(payload),
+            drive_root=None,
+            drive_serial="FAKE-D",
+            quarantine_root=None,
+            batch_rel_path=None,
+        )
+        root_row = lambda: self.connection.execute(  # noqa: E731
+            "SELECT * FROM quarantine_actions WHERE action_id = ?", (root_action,)
+        ).fetchone()
+        wrong = scanner.VolumeIdentity(
+            root=str(self.drive), serial="OTHER-D", label="Wrong_mock"
+        )
+        with mock.patch.object(executor, "_resolve_volume", return_value=wrong):
+            root_preview = executor.verify_quarantine_provenance(
+                self.connection,
+                batch_id="batch-legacy-mount",
+                drive_root=self.drive,
+                dry_run=True,
+            )
+            root_apply = executor.verify_quarantine_provenance(
+                self.connection,
+                batch_id="batch-legacy-mount",
+                drive_root=self.drive,
+                dry_run=False,
+            )
+        for result in (root_preview, root_apply):
+            self.assertEqual(result.blocked, 1)
+            self.assertEqual(result.planned, 0)
+            self.assertEqual(result.verified, 0)
+            self.assertIn("mounted volume serial differs", result.items[0].reason)
+        self.assertIsNone(root_row()["drive_root"])
+        self.assertTrue(source.exists())
+
+        hash_payload = b"legacy hash mount payload"
+        hash_source = (
+            self.drive
+            / "_QUARANTINE"
+            / "batch-legacy-hash-mount"
+            / "Archive"
+            / "legacy-hash-mount.bin"
+        )
+        hash_source.parent.mkdir(parents=True, exist_ok=True)
+        hash_source.write_bytes(hash_payload)
+        hash_action = self.add_action(
+            batch_id="batch-legacy-hash-mount",
+            original_path=str(self.drive / "Archive" / "legacy-hash-mount.bin"),
+            quarantine_path=str(hash_source),
+            size_bytes=len(hash_payload),
+            sha256=None,
+        )
+        hash_row = lambda: self.connection.execute(  # noqa: E731
+            "SELECT sha256 FROM quarantine_actions WHERE action_id = ?", (hash_action,)
+        ).fetchone()
+        with mock.patch.object(executor, "_resolve_volume", return_value=wrong):
+            hash_preview = executor.verify_quarantine_hashes(
+                self.connection,
+                batch_id="batch-legacy-hash-mount",
+                dry_run=True,
+            )
+            hash_apply = executor.verify_quarantine_hashes(
+                self.connection,
+                batch_id="batch-legacy-hash-mount",
+                dry_run=False,
+            )
+        for result in (hash_preview, hash_apply):
+            self.assertEqual(result.blocked, 1)
+            self.assertEqual(result.planned, 0)
+            self.assertEqual(result.verified, 0)
+            self.assertIn("mounted volume serial differs", result.items[0].reason)
+        self.assertIsNone(hash_row()["sha256"])
+        self.assertTrue(hash_source.exists())
+
+    def test_reconciliation_marks_mounted_serial_mismatch_needs_operator(self) -> None:
+        path = self.write("Archive/reconcile-mount.bin", b"reconcile payload")
+        file_id = self.add_decision(path)
+        with mock.patch.object(
+            executor, "_atomic_move", side_effect=CrashInjected("before move")
+        ):
+            with self.assertRaises(CrashInjected):
+                executor.execute_quarantine(
+                    self.connection,
+                    dry_run=False,
+                    drive_root=self.drive,
+                    batch_id="batch-reconcile-mount",
+                    now=NOW,
+                )
+        wrong = scanner.VolumeIdentity(
+            root=str(self.drive), serial="OTHER-D", label="Wrong_mock"
+        )
+        with mock.patch.object(executor, "_resolve_volume", return_value=wrong):
+            reconciled = executor.reconcile_quarantine_journal(
+                self.connection, now=NOW
+            )
+        self.assertEqual(len(reconciled.items), 1)
+        self.assertEqual(reconciled.items[0].phase, "needs_operator")
+        self.assertEqual(
+            reconciled.items[0].conflict_state, "volume_identity_unverified"
+        )
+        self.assertIn("mounted volume serial differs", reconciled.items[0].reason)
+        self.assertTrue(path.exists())
+        self.assertEqual(self.actions(), [])
+        self.assertEqual(self.decision(file_id)["status"], "pending")
+        journal = self.journals("batch-reconcile-mount")[0]
+        self.assertEqual(journal["phase"], "needs_operator")
+        self.assertEqual(journal["conflict_state"], "volume_identity_unverified")
+
     def test_legacy_missing_root_provenance_requires_locked_upgrade(self) -> None:
         payload = b"legacy root rollback payload"
         original = self.drive / "Archive" / "legacy-root.bin"
@@ -3451,7 +3863,7 @@ class ExecutorTestCase(unittest.TestCase):
             moved_at=aged,
             sha256=self.digest(payload),
             drive_root=None,
-            drive_serial=None,
+            drive_serial="FAKE-D",
             quarantine_root=None,
             batch_rel_path=None,
         )
@@ -3461,7 +3873,7 @@ class ExecutorTestCase(unittest.TestCase):
         self.assertIsNone(row()["drive_root"])
         self.assertIsNone(row()["quarantine_root"])
         self.assertIsNone(row()["batch_rel_path"])
-        self.assertIsNone(row()["drive_serial"])
+        self.assertEqual(row()["drive_serial"], "FAKE-D")
 
         rollback_preview = executor.rollback_batch(
             self.connection, "batch-legacy-root", now=NOW
@@ -3572,7 +3984,7 @@ class ExecutorTestCase(unittest.TestCase):
             moved_at=aged,
             sha256=self.digest(purge_payload),
             drive_root=None,
-            drive_serial=None,
+            drive_serial="FAKE-D",
             quarantine_root=None,
             batch_rel_path=None,
         )
@@ -3620,7 +4032,7 @@ class ExecutorTestCase(unittest.TestCase):
             size_bytes=len(payload),
             sha256=self.digest(payload),
             drive_root=None,
-            drive_serial=None,
+            drive_serial="FAKE-D",
             quarantine_root=None,
             batch_rel_path=None,
         )
@@ -3703,7 +4115,7 @@ class ExecutorTestCase(unittest.TestCase):
             size_bytes=3,
             sha256=self.digest(b"abc"),
             drive_root=None,
-            drive_serial=None,
+            drive_serial="FAKE-D",
             quarantine_root=None,
             batch_rel_path=None,
         )
@@ -4431,6 +4843,7 @@ class ExecutorDecompositionTests(unittest.TestCase):
             "_atomic_move",
             "_delete_file",
             "_drive_available",
+            "_resolve_volume",
             "_same_device",
             "_sha256",
             "_volume_root",
