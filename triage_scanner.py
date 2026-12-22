@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any
 
 import triage_guardrails as guardrails
+import triage_identity as content_identity
 from triage_schema import connect_database, to_utc_iso, utc_now_iso
 
 logger = logging.getLogger(__name__)
@@ -307,7 +308,8 @@ _COMPARED_COLUMNS = (
 
 _EXISTING_COLUMNS = (
     "file_id, drive_serial, drive_label, rel_path, abs_path, parent_dir, filename, "
-    "ext, size_bytes, mtime_utc, ctime_utc, inode_id, nlink, status"
+    "ext, size_bytes, mtime_utc, ctime_utc, inode_id, nlink, status, "
+    "content_generation"
 )
 
 
@@ -701,8 +703,8 @@ class InventoryScanner:
             "INSERT INTO files ("
             "drive_serial, drive_label, rel_path, abs_path, parent_dir, filename, "
             "ext, size_bytes, mtime_utc, ctime_utc, inode_id, nlink, is_reparse, "
-            "partial_hash, full_hash, scan_run_id, status"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, ?, 'active')",
+            "partial_hash, full_hash, scan_run_id, status, content_generation"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, ?, 'active', 1)",
             (
                 record.drive_serial,
                 record.drive_label,
@@ -724,7 +726,11 @@ class InventoryScanner:
         self, existing: sqlite3.Row, record: _FileRecord, run_id: int
     ) -> None:
         # Hashes are invalidated only when size or mtime changed; Phase 2 re-hashes
-        # those files.  Unchanged files are never written at all.
+        # those files.  Unchanged files are never written at all.  Any scan-detected
+        # change bumps the durable content generation and returns pending decisions
+        # for the prior content to review.
+        old_generation = int(existing["content_generation"] or 0)
+        new_generation = max(1, old_generation + 1)
         self.connection.execute(
             "UPDATE files SET "
             "drive_serial = ?, drive_label = ?, rel_path = ?, abs_path = ?, "
@@ -734,7 +740,8 @@ class InventoryScanner:
             "THEN NULL ELSE partial_hash END, "
             "full_hash = CASE WHEN size_bytes != ? OR mtime_utc != ? "
             "THEN NULL ELSE full_hash END, "
-            "scan_run_id = ?, status = 'active' "
+            "scan_run_id = ?, status = 'active', "
+            "content_generation = COALESCE(content_generation, 0) + 1 "
             "WHERE file_id = ?",
             (
                 record.drive_serial,
@@ -757,6 +764,12 @@ class InventoryScanner:
                 existing["file_id"],
             ),
         )
+        content_identity.invalidate_stale_decisions(
+            self.connection,
+            int(existing["file_id"]),
+            new_generation,
+            now_iso=utc_now_iso(),
+        )
 
     def _mark_missing(
         self, roots: tuple[str, ...], seen_paths: set[str], stats: ScanStats
@@ -764,10 +777,14 @@ class InventoryScanner:
         root_norms = [os.path.normcase(os.path.abspath(root)) for root in roots]
         seen_norms = {os.path.normcase(path) for path in seen_paths}
         rows = self.connection.execute(
-            "SELECT file_id, abs_path FROM files WHERE status = 'active'"
+            "SELECT file_id, abs_path, content_generation "
+            "FROM files WHERE status = 'active'"
         ).fetchall()
         missing = [
-            (row["file_id"],)
+            (
+                int(row["file_id"]),
+                max(1, int(row["content_generation"] or 0) + 1),
+            )
             for row in rows
             if os.path.normcase(row["abs_path"]) not in seen_norms
             and any(
@@ -777,8 +794,19 @@ class InventoryScanner:
         ]
         if missing:
             self.connection.executemany(
-                "UPDATE files SET status = 'missing' WHERE file_id = ?", missing
+                "UPDATE files SET status = 'missing', "
+                "content_generation = COALESCE(content_generation, 0) + 1 "
+                "WHERE file_id = ?",
+                [(file_id,) for file_id, _generation in missing],
             )
+            now_iso = utc_now_iso()
+            for file_id, generation in missing:
+                content_identity.invalidate_stale_decisions(
+                    self.connection,
+                    file_id,
+                    generation,
+                    now_iso=now_iso,
+                )
         stats.missing_marked = len(missing)
 
 

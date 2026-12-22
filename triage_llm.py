@@ -47,6 +47,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import triage_dossier as dossier
 import triage_guardrails as guardrails
+import triage_identity as content_identity
 import triage_schema as schema
 
 logger = logging.getLogger(__name__)
@@ -1070,12 +1071,22 @@ def persist_verdicts(
             "FROM triage_decisions"
         ).fetchall()
     }
-    file_names = {
-        int(row["file_id"]): str(row["filename"] or row["abs_path"] or "")
-        for row in connection.execute(
-            "SELECT file_id, filename, abs_path FROM files"
-        ).fetchall()
-    }
+    file_identity_rows: dict[int, sqlite3.Row] = {}
+
+    def load_file_row(file_id: int) -> sqlite3.Row | None:
+        cached = file_identity_rows.get(int(file_id))
+        if cached is not None:
+            return cached
+        row = connection.execute(
+            "SELECT file_id, drive_serial, rel_path, abs_path, filename, size_bytes, "
+            "mtime_utc, ctime_utc, inode_id, nlink, full_hash, content_generation "
+            "FROM files WHERE file_id = ?",
+            (int(file_id),),
+        ).fetchone()
+        if row is not None:
+            file_identity_rows[int(file_id)] = row
+        return row
+
     folder_members: dict[str, tuple[int, ...]] | None = None
     stats = PersistStats()
 
@@ -1136,11 +1147,17 @@ def persist_verdicts(
                 reason = (reason[: MAX_REASON_CHARS - len(suffix)] + suffix)
                 stats.downgraded += 1
             elif effective_verdict == "quarantine":
+                first_file = load_file_row(int(file_ids[0]))
+                first_name = (
+                    str(first_file["filename"] or first_file["abs_path"] or "")
+                    if first_file is not None
+                    else ""
+                )
                 approval_reason = guardrails.ai_quarantine_requires_operator_approval(
                     decision_source="llm",
                     target_type=target_type,
                     category=verdict.category,
-                    filename=file_names.get(file_ids[0], ""),
+                    filename=first_name,
                 )
                 if approval_reason is not None:
                     effective_verdict = "review"
@@ -1167,11 +1184,19 @@ def persist_verdicts(
                     if group_id is None and row["group_id"] is not None:
                         group_id = int(row["group_id"])
 
+                file_row = load_file_row(int(file_id))
+                if file_row is None:
+                    stats.skipped += 1
+                    continue
+                source_generation, source_identity = content_identity.decision_binding(
+                    file_row
+                )
                 connection.execute(
                     "INSERT INTO triage_decisions ("
                     "file_id, group_id, verdict, confidence, category, reason, "
-                    "decision_source, status, created_at, updated_at, target_type"
-                    ") VALUES (?, ?, ?, ?, ?, ?, 'llm', 'pending', ?, ?, ?) "
+                    "decision_source, status, created_at, updated_at, target_type, "
+                    "source_content_generation, source_content_identity"
+                    ") VALUES (?, ?, ?, ?, ?, ?, 'llm', 'pending', ?, ?, ?, ?, ?) "
                     "ON CONFLICT(file_id) DO UPDATE SET "
                     "group_id = COALESCE(excluded.group_id, triage_decisions.group_id), "
                     "verdict = excluded.verdict, "
@@ -1181,7 +1206,9 @@ def persist_verdicts(
                     "decision_source = 'llm', "
                     "status = 'pending', "
                     "updated_at = excluded.updated_at, "
-                    "target_type = excluded.target_type",
+                    "target_type = excluded.target_type, "
+                    "source_content_generation = excluded.source_content_generation, "
+                    "source_content_identity = excluded.source_content_identity",
                     (
                         file_id,
                         group_id,
@@ -1192,6 +1219,8 @@ def persist_verdicts(
                         now_iso,
                         now_iso,
                         target_type,
+                        source_generation,
+                        source_identity,
                     ),
                 )
                 stats.written += 1

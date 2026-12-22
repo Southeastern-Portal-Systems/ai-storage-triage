@@ -24,6 +24,7 @@ import triage_dedupe as dedupe
 import triage_dossier as dossier
 import triage_executor as executor
 import triage_guardrails as guardrails
+import triage_identity as identity
 import triage_llm as llm
 import triage_rules as rules
 import triage_scanner as scanner
@@ -565,12 +566,28 @@ class ServerTestCase(unittest.TestCase):
         self.assertIn("operator verified", decision["reason"])
 
         row = self.connection.execute(
-            "SELECT verdict, confidence, decision_source, status FROM triage_decisions "
-            "WHERE decision_id = ?",
+            "SELECT d.verdict, d.confidence, d.decision_source, d.status, "
+            "       d.source_content_generation, d.source_content_identity, "
+            "       f.content_generation, f.drive_serial, f.rel_path, "
+            "       f.size_bytes, f.mtime_utc, f.inode_id, f.full_hash "
+            "FROM triage_decisions d JOIN files f ON f.file_id = d.file_id "
+            "WHERE d.decision_id = ?",
             (decision_id,),
         ).fetchone()
         self.assertEqual(row["verdict"], "quarantine")
         self.assertEqual(row["decision_source"], "operator")
+        self.assertEqual(row["source_content_generation"], 1)
+        self.assertEqual(row["source_content_generation"], row["content_generation"])
+        snapshot = identity.parse_content_identity(row["source_content_identity"])
+        self.assertIsNotNone(snapshot)
+        assert snapshot is not None
+        self.assertEqual(snapshot["drive_serial"], row["drive_serial"])
+        self.assertEqual(snapshot["rel_path"], row["rel_path"])
+        self.assertEqual(snapshot["size_bytes"], row["size_bytes"])
+        self.assertEqual(snapshot["mtime_utc"], row["mtime_utc"])
+        self.assertEqual(snapshot["inode_id"], row["inode_id"])
+        self.assertEqual(snapshot["full_hash"], row["full_hash"])
+        self.assertEqual(snapshot["content_generation"], 1)
 
         rules_file = self.root / "operator_rules.jsonl"
         self.assertTrue(rules_file.is_file())
@@ -638,6 +655,34 @@ class ServerTestCase(unittest.TestCase):
         ).fetchall()
         self.assertEqual(len(actions), 2)
         self.assertTrue(all(row["decision_source"] == "operator" for row in actions))
+
+    def test_override_refreshes_content_identity_binding(self) -> None:
+        file_id, _path = self.add_file("refresh-binding.txt", content=b"refreshed")
+        decision_id = self.add_decision(file_id, verdict="review", confidence=0.2)
+        self.connection.execute(
+            "UPDATE files SET content_generation = 4 WHERE file_id = ?", (file_id,)
+        )
+        self.connection.commit()
+        self.start_server()
+
+        status, _headers, payload = self.json_call(
+            "POST",
+            f"/api/decisions/{decision_id}/override",
+            {"verdict": "quarantine", "reason": "approved after later scan"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["decision"]["verdict"], "quarantine")
+        row = self.connection.execute(
+            "SELECT source_content_generation, source_content_identity "
+            "FROM triage_decisions WHERE decision_id = ?",
+            (decision_id,),
+        ).fetchone()
+        self.assertEqual(row["source_content_generation"], 4)
+        snapshot = identity.parse_content_identity(row["source_content_identity"])
+        self.assertIsNotNone(snapshot)
+        assert snapshot is not None
+        self.assertEqual(snapshot["content_generation"], 4)
+        self.assertEqual(snapshot["rel_path"], str(_path))
 
     def test_override_rejects_protected_paths_and_applied_rows(self) -> None:
         protected_id = self.add_file_row(r"C:\Windows\win.ini")

@@ -14,6 +14,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import triage_dedupe as dedupe
+import triage_identity as identity
 import triage_rules as rules
 import triage_scanner as scanner
 import triage_schema as schema
@@ -367,6 +368,35 @@ class DecisionSafetyTests(PhaseTwoRulesTestCase):
                 for row in self.rows("SELECT * FROM triage_decisions")
             }
             self.assertEqual(first, second)
+
+    def test_rule_decisions_record_content_identity_binding(self) -> None:
+        with synthetic_drives() as fixtures:
+            self.scan_fixtures(fixtures)
+            dedupe.Deduplicator(self.connection).run()
+            rules.apply_rules(
+                self.connection, settings=self.fixture_settings(fixtures)
+            )
+
+            backup = fixtures.duplicate_files[2]
+            decision = self.decision_for(backup)
+            self.assertIsNotNone(decision)
+            file_row = self.connection.execute(
+                "SELECT * FROM files WHERE file_id = ?", (decision["file_id"],)
+            ).fetchone()
+            self.assertEqual(file_row["content_generation"], 1)
+            self.assertEqual(decision["source_content_generation"], 1)
+            snapshot = identity.parse_content_identity(
+                decision["source_content_identity"]
+            )
+            self.assertIsNotNone(snapshot)
+            assert snapshot is not None
+            self.assertEqual(snapshot["drive_serial"], file_row["drive_serial"])
+            self.assertEqual(snapshot["rel_path"], file_row["rel_path"])
+            self.assertEqual(snapshot["size_bytes"], file_row["size_bytes"])
+            self.assertEqual(snapshot["mtime_utc"], file_row["mtime_utc"])
+            self.assertEqual(snapshot["inode_id"], file_row["inode_id"])
+            self.assertEqual(snapshot["full_hash"], file_row["full_hash"])
+            self.assertEqual(snapshot["content_generation"], 1)
 
 
 class RankingHelperTests(unittest.TestCase):

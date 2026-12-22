@@ -17,6 +17,7 @@ from unittest import mock
 
 import triage_dossier as dossier
 import triage_guardrails as guardrails
+import triage_identity as identity
 import triage_llm as llm
 import triage_schema as schema
 from tests.helpers import insert_file_row, insert_scan_run, utc_days_ago
@@ -984,6 +985,30 @@ class LlmTestCase(unittest.TestCase):
         self.assertEqual(row["decision_source"], "operator")
         self.assertEqual(row["verdict"], "keep")
         self.assertEqual(row["reason"], "operator pinned")
+
+    def test_persisted_llm_decision_records_content_identity_binding(self) -> None:
+        first = self.add_file("binding.txt")
+        transport = RecordedTransport(
+            [chat_response(verdicts=[verdict(f"file:{first}")])]
+        )
+        result = self.run_batches([self.batch(0, [first])], transport)
+
+        self.assertEqual(result.decisions_written, 1)
+        decision = self.decisions()[first]
+        file_row = self.connection.execute(
+            "SELECT * FROM files WHERE file_id = ?", (first,)
+        ).fetchone()
+        self.assertEqual(file_row["content_generation"], 1)
+        self.assertEqual(decision["source_content_generation"], 1)
+        snapshot = identity.parse_content_identity(decision["source_content_identity"])
+        self.assertIsNotNone(snapshot)
+        assert snapshot is not None
+        self.assertEqual(snapshot["drive_serial"], file_row["drive_serial"])
+        self.assertEqual(snapshot["rel_path"], file_row["rel_path"])
+        self.assertEqual(snapshot["size_bytes"], file_row["size_bytes"])
+        self.assertEqual(snapshot["mtime_utc"], file_row["mtime_utc"])
+        self.assertEqual(snapshot["full_hash"], file_row["full_hash"])
+        self.assertEqual(snapshot["content_generation"], 1)
 
     # -- folder and duplicate-group targets ------------------------------
 

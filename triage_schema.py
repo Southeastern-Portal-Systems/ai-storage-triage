@@ -9,9 +9,13 @@ resume without re-sending completed work.  Phase 5 adds ``quarantine_actions``, 
 reversible audit trail for every file moved into ``_QUARANTINE``.  Phase 7A.6 adds
 an additive v2 migration: nullable action SHA-256 and independent quarantine-root
 provenance columns, nullable decision target provenance, and the durable
-``quarantine_journal`` table.  Hash columns are deliberately left ``NULL`` until
-computed: per the project contract, ``NULL`` means "not computed or unknown", while
-``0`` means a verified zero-byte value.
+``quarantine_journal`` table.  Phase 7A.14 adds an additive v3 migration: a
+monotonic ``files.content_generation`` bumped on every scan-detected change and a
+nullable decision binding snapshot (``source_content_generation`` and
+``source_content_identity``); legacy decisions keep ``NULL`` bindings and remain
+fail-closed.  Hash columns are deliberately left ``NULL`` until computed: per the
+project contract, ``NULL`` means "not computed or unknown", while ``0`` means a
+verified zero-byte value.
 
 The connection helper enables WAL journaling and foreign-key enforcement on every
 connection.  DDL is additive and idempotent so the module can be called from tests,
@@ -29,7 +33,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import BinaryIO
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 MEMORY_DATABASE = ":memory:"
 
 FILE_STATUSES: tuple[str, ...] = ("active", "quarantined", "restored", "missing")
@@ -86,7 +90,9 @@ CREATE TABLE IF NOT EXISTS files (
     full_hash    TEXT,
     scan_run_id  INTEGER NOT NULL REFERENCES scan_runs(run_id) ON DELETE RESTRICT,
     status       TEXT    NOT NULL DEFAULT 'active'
-        CHECK (status IN ('active', 'quarantined', 'restored', 'missing'))
+        CHECK (status IN ('active', 'quarantined', 'restored', 'missing')),
+    content_generation INTEGER NOT NULL DEFAULT 1
+        CHECK (content_generation >= 1)
 );
 
 CREATE INDEX IF NOT EXISTS idx_files_size_bytes   ON files(size_bytes);
@@ -136,7 +142,10 @@ CREATE TABLE IF NOT EXISTS triage_decisions (
         CHECK (status IN ('pending', 'applied', 'blocked_by_guardrail', 'dismissed')),
     created_at      TEXT    NOT NULL,
     updated_at      TEXT    NOT NULL,
-    target_type     TEXT
+    target_type     TEXT,
+    source_content_generation INTEGER
+        CHECK (source_content_generation IS NULL OR source_content_generation >= 1),
+    source_content_identity   TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_triage_decisions_verdict
@@ -283,6 +292,25 @@ _V2_ADDED_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
     ),
 }
 
+# Additive v2 -> v3 migration for durable content identity (Phase 7A.14).
+# Existing rows keep generation 1; legacy decisions stay NULL (fail-closed).
+_V3_ADDED_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
+    "files": (
+        (
+            "content_generation",
+            "INTEGER NOT NULL DEFAULT 1 CHECK (content_generation >= 1)",
+        ),
+    ),
+    "triage_decisions": (
+        (
+            "source_content_generation",
+            "INTEGER CHECK (source_content_generation IS NULL "
+            "OR source_content_generation >= 1)",
+        ),
+        ("source_content_identity", "TEXT"),
+    ),
+}
+
 
 class SchemaError(RuntimeError):
     """Raised when the on-disk database does not match the expected schema."""
@@ -358,13 +386,14 @@ def _table_columns(connection: sqlite3.Connection, table: str) -> set[str]:
 def _migrate_schema(connection: sqlite3.Connection) -> None:
     """Apply additive column migrations idempotently, preserving existing rows."""
 
-    for table, columns in _V2_ADDED_COLUMNS.items():
-        existing = _table_columns(connection, table)
-        for name, definition in columns:
-            if name not in existing:
-                connection.execute(
-                    f"ALTER TABLE {table} ADD COLUMN {name} {definition}"
-                )
+    for added_columns in (_V2_ADDED_COLUMNS, _V3_ADDED_COLUMNS):
+        for table, columns in added_columns.items():
+            existing = _table_columns(connection, table)
+            for name, definition in columns:
+                if name not in existing:
+                    connection.execute(
+                        f"ALTER TABLE {table} ADD COLUMN {name} {definition}"
+                    )
 
 
 def initialize_schema(connection: sqlite3.Connection) -> None:

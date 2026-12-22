@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any
 
 import triage_guardrails as guardrails
+import triage_identity as content_identity
 from triage_schema import parse_utc_iso, to_utc_iso
 
 logger = logging.getLogger(__name__)
@@ -265,9 +266,11 @@ def apply_rules(
 
     stats = RuleStats()
     rows = connection.execute(
-        "SELECT file_id, abs_path, filename, size_bytes, mtime_utc, inode_id, "
-        "full_hash FROM files WHERE status = 'active' ORDER BY file_id"
+        "SELECT file_id, drive_serial, rel_path, abs_path, filename, size_bytes, "
+        "mtime_utc, ctime_utc, inode_id, nlink, full_hash, content_generation "
+        "FROM files WHERE status = 'active' ORDER BY file_id"
     ).fetchall()
+    rows_by_id = {int(row["file_id"]): row for row in rows}
     group_ids = {
         str(row["full_hash"]): int(row["group_id"])
         for row in connection.execute(
@@ -474,11 +477,15 @@ def apply_rules(
             if existing_sources.get(file_id) in {"llm", "operator"}:
                 stats.skipped_existing += 1
                 continue
+            source_generation, source_identity = content_identity.decision_binding(
+                rows_by_id[file_id]
+            )
             connection.execute(
                 "INSERT INTO triage_decisions ("
                 "file_id, group_id, verdict, confidence, category, reason, "
-                "decision_source, status, created_at, updated_at, target_type"
-                ") VALUES (?, ?, ?, ?, ?, ?, 'rule', 'pending', ?, ?, 'file') "
+                "decision_source, status, created_at, updated_at, target_type, "
+                "source_content_generation, source_content_identity"
+                ") VALUES (?, ?, ?, ?, ?, ?, 'rule', 'pending', ?, ?, 'file', ?, ?) "
                 "ON CONFLICT(file_id) DO UPDATE SET "
                 "group_id = excluded.group_id, "
                 "verdict = excluded.verdict, "
@@ -488,7 +495,9 @@ def apply_rules(
                 "decision_source = 'rule', "
                 "status = 'pending', "
                 "updated_at = excluded.updated_at, "
-                "target_type = 'file'",
+                "target_type = 'file', "
+                "source_content_generation = excluded.source_content_generation, "
+                "source_content_identity = excluded.source_content_identity",
                 (
                     file_id,
                     decision.group_id,
@@ -498,6 +507,8 @@ def apply_rules(
                     decision.reason,
                     now_iso,
                     now_iso,
+                    source_generation,
+                    source_identity,
                 ),
             )
             written += 1

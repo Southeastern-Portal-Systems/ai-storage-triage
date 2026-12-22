@@ -49,6 +49,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 import triage_executor as executor
 import triage_guardrails as guardrails
+import triage_identity as content_identity
 import triage_schema as schema
 
 REPO_ROOT = Path(__file__).resolve().parent
@@ -630,7 +631,10 @@ def override_decision(
         with schema.writer_lock(connection):
             row = connection.execute(
                 "SELECT d.decision_id, d.verdict, d.status, d.category, d.reason, "
-                "       f.file_id, f.abs_path, f.filename, f.status AS file_status "
+                "       f.file_id, f.drive_serial, f.rel_path, f.abs_path, "
+                "       f.filename, f.size_bytes, f.mtime_utc, f.ctime_utc, "
+                "       f.inode_id, f.nlink, f.full_hash, f.content_generation, "
+                "       f.status AS file_status "
                 "FROM triage_decisions d JOIN files f ON f.file_id = d.file_id "
                 "WHERE d.decision_id = ?",
                 (int(decision_id),),
@@ -673,18 +677,22 @@ def override_decision(
             confidence = 1.0 if verdict in ("keep", "quarantine") else 0.0
             effective_category = category if category is not None else row["category"]
             now_iso = schema.utc_now_iso()
+            source_generation, source_identity = content_identity.decision_binding(row)
 
             with connection:
                 connection.execute(
                     "UPDATE triage_decisions SET verdict = ?, confidence = ?, "
                     "category = ?, reason = ?, decision_source = 'operator', "
                     "target_type = COALESCE(target_type, 'file'), status = 'pending', "
+                    "source_content_generation = ?, source_content_identity = ?, "
                     "updated_at = ? WHERE decision_id = ?",
                     (
                         verdict,
                         confidence,
                         effective_category,
                         reason,
+                        source_generation,
+                        source_identity,
                         now_iso,
                         int(decision_id),
                     ),
