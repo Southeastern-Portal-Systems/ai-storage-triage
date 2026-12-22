@@ -1,0 +1,151 @@
+{
+  "schema_version": 1,
+  "secrets": {
+    "provider": "infisical",
+    "project": "ai-storage-triage",
+    "environment": "dev",
+    "path": "/",
+    "required_keys": [
+      "TRIAGE_LLM_API_KEY"
+    ],
+    "forbid_dotenv": true
+  },
+  "llm": {
+    "base_url_env": "TRIAGE_LLM_BASE_URL",
+    "allow_remote_egress": false,
+    "api_key_secret_ref": {
+      "infisical_path": "/ai-storage-triage",
+      "key": "TRIAGE_LLM_API_KEY"
+    },
+    "model": "llama3.1:8b",
+    "timeout_seconds": 60,
+    "max_requests_per_run": 200,
+    "max_tokens_per_run": 200000,
+    "max_retries": 3,
+    "backoff_seconds": 0.5,
+    "max_consecutive_failures": 5,
+    "temperature": 0.0,
+    "quarantine_min_confidence": 0.9,
+    "review_below_confidence": 0.6
+  },
+  "scan": {
+    "roots": [],
+    "extra_deny": [],
+    "exclude_drive_letters": [
+      "C"
+    ],
+    "stale_days": 365,
+    "follow_reparse_points": false,
+    "count_hardlinks_once": true
+  },
+  "drive_priority": [
+    {
+      "pattern": "D:\\Archive",
+      "rank": 10
+    },
+    {
+      "pattern": "C:\\Users",
+      "rank": 20
+    },
+    {
+      "pattern": "E:\\Old_Backup",
+      "rank": 90
+    }
+  ],
+  "dedupe": {
+    "partial_chunk_bytes": 65536,
+    "full_chunk_bytes": 1048576
+  },
+  "deny_list": {
+    "immutable": true,
+    "components": [
+      "$Recycle.Bin",
+      "System Volume Information",
+      "AppData",
+      "Windows",
+      ".git",
+      ".ssh",
+      "ntuser.dat",
+      "ntuser.ini",
+      "pagefile.sys",
+      "hiberfil.sys",
+      "swapfile.sys"
+    ],
+    "root_directories": [
+      "Windows",
+      "Program Files",
+      "Program Files (x86)",
+      "ProgramData",
+      "Recovery",
+      "PerfLogs",
+      "$Recycle.Bin",
+      "System Volume Information"
+    ],
+    "cloud_sync_roots": [
+      "OneDrive",
+      "Dropbox",
+      "Google Drive",
+      "iCloud Drive"
+    ],
+    "secret_files": [
+      ".env",
+      ".env.*",
+      ".envrc",
+      ".netrc",
+      ".npmrc",
+      ".git-credentials",
+      ".pgpass",
+      "id_rsa",
+      "id_dsa",
+      "id_ecdsa",
+      "id_ed25519",
+      "credentials",
+      "credentials.json",
+      "secrets.json",
+      "secrets.yaml",
+      "secrets.yml",
+      ".aws/credentials",
+      ".aws/config",
+      ".kube/config",
+      ".docker/config.json",
+      "*.pem",
+      "*.key",
+      "*.pfx",
+      "*.p12",
+      "*.ppk"
+    ]
+  },
+  "quarantine": {
+    "folder_name": "_QUARANTINE",
+    "dry_run_default": true,
+    "purge_requires_confirmation": true,
+    "purge_after_days": 30
+  },
+  "dossier": {
+    "max_snippet_bytes": 512,
+    "redaction_marker": "[REDACTED]",
+    "safe_extensions": [
+      ".md",
+      ".txt",
+      ".json",
+      ".toml",
+      ".yaml",
+      ".yml",
+      ".py",
+      ".js",
+      ".bat",
+      ".sh",
+      ".log"
+    ],
+    "max_items_per_batch": 15,
+    "max_tokens_per_batch": 4000,
+    "max_snippets_per_folder": 2,
+    "max_group_copies": 10,
+    "max_top_extensions": 8
+  },
+  "artifacts": {
+    "runtime_dir": ".runtime",
+    "database": ".runtime/triage.sqlite3",
+    "logs": ".runtime/logs"
+  }
+}

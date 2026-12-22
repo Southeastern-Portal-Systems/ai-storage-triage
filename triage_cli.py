@@ -1,0 +1,509 @@
+"""Command-line entry point for the AI storage triage engine.
+
+Commands:
+
+* ``scan`` — read-only multi-drive inventory into SQLite.
+* ``analyze`` — deterministic duplicate grouping and canonical/ephemeral rules.
+* ``triage`` — semantic LLM verdicts (requires Infisical-injected environment).
+* ``execute`` — move high-confidence quarantine decisions (dry run by default).
+* ``rollback`` — restore one batch or one original path.
+* ``purge-quarantine`` — approval-gated permanent deletion of aged quarantine files.
+* ``verify-quarantine-hashes`` — baseline-hash legacy quarantined rows under lock.
+* ``verify-quarantine-roots`` — verify or upgrade legacy quarantine root provenance.
+* ``reconcile`` — classify interrupted quarantine journal intents.
+* ``batches`` — read-only quarantine batch summary.
+
+Secrets are never read from files.  Run the LLM commands under
+``infisical run --path=/ai-storage-triage -- py triage_cli.py triage`` (or inject
+the same variables explicitly) so ``llm.base_url_env`` and the referenced API key
+are present in the process environment.  ``.env`` files are never opened; paths
+must be passed as arguments and are never guessed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import triage_dedupe as dedupe
+import triage_executor as executor
+import triage_guardrails as guardrails
+import triage_rules as rules
+import triage_scanner as scanner
+import triage_schema as schema
+
+REPO_ROOT = Path(__file__).resolve().parent
+DEFAULT_CONFIG = REPO_ROOT / "config" / "triage.config.json"
+
+
+def _common_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument(
+        "--config",
+        default=str(DEFAULT_CONFIG),
+        help="path to triage.config.json (references only; never a .env file)",
+    )
+    parser.add_argument(
+        "--db",
+        default=None,
+        help="SQLite database path (default: artifacts.database from config)",
+    )
+    return parser
+
+
+def _load_config(args: argparse.Namespace) -> dict[str, Any]:
+    name = Path(args.config).name.casefold()
+    if name == ".env" or name.startswith(".env."):
+        raise ValueError(
+            "refusing to read a .env file; pass config/triage.config.json and "
+            "inject secrets with Infisical"
+        )
+    return guardrails.load_config(args.config)
+
+
+def _resolve_db(args: argparse.Namespace, config: dict[str, Any]) -> str:
+    if args.db:
+        return str(Path(args.db).expanduser())
+    artifacts = config.get("artifacts")
+    if not isinstance(artifacts, dict) or not isinstance(artifacts.get("database"), str):
+        raise ValueError("config.artifacts.database is required when --db is omitted")
+    database = Path(artifacts["database"]).expanduser()
+    return str(database if database.is_absolute() else REPO_ROOT / database)
+
+
+def _move_flags(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--dry-run",
+        dest="dry_run",
+        action="store_true",
+        help="report what would happen without moving files (default)",
+    )
+    group.add_argument(
+        "--apply",
+        dest="dry_run",
+        action="store_false",
+        help="perform filesystem changes",
+    )
+    parser.set_defaults(dry_run=True)
+
+
+def _print(payload: Any) -> None:
+    print(json.dumps(payload, indent=2, ensure_ascii=True))
+
+
+def _infisical_hint() -> None:
+    print(
+        "hint: LLM commands require Infisical-injected environment variables; "
+        "run under 'infisical run --path=/ai-storage-triage -- ...'. "
+        "No .env file is read.",
+        file=sys.stderr,
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    common = _common_parser()
+    parser = argparse.ArgumentParser(
+        prog="triage",
+        description="AI storage hygiene & semantic triage engine",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    scan = subparsers.add_parser("scan", parents=[common], help="inventory drives")
+    scan.add_argument(
+        "--roots",
+        nargs="*",
+        default=None,
+        help="explicit roots to scan (default: config scan.roots; empty refuses to run)",
+    )
+
+    subparsers.add_parser(
+        "analyze", parents=[common], help="dedupe and deterministic rules"
+    )
+
+    subparsers.add_parser(
+        "triage", parents=[common], help="semantic LLM verdicts (Infisical env)"
+    )
+
+    execute = subparsers.add_parser(
+        "execute", parents=[common], help="move high-confidence quarantine items"
+    )
+    _move_flags(execute)
+    execute.add_argument(
+        "--min-confidence",
+        type=float,
+        default=None,
+        help=(
+            "confidence gate (default: llm.quarantine_min_confidence; "
+            "cannot be below 0.90)"
+        ),
+    )
+    execute.add_argument("--batch-id", default=None, help="override batch id")
+    execute.add_argument(
+        "--drive-root",
+        default=None,
+        help="base for relative-path preservation (tests use a synthetic drive)",
+    )
+    execute.add_argument(
+        "--quarantine-root",
+        default=None,
+        help="must equal <drive-root>/_QUARANTINE (requires --drive-root)",
+    )
+    execute.add_argument("--limit", type=int, default=None, help="maximum items")
+
+    rollback = subparsers.add_parser(
+        "rollback", parents=[common], help="restore quarantined files"
+    )
+    _move_flags(rollback)
+    target = rollback.add_mutually_exclusive_group(required=True)
+    target.add_argument("--batch", default=None, help="quarantine batch id")
+    target.add_argument("--path", default=None, help="exact original path")
+
+    purge = subparsers.add_parser(
+        "purge-quarantine",
+        parents=[common],
+        help="approval-gated permanent deletion of aged quarantine files",
+    )
+    _move_flags(purge)
+    purge.add_argument("--batch", default=None, help="limit to one batch id")
+    purge.add_argument(
+        "--older-than-days",
+        type=float,
+        default=None,
+        help="cooling-off period (default: quarantine.purge_after_days)",
+    )
+    purge.add_argument(
+        "--confirm",
+        action="store_true",
+        help="operator approval; permanent deletion also requires --apply",
+    )
+
+    verify_hashes = subparsers.add_parser(
+        "verify-quarantine-hashes",
+        parents=[common],
+        help="verify quarantined files and baseline-hash legacy NULL rows",
+    )
+    _move_flags(verify_hashes)
+    verify_hashes.add_argument(
+        "--batch", default=None, help="limit to one batch id"
+    )
+
+    verify_roots = subparsers.add_parser(
+        "verify-quarantine-roots",
+        parents=[common],
+        help="verify trusted quarantine root provenance and upgrade legacy rows",
+    )
+    _move_flags(verify_roots)
+    verify_roots.add_argument(
+        "--batch", default=None, help="limit to one batch id"
+    )
+    verify_roots.add_argument(
+        "--drive-root",
+        default=None,
+        help="trusted canonical drive root for upgrading legacy rows",
+    )
+
+    subparsers.add_parser(
+        "reconcile",
+        parents=[common],
+        help="classify and finalize interrupted quarantine journal intents",
+    )
+
+    subparsers.add_parser(
+        "batches", parents=[common], help="list quarantine batches (read-only)"
+    )
+    return parser
+
+
+def _run_scan(args: argparse.Namespace, config: dict[str, Any]) -> int:
+    stats = scanner.scan_configured(
+        args.config,
+        roots=args.roots if args.roots else None,
+        database_path=_resolve_db(args, config),
+    )
+    _print(stats.as_dict())
+    return 0
+
+
+def _run_analyze(args: argparse.Namespace, config: dict[str, Any]) -> int:
+    database = _resolve_db(args, config)
+    dedupe_stats = dedupe.dedupe_configured(database, args.config)
+    connection = schema.connect_database(database)
+    try:
+        rule_stats = rules.apply_rules(
+            connection, settings=rules.load_rule_settings(args.config)
+        )
+    finally:
+        connection.close()
+    _print(
+        {
+            "dedupe": dedupe_stats.as_dict(),
+            "rules": rule_stats.as_dict(),
+        }
+    )
+    return 0
+
+
+def _run_triage(args: argparse.Namespace, config: dict[str, Any]) -> int:
+    import triage_llm as llm
+
+    try:
+        settings = llm.load_llm_settings(config=config)
+    except llm.LlmConfigError:
+        _infisical_hint()
+        raise
+    print(
+        json.dumps({"llm_egress": settings.egress_preview()}, sort_keys=True),
+        file=sys.stderr,
+    )
+    connection = schema.connect_database(_resolve_db(args, config))
+    try:
+        result = llm.triage_from_config(
+            connection, config=config, settings=settings
+        )
+    finally:
+        connection.close()
+    _print(
+        {
+            "batches_total": result.batches_total,
+            "batches_completed": result.batches_completed,
+            "batches_skipped": result.batches_skipped,
+            "batches_failed": result.batches_failed,
+            "decisions_written": result.decisions_written,
+            "decisions_skipped": result.decisions_skipped,
+            "unresolved_targets": result.unresolved_targets,
+            "requests_used": result.requests_used,
+            "tokens_used": result.tokens_used,
+            "stopped_reason": result.stopped_reason,
+            "egress": result.egress,
+        }
+    )
+    return 0
+
+
+def _run_execute(args: argparse.Namespace, config: dict[str, Any]) -> int:
+    minimum = args.min_confidence
+    if minimum is None:
+        llm_config = config.get("llm")
+        minimum = (
+            llm_config.get("quarantine_min_confidence", executor.DEFAULT_MIN_CONFIDENCE)
+            if isinstance(llm_config, dict)
+            else executor.DEFAULT_MIN_CONFIDENCE
+        )
+    minimum = guardrails.validate_quarantine_min_confidence(
+        minimum, label="min_confidence"
+    )
+    if args.batch_id is not None:
+        executor.validate_batch_id(args.batch_id)
+    executor.validate_quarantine_root(args.drive_root, args.quarantine_root)
+    policy = guardrails.policy_from_config(config)
+    connection = schema.connect_database(_resolve_db(args, config))
+    try:
+        result = executor.execute_quarantine(
+            connection,
+            min_confidence=minimum,
+            dry_run=bool(args.dry_run),
+            batch_id=args.batch_id,
+            drive_root=args.drive_root,
+            quarantine_root=args.quarantine_root,
+            policy=policy,
+            limit=args.limit,
+        )
+    finally:
+        connection.close()
+    _print(result.as_dict())
+    return 0
+
+
+def _run_rollback(args: argparse.Namespace, config: dict[str, Any]) -> int:
+    if args.batch is not None:
+        executor.validate_batch_id(args.batch)
+    policy = guardrails.policy_from_config(config)
+    connection = schema.connect_database(_resolve_db(args, config))
+    try:
+        if args.batch is not None:
+            result = executor.rollback_batch(
+                connection, args.batch, dry_run=bool(args.dry_run), policy=policy
+            )
+        else:
+            result = executor.rollback_path(
+                connection, args.path, dry_run=bool(args.dry_run), policy=policy
+            )
+    finally:
+        connection.close()
+    _print(result.as_dict())
+    if result.blocked or result.failed:
+        print(
+            "one or more rollback items were blocked or failed; review before retrying",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+def _run_purge(args: argparse.Namespace, config: dict[str, Any]) -> int:
+    days = args.older_than_days
+    if days is None:
+        quarantine = config.get("quarantine")
+        days = (
+            quarantine.get("purge_after_days", executor.DEFAULT_PURGE_AFTER_DAYS)
+            if isinstance(quarantine, dict)
+            else executor.DEFAULT_PURGE_AFTER_DAYS
+        )
+    if args.batch is not None:
+        executor.validate_batch_id(args.batch)
+    policy = guardrails.policy_from_config(config)
+    connection = schema.connect_database(_resolve_db(args, config))
+    try:
+        result = executor.purge_quarantine(
+            connection,
+            batch_id=args.batch,
+            older_than_days=float(days),
+            confirm=bool(args.confirm),
+            dry_run=bool(args.dry_run),
+            policy=policy,
+        )
+    finally:
+        connection.close()
+    _print(result.as_dict())
+    if result.approval_required:
+        print(
+            "purge was not executed: pass both --confirm and --apply after reviewing "
+            "the preview",
+            file=sys.stderr,
+        )
+        return 3
+    if result.blocked or result.failed:
+        print(
+            "one or more purge items were blocked or failed; review before retrying",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+def _run_verify_quarantine_hashes(
+    args: argparse.Namespace, config: dict[str, Any]
+) -> int:
+    if args.batch is not None:
+        executor.validate_batch_id(args.batch)
+    policy = guardrails.policy_from_config(config)
+    connection = schema.connect_database(_resolve_db(args, config))
+    try:
+        result = executor.verify_quarantine_hashes(
+            connection,
+            batch_id=args.batch,
+            dry_run=bool(args.dry_run),
+            policy=policy,
+        )
+    finally:
+        connection.close()
+    _print(result.as_dict())
+    if result.blocked or result.failed or result.skipped:
+        print(
+            "one or more quarantined rows remain unverified or unreadable; "
+            "review the listed items before rollback or purge",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+def _run_verify_quarantine_roots(
+    args: argparse.Namespace, config: dict[str, Any]
+) -> int:
+    if args.batch is not None:
+        executor.validate_batch_id(args.batch)
+    executor.validate_quarantine_root(args.drive_root, None)
+    policy = guardrails.policy_from_config(config)
+    connection = schema.connect_database(_resolve_db(args, config))
+    try:
+        result = executor.verify_quarantine_provenance(
+            connection,
+            batch_id=args.batch,
+            drive_root=args.drive_root,
+            dry_run=bool(args.dry_run),
+            policy=policy,
+        )
+    finally:
+        connection.close()
+    _print(result.as_dict())
+    if result.blocked or result.failed or result.skipped:
+        print(
+            "one or more quarantined rows lack verified trusted root provenance; "
+            "review the listed items before rollback or purge",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+def _run_reconcile(args: argparse.Namespace, config: dict[str, Any]) -> int:
+    policy = guardrails.policy_from_config(config)
+    connection = schema.connect_database(_resolve_db(args, config))
+    try:
+        result = executor.reconcile_quarantine_journal(
+            connection, policy=policy
+        )
+    finally:
+        connection.close()
+    _print(result.as_dict())
+    if result.needs_operator:
+        print(
+            "reconciliation left conflict(s) in needs_operator; review the journal "
+            "before retrying affected paths",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+def _run_batches(args: argparse.Namespace, config: dict[str, Any]) -> int:
+    connection = schema.connect_database(_resolve_db(args, config))
+    try:
+        _print({"batches": executor.list_batches(connection)})
+    finally:
+        connection.close()
+    return 0
+
+
+_HANDLERS = {
+    "scan": _run_scan,
+    "analyze": _run_analyze,
+    "triage": _run_triage,
+    "execute": _run_execute,
+    "rollback": _run_rollback,
+    "purge-quarantine": _run_purge,
+    "verify-quarantine-hashes": _run_verify_quarantine_hashes,
+    "verify-quarantine-roots": _run_verify_quarantine_roots,
+    "reconcile": _run_reconcile,
+    "batches": _run_batches,
+}
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    try:
+        config = _load_config(args)
+        handler = _HANDLERS[args.command]
+        return handler(args, config)
+    except (
+        schema.WriterLockBusy,
+        guardrails.ConfigError,
+        FileNotFoundError,
+        ValueError,
+    ) as error:
+        print(f"error: {guardrails.redact_text(str(error))}", file=sys.stderr)
+        return 1
+    except Exception as error:  # noqa: BLE001 - CLI boundary must never leak secrets
+        print(f"error: {guardrails.redact_text(str(error))}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

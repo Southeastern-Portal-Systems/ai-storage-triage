@@ -1,0 +1,1429 @@
+"""Phase 6 tests: loopback server, safe rendering, overrides, and rollback.
+
+Every test uses a temporary SQLite database and synthetic fixture trees under
+``.runtime/test-tmp``.  No live drive is scanned, no ``.env`` is read, and no
+network request leaves ``127.0.0.1``.  The end-to-end test replays a recorded LLM
+response through an in-process transport, so it never contacts a model endpoint.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import http.client
+import json
+import os
+import tempfile
+import threading
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+import triage_dedupe as dedupe
+import triage_dossier as dossier
+import triage_executor as executor
+import triage_guardrails as guardrails
+import triage_identity as identity
+import triage_llm as llm
+import triage_rules as rules
+import triage_scanner as scanner
+import triage_schema as schema
+import triage_server as server
+from tests.helpers import (
+    create_junction,
+    insert_file_row,
+    insert_scan_run,
+    remove_junction,
+    synthetic_drives,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CONFIG_PATH = REPO_ROOT / "config" / "triage.config.json"
+FRONTEND = REPO_ROOT / "frontend"
+FIXTURE_PARENT = REPO_ROOT / ".runtime" / "test-tmp"
+NOW = datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc)
+_AUTO = object()
+
+EVIL_FILENAME = "<img src=x onerror=alert(1)>.txt"
+EVIL_REASON = '<script>alert("review me")</script>'
+
+
+class CrashInjected(BaseException):
+    """Simulate process loss between durable journal steps."""
+
+
+class ReplayTransport:
+    """In-process LLM transport that replays queued responses."""
+
+    def __init__(self, responses: list[llm.HttpResponse]) -> None:
+        self.responses = list(responses)
+        self.requests: list[llm.HttpRequest] = []
+
+    def __call__(self, request: llm.HttpRequest) -> llm.HttpResponse:
+        self.requests.append(request)
+        if not self.responses:
+            raise AssertionError("transport received more requests than expected")
+        return self.responses.pop(0)
+
+
+class ServerTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        FIXTURE_PARENT.mkdir(parents=True, exist_ok=True)
+        self._temp = tempfile.TemporaryDirectory(
+            prefix="triage-server-", dir=FIXTURE_PARENT
+        )
+        self.addCleanup(self._temp.cleanup)
+        self.root = Path(self._temp.name)
+        self.drive = self.root / "D_mock"
+        self.drive.mkdir(parents=True, exist_ok=True)
+        self.db_path = self.root / "triage.sqlite3"
+        self.connection = schema.connect_database(self.db_path)
+        self.addCleanup(self.connection.close)
+        self.run_id = insert_scan_run(self.connection)
+        self.server: server.TriageHTTPServer | None = None
+        self.base = ""
+        self._volume_patch = mock.patch.object(
+            executor,
+            "_resolve_volume",
+            side_effect=self.resolve_synthetic_volume,
+        )
+        self._volume_patch.start()
+        self.addCleanup(self._volume_patch.stop)
+
+    # -- fixture helpers --------------------------------------------------
+
+    def resolve_synthetic_volume(self, path: Path | str) -> scanner.VolumeIdentity:
+        text = os.fspath(path)
+        upper = text.upper()
+        for letter in ("C", "D", "E"):
+            if f"{letter}_MOCK" in upper:
+                return scanner.VolumeIdentity(
+                    root=str(path),
+                    serial=f"FAKE-{letter}",
+                    label=f"{letter}_mock",
+                )
+        return scanner.VolumeIdentity(
+            root=str(path), serial="FAKE-D", label="D_mock"
+        )
+
+    def add_file(
+        self,
+        name: str,
+        *,
+        parent: str = "Loose",
+        content: bytes | None = None,
+        size_bytes: int | None = None,
+        status: str = "active",
+        mtime_utc: str | None = None,
+        filename: str | None = None,
+        drive_serial: object = _AUTO,
+    ) -> tuple[int, Path]:
+        path = self.drive / parent / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if content is not None:
+            path.write_bytes(content)
+        resolved_serial = (
+            "FAKE-D" if drive_serial is _AUTO else drive_serial
+        )
+        file_id = insert_file_row(
+            self.connection,
+            path,
+            run_id=self.run_id,
+            size_bytes=size_bytes,
+            status=status,
+            mtime_utc=mtime_utc,
+            filename=filename,
+            drive_serial=resolved_serial,  # type: ignore[arg-type]
+        )
+        return file_id, path
+
+    def add_file_row(self, abs_path: str, *, filename: str | None = None) -> int:
+        return insert_file_row(
+            self.connection,
+            abs_path,
+            run_id=self.run_id,
+            size_bytes=64,
+            filename=filename,
+        )
+
+    def add_decision(
+        self,
+        file_id: int,
+        *,
+        verdict: str = "review",
+        confidence: float = 0.4,
+        category: str = "ambiguous_data",
+        reason: str = "fixture reason",
+        source: str = "llm",
+        status: str = "pending",
+        group_id: int | None = None,
+        target_type: str | None = "file",
+    ) -> int:
+        file_row = self.connection.execute(
+            "SELECT * FROM files WHERE file_id = ?", (int(file_id),)
+        ).fetchone()
+        if file_row is None:
+            raise RuntimeError("decision file row is missing")
+        source_generation, source_identity = identity.decision_binding(file_row)
+        cursor = self.connection.execute(
+            "INSERT INTO triage_decisions ("
+            "file_id, group_id, verdict, confidence, category, reason, "
+            "decision_source, status, created_at, updated_at, target_type, "
+            "source_content_generation, source_content_identity"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                file_id,
+                group_id,
+                verdict,
+                confidence,
+                category,
+                reason,
+                source,
+                status,
+                schema.utc_now_iso(),
+                schema.utc_now_iso(),
+                target_type,
+                source_generation,
+                source_identity,
+            ),
+        )
+        self.connection.commit()
+        decision_id = cursor.lastrowid
+        if decision_id is None:
+            raise RuntimeError("SQLite did not return a decision id")
+        return int(decision_id)
+
+    def add_duplicate_group(self, file_ids: list[int], *, size: int = 128) -> int:
+        group_id = int(
+            self.connection.execute(
+                "INSERT INTO duplicate_groups ("
+                "full_hash, size_bytes, file_count, reclaimable_bytes, "
+                "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    f"fixture-{file_ids[0]}-{len(file_ids)}",
+                    size,
+                    len(file_ids),
+                    size * (len(file_ids) - 1),
+                    schema.utc_now_iso(),
+                    schema.utc_now_iso(),
+                ),
+            ).lastrowid
+        )
+        self.connection.commit()
+        return group_id
+
+    def add_quarantine_action(
+        self,
+        *,
+        file_id: int | None,
+        original_path: str,
+        quarantine_path: str,
+        size_bytes: int = 100,
+        batch_id: str = "fixture-batch",
+        status: str = "quarantined",
+        sha256: str | None = None,
+        drive_root: object = _AUTO,
+        drive_serial: object = _AUTO,
+        quarantine_root: object = _AUTO,
+        batch_rel_path: object = _AUTO,
+    ) -> int:
+        if drive_root is _AUTO:
+            resolved_root: str | None = str(self.drive)
+        elif drive_root is None:
+            resolved_root = None
+        else:
+            resolved_root = str(drive_root)
+        if resolved_root is not None and quarantine_root is _AUTO:
+            resolved_qroot: str | None = os.path.join(
+                resolved_root, executor.QUARANTINE_FOLDER_NAME
+            )
+        else:
+            resolved_qroot = (
+                str(quarantine_root) if quarantine_root is not None else None
+            )
+        if resolved_root is not None and batch_rel_path is _AUTO:
+            relative = os.path.relpath(
+                os.path.abspath(original_path), os.path.abspath(resolved_root)
+            )
+            resolved_rel: str | None = relative.replace(os.sep, "/")
+        else:
+            resolved_rel = (
+                str(batch_rel_path) if batch_rel_path is not None else None
+            )
+        resolved_serial = (
+            "FAKE-D" if drive_serial is _AUTO else drive_serial
+        )
+        action_id = int(
+            self.connection.execute(
+                "INSERT INTO quarantine_actions ("
+                "batch_id, file_id, original_path, quarantine_path, size_bytes, "
+                "decision_source, confidence, reason, status, moved_at, sha256, "
+                "drive_root, drive_serial, quarantine_root, batch_rel_path) "
+                "VALUES (?, ?, ?, ?, ?, 'llm', 0.97, 'fixture', ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    batch_id,
+                    file_id,
+                    original_path,
+                    quarantine_path,
+                    size_bytes,
+                    status,
+                    schema.utc_now_iso(),
+                    sha256,
+                    resolved_root,
+                    resolved_serial,
+                    resolved_qroot,
+                    resolved_rel,
+                ),
+            ).lastrowid
+        )
+        self.connection.commit()
+        return action_id
+
+    def start_server(
+        self, *, policy: guardrails.GuardrailPolicy | None = None
+    ) -> None:
+        self.server = server.create_server(
+            self.db_path,
+            port=0,
+            static_dir=FRONTEND,
+            rules_path=self.root / "operator_rules.jsonl",
+            policy=policy,
+        )
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        thread = threading.Thread(
+            target=self.server.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
+        thread.start()
+        self.addCleanup(self._stop_server)
+
+    def _stop_server(self) -> None:
+        if self.server is not None:
+            self.server.shutdown()
+            self.server.server_close()
+            self.server = None
+
+    # -- HTTP helpers -----------------------------------------------------
+
+    def call(
+        self,
+        method: str,
+        path: str,
+        payload: Any = None,
+        *,
+        headers: dict[str, str] | None = None,
+        include_origin: bool = True,
+    ) -> tuple[int, dict[str, str], bytes]:
+        body: bytes | None = None
+        request_headers = {"Accept": "application/json"}
+        if payload is not None:
+            body = json.dumps(payload).encode("utf-8")
+            request_headers["Content-Type"] = "application/json"
+        if include_origin and method.upper() in {"POST", "PUT", "PATCH", "DELETE"}:
+            request_headers["Origin"] = self.base
+        if headers:
+            request_headers.update(headers)
+        connection = http.client.HTTPConnection(
+            "127.0.0.1", self.server.server_address[1], timeout=10
+        )
+        try:
+            connection.request(method, path, body=body, headers=request_headers)
+            response = connection.getresponse()
+            raw = response.read()
+            response_headers = {
+                key.lower(): value for key, value in response.getheaders()
+            }
+            return response.status, response_headers, raw
+        finally:
+            connection.close()
+
+    def json_call(
+        self,
+        method: str,
+        path: str,
+        payload: Any = None,
+        *,
+        headers: dict[str, str] | None = None,
+        include_origin: bool = True,
+    ) -> tuple[int, dict[str, str], Any]:
+        status, response_headers, raw = self.call(
+            method, path, payload, headers=headers, include_origin=include_origin
+        )
+        parsed = json.loads(raw.decode("utf-8")) if raw else None
+        return status, response_headers, parsed
+
+    # -- tests ------------------------------------------------------------
+
+    def test_server_binds_to_loopback_only(self) -> None:
+        self.assertEqual(server.DEFAULT_HOST, "127.0.0.1")
+        self.start_server()
+        assert self.server is not None
+        self.assertEqual(self.server.server_address[0], "127.0.0.1")
+        self.assertTrue(self.server.server_address[1] > 0)
+
+        with self.assertRaises(ValueError):
+            server.create_server(self.db_path, host="0.0.0.0", port=0)
+        with self.assertRaises(ValueError):
+            server.create_server(self.db_path, host="localhost", port=0)
+        with self.assertRaises(ValueError):
+            server.create_server(self.db_path, host="192.168.1.10", port=0)
+
+        status, _headers, payload = self.json_call("GET", "/api/health")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["host"], "127.0.0.1")
+        self.assertEqual(payload["status"], "ok")
+
+    def test_host_header_rebinding_is_rejected(self) -> None:
+        self.start_server()
+        assert self.server is not None
+        connection = http.client.HTTPConnection(
+            "127.0.0.1", self.server.server_address[1], timeout=10
+        )
+        try:
+            connection.putrequest("GET", "/api/summary", skip_host=True)
+            connection.putheader("Host", "evil.example")
+            connection.endheaders()
+            response = connection.getresponse()
+            body = json.loads(response.read().decode("utf-8"))
+            self.assertEqual(response.status, 403)
+            self.assertEqual(body["error"], "forbidden_host")
+        finally:
+            connection.close()
+
+    def test_static_files_are_allow_listed_and_never_traversed(self) -> None:
+        self.start_server()
+        status, headers, raw = self.call("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn("text/html", headers["content-type"])
+        self.assertIn("script-src 'self'", headers["content-security-policy"])
+        self.assertEqual(headers["x-content-type-options"], "nosniff")
+        html = raw.decode("utf-8")
+        self.assertIn('<script src="/app.js" defer></script>', html)
+        self.assertNotIn("onclick=", html.lower())
+        self.assertNotIn("onerror=", html.lower())
+
+        status, headers, raw = self.call("GET", "/app.js")
+        self.assertEqual(status, 200)
+        self.assertIn("javascript", headers["content-type"])
+        app_js = raw.decode("utf-8")
+        for sink in (
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+            "eval(",
+        ):
+            self.assertNotIn(sink, app_js)
+        self.assertIn("textContent", app_js)
+        self.assertIn("createElement", app_js)
+
+        for path in (
+            "/../triage_server.py",
+            "/%2e%2e/triage_server.py",
+            "/app.js/../../triage_server.py",
+            "/server.py",
+        ):
+            status, _headers, _raw = self.call("GET", path)
+            self.assertEqual(status, 404, path)
+
+    def test_special_filename_and_llm_text_round_trip_as_data(self) -> None:
+        file_id, _path = self.add_file(
+            "evil.txt", content=b"fixture", filename=EVIL_FILENAME
+        )
+        self.add_decision(file_id, reason=EVIL_REASON)
+        self.start_server()
+
+        status, _headers, payload = self.json_call(
+            "GET", "/api/queue?verdict=review&q=onerror"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["total"], 1)
+        item = payload["items"][0]
+        self.assertEqual(item["filename"], EVIL_FILENAME)
+        self.assertEqual(item["reason"], EVIL_REASON)
+
+        # The frontend consumes these as textContent; the JSON response preserves
+        # the exact characters and the static-file assertions above prove no markup
+        # sink exists in app.js.
+        self.assertIn("<img", item["filename"])
+        self.assertIn("<script>", item["reason"])
+
+    def test_summary_reports_inventory_duplicate_and_quarantine_totals(self) -> None:
+        first_id, _first = self.add_file("one.bin", content=b"a" * 100, size_bytes=100)
+        second_id, _second = self.add_file(
+            "two.bin", content=b"b" * 200, size_bytes=200
+        )
+        group_id = self.add_duplicate_group([first_id, second_id], size=100)
+        self.add_quarantine_action(
+            file_id=first_id,
+            original_path=str(self.drive / "Loose" / "one.bin"),
+            quarantine_path=str(
+                self.drive / "_QUARANTINE" / "fixture-batch" / "Loose" / "one.bin"
+            ),
+            size_bytes=100,
+        )
+        self.add_decision(first_id, verdict="review", confidence=0.3)
+        self.add_decision(
+            second_id,
+            verdict="quarantine",
+            confidence=0.95,
+            group_id=group_id,
+        )
+        self.start_server()
+
+        status, _headers, payload = self.json_call("GET", "/api/summary")
+        self.assertEqual(status, 200)
+        totals = payload["totals"]
+        self.assertEqual(totals["active_files"], 2)
+        self.assertEqual(totals["scanned_bytes"], 300)
+        self.assertEqual(totals["duplicate_groups"], 1)
+        self.assertEqual(totals["reclaimable_bytes"], 100)
+        self.assertEqual(totals["quarantined_files"], 1)
+        self.assertEqual(totals["quarantined_bytes"], 100)
+        self.assertEqual(totals["decisions"], 2)
+        self.assertEqual(totals["pending_review"], 1)
+        self.assertEqual(payload["by_verdict"]["review"], 1)
+        self.assertEqual(payload["by_verdict"]["quarantine"], 1)
+        self.assertIsNotNone(payload["latest_scan"])
+        self.assertEqual(payload["latest_scan"]["run_id"], self.run_id)
+
+    def test_queue_filters_pagination_and_duplicate_comparison(self) -> None:
+        first_id, first_path = self.add_file("alpha.bin", content=b"a" * 10)
+        second_id, second_path = self.add_file("beta.bin", content=b"a" * 10)
+        third_id, _third_path = self.add_file("gamma.bin", content=b"g" * 10)
+        winner_id = self.add_file_row(r"D:\Archive\gamma.bin")
+        group_id = self.add_duplicate_group([first_id, second_id], size=10)
+        self.add_decision(first_id, group_id=group_id, verdict="quarantine", confidence=0.9)
+        self.add_decision(second_id, group_id=group_id, verdict="review", confidence=0.2)
+        self.add_decision(third_id, verdict="review", confidence=0.7, category="active_project")
+        self.add_decision(winner_id, group_id=group_id, verdict="keep", confidence=1.0)
+        self.start_server()
+
+        status, _headers, payload = self.json_call(
+            "GET", "/api/queue?verdict=review&page_size=1&sort=confidence&order=desc"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["total"], 2)
+        self.assertEqual(payload["total_pages"], 2)
+        self.assertEqual(len(payload["items"]), 1)
+        self.assertEqual(payload["items"][0]["decision_id"], self.connection.execute(
+            "SELECT decision_id FROM triage_decisions WHERE file_id = ?", (third_id,)
+        ).fetchone()["decision_id"])
+
+        status, _headers, page_two = self.json_call(
+            "GET", "/api/queue?verdict=review&page_size=1&page=2&sort=confidence"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(page_two["page"], 2)
+        self.assertEqual(len(page_two["items"]), 1)
+        self.assertEqual(page_two["items"][0]["group_id"], group_id)
+        group = page_two["items"][0]["group"]
+        self.assertEqual(group["file_count"], 2)
+        self.assertEqual(len(group["copies"]), 3)
+        kept = [copy for copy in group["copies"] if copy["kept"]]
+        self.assertEqual(len(kept), 1)
+        self.assertTrue(kept[0]["abs_path"].lower().startswith("d:\\archive"))
+
+        status, _headers, by_category = self.json_call(
+            "GET", "/api/queue?verdict=review&category=active_project"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(by_category["total"], 1)
+        self.assertEqual(by_category["items"][0]["filename"], "gamma.bin")
+
+        status, _headers, by_drive = self.json_call("GET", "/api/queue?drive=D")
+        self.assertEqual(status, 200)
+        self.assertEqual(by_drive["total"], 1)
+        self.assertEqual(by_drive["items"][0]["verdict"], "keep")
+
+        status, _headers, by_search = self.json_call("GET", "/api/queue?q=beta")
+        self.assertEqual(status, 200)
+        self.assertEqual(by_search["total"], 1)
+        self.assertEqual(by_search["items"][0]["filename"], "beta.bin")
+
+        status, _headers, bad = self.json_call("GET", "/api/queue?verdict=delete")
+        self.assertEqual(status, 400)
+        self.assertEqual(bad["error"], "invalid_filter")
+
+        # The two files are real; paths are only used for display/filtering.
+        self.assertTrue(first_path.exists())
+        self.assertTrue(second_path.exists())
+
+    def test_api_queue_rejects_confidence_filter_below_floor(self) -> None:
+        first_id, _first_path = self.add_file("floor-first.bin", content=b"first")
+        second_id, _second_path = self.add_file("floor-second.bin", content=b"second")
+        self.add_decision(first_id, verdict="quarantine", confidence=0.90)
+        self.add_decision(second_id, verdict="quarantine", confidence=0.95)
+        self.start_server()
+
+        for value in ("0.0", "0.5", "0.899"):
+            with self.subTest(value=value):
+                status, _headers, payload = self.json_call(
+                    "GET", f"/api/queue?min_confidence={value}"
+                )
+                self.assertEqual(status, 400)
+                self.assertEqual(payload["error"], "invalid_filter")
+                self.assertIn("0.90", payload["detail"])
+
+        status, _headers, payload = self.json_call(
+            "GET", "/api/queue?min_confidence=0.90"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["total"], 2)
+        self.assertEqual(payload["filters"]["min_confidence"], 0.90)
+
+        status, _headers, payload = self.json_call(
+            "GET", "/api/queue?min_confidence=0.95"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["total"], 1)
+        self.assertEqual(payload["items"][0]["confidence"], 0.95)
+
+    def test_override_persists_operator_decision_and_rule(self) -> None:
+        file_id, _path = self.add_file("review-me.txt", content=b"review")
+        decision_id = self.add_decision(file_id, verdict="review", confidence=0.2)
+        self.start_server()
+
+        status, _headers, payload = self.json_call(
+            "POST",
+            f"/api/decisions/{decision_id}/override",
+            {
+                "verdict": "quarantine",
+                "reason": "operator verified it is a stale download",
+                "save_rule": True,
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["rule_saved"])
+        decision = payload["decision"]
+        self.assertEqual(decision["verdict"], "quarantine")
+        self.assertEqual(decision["confidence"], 1.0)
+        self.assertEqual(decision["decision_source"], "operator")
+        self.assertEqual(decision["decision_status"], "pending")
+        self.assertIn("operator verified", decision["reason"])
+
+        row = self.connection.execute(
+            "SELECT d.verdict, d.confidence, d.decision_source, d.status, "
+            "       d.source_content_generation, d.source_content_identity, "
+            "       f.content_generation, f.drive_serial, f.rel_path, "
+            "       f.size_bytes, f.mtime_utc, f.inode_id, f.full_hash "
+            "FROM triage_decisions d JOIN files f ON f.file_id = d.file_id "
+            "WHERE d.decision_id = ?",
+            (decision_id,),
+        ).fetchone()
+        self.assertEqual(row["verdict"], "quarantine")
+        self.assertEqual(row["decision_source"], "operator")
+        self.assertEqual(row["source_content_generation"], 1)
+        self.assertEqual(row["source_content_generation"], row["content_generation"])
+        snapshot = identity.parse_content_identity(row["source_content_identity"])
+        self.assertIsNotNone(snapshot)
+        assert snapshot is not None
+        self.assertEqual(snapshot["drive_serial"], row["drive_serial"])
+        self.assertEqual(snapshot["rel_path"], row["rel_path"])
+        self.assertEqual(snapshot["size_bytes"], row["size_bytes"])
+        self.assertEqual(snapshot["mtime_utc"], row["mtime_utc"])
+        self.assertEqual(snapshot["inode_id"], row["inode_id"])
+        self.assertEqual(snapshot["full_hash"], row["full_hash"])
+        self.assertEqual(snapshot["content_generation"], 1)
+
+        rules_file = self.root / "operator_rules.jsonl"
+        self.assertTrue(rules_file.is_file())
+        record = json.loads(rules_file.read_text(encoding="utf-8").strip())
+        self.assertEqual(record["verdict"], "quarantine")
+        self.assertEqual(record["source_decision_id"], decision_id)
+        self.assertIn("Loose", record["path_prefix"])
+
+    def test_operator_overrides_approve_ai_folder_and_high_risk_quarantine(self) -> None:
+        folder_id, folder_path = self.add_file(
+            "tool.bin", parent="OldFolder", content=b"folder member"
+        )
+        photo_id, photo_path = self.add_file(
+            "family.jpg", parent="Photos", content=b"family photo"
+        )
+        folder_decision = self.add_decision(
+            folder_id,
+            verdict="review",
+            confidence=0.95,
+            category="stale_installer_or_download",
+            target_type="folder",
+        )
+        photo_decision = self.add_decision(
+            photo_id,
+            verdict="review",
+            confidence=0.95,
+            category="personal_archive",
+            target_type="file",
+        )
+        self.start_server()
+
+        for decision_id, target_type in (
+            (folder_decision, "folder"),
+            (photo_decision, "file"),
+        ):
+            with self.subTest(decision_id=decision_id):
+                status, _headers, payload = self.json_call(
+                    "POST",
+                    f"/api/decisions/{decision_id}/override",
+                    {
+                        "verdict": "quarantine",
+                        "reason": "operator approved AI cleanup candidate",
+                    },
+                )
+                self.assertEqual(status, 200)
+                decision = payload["decision"]
+                self.assertEqual(decision["verdict"], "quarantine")
+                self.assertEqual(decision["decision_source"], "operator")
+                self.assertEqual(decision["target_type"], target_type)
+
+        result = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-operator-approved",
+            now=NOW,
+        )
+        self.assertEqual(result.moved, 2)
+        self.assertEqual(result.blocked, 0)
+        self.assertFalse(folder_path.exists())
+        self.assertFalse(photo_path.exists())
+        actions = self.connection.execute(
+            "SELECT decision_source FROM quarantine_actions WHERE batch_id = ?",
+            ("batch-operator-approved",),
+        ).fetchall()
+        self.assertEqual(len(actions), 2)
+        self.assertTrue(all(row["decision_source"] == "operator" for row in actions))
+
+    def test_override_refreshes_content_identity_binding(self) -> None:
+        file_id, _path = self.add_file("refresh-binding.txt", content=b"refreshed")
+        decision_id = self.add_decision(file_id, verdict="review", confidence=0.2)
+        self.connection.execute(
+            "UPDATE files SET content_generation = 4 WHERE file_id = ?", (file_id,)
+        )
+        self.connection.commit()
+        self.start_server()
+
+        status, _headers, payload = self.json_call(
+            "POST",
+            f"/api/decisions/{decision_id}/override",
+            {"verdict": "quarantine", "reason": "approved after later scan"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["decision"]["verdict"], "quarantine")
+        row = self.connection.execute(
+            "SELECT source_content_generation, source_content_identity "
+            "FROM triage_decisions WHERE decision_id = ?",
+            (decision_id,),
+        ).fetchone()
+        self.assertEqual(row["source_content_generation"], 4)
+        snapshot = identity.parse_content_identity(row["source_content_identity"])
+        self.assertIsNotNone(snapshot)
+        assert snapshot is not None
+        self.assertEqual(snapshot["content_generation"], 4)
+        self.assertEqual(snapshot["rel_path"], str(_path))
+
+    def test_override_rejects_protected_paths_and_applied_rows(self) -> None:
+        protected_id = self.add_file_row(r"C:\Windows\win.ini")
+        protected_decision = self.add_decision(protected_id, verdict="review")
+        applied_id, _path = self.add_file("already.txt", content=b"applied")
+        applied_decision = self.add_decision(
+            applied_id, verdict="quarantine", status="applied"
+        )
+        self.start_server()
+
+        status, _headers, payload = self.json_call(
+            "POST",
+            f"/api/decisions/{protected_decision}/override",
+            {"verdict": "quarantine"},
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(payload["error"], "blocked_by_guardrail")
+        row = self.connection.execute(
+            "SELECT verdict, decision_source FROM triage_decisions WHERE decision_id = ?",
+            (protected_decision,),
+        ).fetchone()
+        self.assertEqual(row["verdict"], "review")
+        self.assertEqual(row["decision_source"], "llm")
+
+        status, _headers, payload = self.json_call(
+            "POST",
+            f"/api/decisions/{applied_decision}/override",
+            {"verdict": "keep"},
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(payload["error"], "already_applied")
+
+        status, _headers, payload = self.json_call(
+            "POST",
+            f"/api/decisions/{protected_decision}/override",
+            {"verdict": "delete"},
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(payload["error"], "invalid_verdict")
+
+    def test_override_guard_uses_shared_contract_and_custom_policy(self) -> None:
+        target = self.root / "OverrideTarget"
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "linked.txt").write_bytes(b"linked")
+        junction = create_junction(self.drive / "LinkedLoose", target)
+        if junction is None:
+            self.skipTest("host could not create a junction")
+        self.addCleanup(remove_junction, junction)
+
+        linked_id = self.add_file_row(str(junction / "linked.txt"))
+        linked_decision = self.add_decision(linked_id, verdict="review")
+        custom_id, custom_path = self.add_file(
+            "kept.txt", parent="CustomKeep", content=b"kept"
+        )
+        custom_decision = self.add_decision(custom_id, verdict="review")
+        floor_id = self.add_file_row(str(self.drive / "Windows" / "win.ini"))
+        floor_decision = self.add_decision(floor_id, verdict="review")
+
+        config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        config["scan"]["extra_deny"] = [str(self.drive / "CustomKeep")]
+        policy = guardrails.policy_from_config(config)
+        self.start_server(policy=policy)
+
+        for decision_id in (linked_decision, custom_decision, floor_decision):
+            with self.subTest(decision_id=decision_id):
+                status, _headers, payload = self.json_call(
+                    "POST",
+                    f"/api/decisions/{decision_id}/override",
+                    {"verdict": "quarantine"},
+                )
+                self.assertEqual(status, 409)
+                self.assertEqual(payload["error"], "blocked_by_guardrail")
+                row = self.connection.execute(
+                    "SELECT verdict, decision_source, status FROM triage_decisions "
+                    "WHERE decision_id = ?",
+                    (decision_id,),
+                ).fetchone()
+                self.assertEqual(row["verdict"], "review")
+                self.assertEqual(row["decision_source"], "llm")
+                self.assertEqual(row["status"], "pending")
+        self.assertTrue(custom_path.exists())
+
+    def test_rollback_endpoints_use_shared_contract_and_policy(self) -> None:
+        batch_source = (
+            self.drive
+            / "_QUARANTINE"
+            / "batch-server-policy"
+            / "Archive"
+            / "kept.bin"
+        )
+        batch_source.parent.mkdir(parents=True, exist_ok=True)
+        batch_source.write_bytes(b"quarantined batch")
+        batch_original = self.drive / "CustomKeep" / "kept.bin"
+        self.add_quarantine_action(
+            file_id=None,
+            original_path=str(batch_original),
+            quarantine_path=str(batch_source),
+            size_bytes=len(b"quarantined batch"),
+            batch_id="batch-server-policy",
+            sha256=hashlib.sha256(b"quarantined batch").hexdigest(),
+        )
+
+        action_source = (
+            self.drive
+            / "_QUARANTINE"
+            / "batch-server-action"
+            / "Archive"
+            / "restore.bin"
+        )
+        action_source.parent.mkdir(parents=True, exist_ok=True)
+        action_source.write_bytes(b"quarantined action")
+        outside = self.root / "ServerRestoreTarget"
+        outside.mkdir(parents=True, exist_ok=True)
+        junction = create_junction(self.drive / "LinkedRestore", outside)
+        if junction is None:
+            self.skipTest("host could not create a junction")
+        self.addCleanup(remove_junction, junction)
+        action_original = junction / "restore.bin"
+        action_id = self.add_quarantine_action(
+            file_id=None,
+            original_path=str(action_original),
+            quarantine_path=str(action_source),
+            size_bytes=len(b"quarantined action"),
+            batch_id="batch-server-action",
+            sha256=hashlib.sha256(b"quarantined action").hexdigest(),
+        )
+        policy = guardrails.GuardrailPolicy(
+            extra_deny=(str(self.drive / "CustomKeep"),)
+        )
+        self.start_server(policy=policy)
+
+        status, _headers, payload = self.json_call(
+            "POST",
+            "/api/quarantine/batches/batch-server-policy/rollback",
+            {"dry_run": False, "confirm": True},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["result"]["counts"]["blocked"], 1)
+        self.assertEqual(payload["result"]["counts"]["restored"], 0)
+        self.assertTrue(batch_source.exists())
+        self.assertFalse(batch_original.exists())
+        self.assertFalse((self.drive / "CustomKeep").exists())
+
+        status, _headers, payload = self.json_call(
+            "POST",
+            f"/api/quarantine/actions/{action_id}/rollback",
+            {"dry_run": False, "confirm": True},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["result"]["counts"]["blocked"], 1)
+        self.assertEqual(payload["result"]["counts"]["restored"], 0)
+        self.assertTrue(action_source.exists())
+        self.assertFalse((outside / "restore.bin").exists())
+
+    def test_rollback_endpoint_blocks_quarantine_source_ancestor_junction(
+        self,
+    ) -> None:
+        outside = self.root / "ServerQuarantineOutside"
+        outside.mkdir(parents=True, exist_ok=True)
+        payload = outside / "aged.bin"
+        payload.write_bytes(b"quarantined")
+        batch_root = self.drive / "_QUARANTINE" / "batch-server-source-link"
+        batch_root.mkdir(parents=True, exist_ok=True)
+        junction = create_junction(batch_root / "Archive", outside)
+        if junction is None:
+            self.skipTest("host could not create a junction")
+        self.addCleanup(remove_junction, junction)
+        original = self.drive / "Archive" / "aged.bin"
+        self.add_quarantine_action(
+            file_id=None,
+            original_path=str(original),
+            quarantine_path=str(junction / "aged.bin"),
+            size_bytes=len(b"quarantined"),
+            batch_id="batch-server-source-link",
+            sha256=hashlib.sha256(b"quarantined").hexdigest(),
+        )
+        self.start_server()
+
+        status, _headers, response = self.json_call(
+            "POST",
+            "/api/quarantine/batches/batch-server-source-link/rollback",
+            {"dry_run": False, "confirm": True},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(response["result"]["counts"]["blocked"], 1)
+        self.assertEqual(response["result"]["counts"]["restored"], 0)
+        self.assertTrue(payload.exists())
+        self.assertFalse(original.exists())
+
+    def test_rollback_endpoints_block_forged_quarantine_root_provenance(self) -> None:
+        payload = b"forged server root payload"
+        elsewhere = (
+            self.root
+            / "Elsewhere"
+            / "_QUARANTINE"
+            / "batch-server-forged"
+            / "Archive"
+            / "forged.bin"
+        )
+        elsewhere.parent.mkdir(parents=True, exist_ok=True)
+        elsewhere.write_bytes(payload)
+        original = self.drive / "Archive" / "forged.bin"
+        action_id = self.add_quarantine_action(
+            file_id=None,
+            original_path=str(original),
+            quarantine_path=str(elsewhere),
+            size_bytes=len(payload),
+            batch_id="batch-server-forged",
+            sha256=hashlib.sha256(payload).hexdigest(),
+        )
+        self.start_server()
+
+        for path, body in (
+            (
+                "/api/quarantine/batches/batch-server-forged/rollback",
+                {"dry_run": False, "confirm": True},
+            ),
+            (
+                f"/api/quarantine/actions/{action_id}/rollback",
+                {"dry_run": False, "confirm": True},
+            ),
+            (
+                "/api/quarantine/batches/batch-server-forged/rollback",
+                {},
+            ),
+        ):
+            with self.subTest(path=path, body=body):
+                status, _headers, payload_response = self.json_call(
+                    "POST", path, body
+                )
+                self.assertEqual(status, 200)
+                result = payload_response["result"]
+                self.assertEqual(result["counts"]["blocked"], 1)
+                self.assertEqual(result["counts"]["planned"], 0)
+                self.assertEqual(result["counts"]["restored"], 0)
+                self.assertTrue(elsewhere.exists())
+                self.assertFalse(original.exists())
+                row = self.connection.execute(
+                    "SELECT status, restored_at FROM quarantine_actions "
+                    "WHERE action_id = ?",
+                    (action_id,),
+                ).fetchone()
+                self.assertEqual(row["status"], "quarantined")
+                self.assertIsNone(row["restored_at"])
+
+    def test_rollback_returns_busy_when_writer_lock_is_held(self) -> None:
+        source = (
+            self.drive
+            / "_QUARANTINE"
+            / "batch-server-busy"
+            / "Archive"
+            / "busy.bin"
+        )
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(b"quarantined while locked")
+        original = self.drive / "Archive" / "busy.bin"
+        action_id = self.add_quarantine_action(
+            file_id=None,
+            original_path=str(original),
+            quarantine_path=str(source),
+            size_bytes=len(b"quarantined while locked"),
+            batch_id="batch-server-busy",
+            sha256=hashlib.sha256(b"quarantined while locked").hexdigest(),
+        )
+        self.start_server()
+
+        with schema.writer_lock(self.connection):
+            status, _headers, preview = self.json_call(
+                "POST",
+                "/api/quarantine/batches/batch-server-busy/rollback",
+                {},
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(preview["result"]["counts"]["planned"], 1)
+
+            status, _headers, payload = self.json_call(
+                "POST",
+                "/api/quarantine/batches/batch-server-busy/rollback",
+                {"dry_run": False, "confirm": True},
+            )
+            self.assertEqual(status, 409)
+            self.assertEqual(payload["error"], "busy")
+            self.assertTrue(source.exists())
+            self.assertFalse(original.exists())
+            row = self.connection.execute(
+                "SELECT status FROM quarantine_actions WHERE action_id = ?",
+                (action_id,),
+            ).fetchone()
+            self.assertEqual(row["status"], "quarantined")
+
+        status, _headers, payload = self.json_call(
+            "POST",
+            f"/api/quarantine/actions/{action_id}/rollback",
+            {"dry_run": False, "confirm": True},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["result"]["counts"]["restored"], 1)
+        self.assertEqual(original.read_bytes(), b"quarantined while locked")
+
+    def test_override_returns_busy_when_writer_lock_is_held(self) -> None:
+        file_id, _path = self.add_file("locked.txt", content=b"locked")
+        decision_id = self.add_decision(
+            file_id, verdict="review", confidence=0.4
+        )
+        self.start_server()
+
+        with schema.writer_lock(self.connection):
+            status, _headers, payload = self.json_call(
+                "POST",
+                f"/api/decisions/{decision_id}/override",
+                {"verdict": "keep"},
+            )
+            self.assertEqual(status, 409)
+            self.assertEqual(payload["error"], "busy")
+            row = self.connection.execute(
+                "SELECT verdict, decision_source FROM triage_decisions "
+                "WHERE decision_id = ?",
+                (decision_id,),
+            ).fetchone()
+            self.assertEqual(row["verdict"], "review")
+            self.assertEqual(row["decision_source"], "llm")
+
+        status, _headers, payload = self.json_call(
+            "POST",
+            f"/api/decisions/{decision_id}/override",
+            {"verdict": "keep"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["decision"]["verdict"], "keep")
+        self.assertEqual(payload["decision"]["decision_source"], "operator")
+
+    def test_server_rollback_reconciles_prepared_move_before_restoring(self) -> None:
+        payload = b"server reconcile payload"
+        file_id, original = self.add_file(
+            "recover.bin", parent="Archive", content=payload
+        )
+        self.add_decision(file_id, verdict="quarantine", confidence=0.95)
+        destination = (
+            self.drive
+            / "_QUARANTINE"
+            / "batch-server-recover"
+            / "Archive"
+            / "recover.bin"
+        )
+        with mock.patch.object(
+            executor, "_finalize_move_audit", side_effect=CrashInjected("before finalize")
+        ):
+            with self.assertRaises(CrashInjected):
+                executor.execute_quarantine(
+                    self.connection,
+                    dry_run=False,
+                    drive_root=self.drive,
+                    batch_id="batch-server-recover",
+                    now=NOW,
+                )
+        self.assertFalse(original.exists())
+        self.assertEqual(destination.read_bytes(), payload)
+        self.assertEqual(self.connection.execute(
+            "SELECT COUNT(*) AS count FROM quarantine_actions"
+        ).fetchone()["count"], 0)
+        self.start_server()
+
+        status, _headers, response = self.json_call(
+            "POST",
+            "/api/quarantine/batches/batch-server-recover/rollback",
+            {"dry_run": False, "confirm": True},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(response["result"]["counts"]["restored"], 1)
+        self.assertEqual(original.read_bytes(), payload)
+        self.assertFalse(destination.exists())
+        action = self.connection.execute(
+            "SELECT status FROM quarantine_actions WHERE batch_id = 'batch-server-recover'"
+        ).fetchone()
+        self.assertEqual(action["status"], "restored")
+        journal = self.connection.execute(
+            "SELECT phase FROM quarantine_journal WHERE batch_id = 'batch-server-recover' "
+            "AND operation = 'move'"
+        ).fetchone()
+        self.assertEqual(journal["phase"], "moved")
+
+    def test_cross_origin_and_content_type_are_rejected(self) -> None:
+        file_id, _path = self.add_file("origin.txt", content=b"origin")
+        decision_id = self.add_decision(file_id)
+        self.start_server()
+
+        status, _headers, payload = self.json_call(
+            "POST",
+            f"/api/decisions/{decision_id}/override",
+            {"verdict": "keep"},
+            include_origin=False,
+        )
+        self.assertEqual(status, 403)
+        self.assertEqual(payload["error"], "forbidden_origin")
+
+        status, _headers, payload = self.json_call(
+            "POST",
+            f"/api/decisions/{decision_id}/override",
+            {"verdict": "keep"},
+            headers={"Origin": "http://evil.example"},
+        )
+        self.assertEqual(status, 403)
+        self.assertEqual(payload["error"], "forbidden_origin")
+
+        status, _headers, payload = self.json_call(
+            "POST",
+            f"/api/decisions/{decision_id}/override",
+            {"verdict": "keep"},
+            headers={"Content-Type": "text/plain"},
+        )
+        self.assertEqual(status, 415)
+        self.assertEqual(payload["error"], "unsupported_media_type")
+
+    def test_quarantine_batches_preview_then_restore(self) -> None:
+        file_id, path = self.add_file(
+            "old.iso", content=b"quarantine payload" * 8
+        )
+        self.add_decision(file_id, verdict="quarantine", confidence=0.95)
+        result = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-ui",
+        )
+        self.assertEqual(result.moved, 1)
+        self.assertFalse(path.exists())
+        self.start_server()
+
+        status, _headers, payload = self.json_call("GET", "/api/quarantine/batches")
+        self.assertEqual(status, 200)
+        batch = next(item for item in payload["batches"] if item["batch_id"] == "batch-ui")
+        self.assertEqual(batch["live_count"], 1)
+        self.assertGreater(batch["live_bytes"], 0)
+
+        status, _headers, detail = self.json_call(
+            "GET", "/api/quarantine/batches/batch-ui"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(len(detail["actions"]), 1)
+        self.assertEqual(detail["actions"][0]["status"], "quarantined")
+
+        status, _headers, preview = self.json_call(
+            "POST", "/api/quarantine/batches/batch-ui/rollback", {}
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(preview["dry_run"])
+        self.assertEqual(preview["result"]["counts"]["planned"], 1)
+        self.assertFalse(path.exists())
+
+        status, _headers, refused = self.json_call(
+            "POST",
+            "/api/quarantine/batches/batch-ui/rollback",
+            {"dry_run": False},
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(refused["error"], "approval_required")
+        self.assertFalse(path.exists())
+
+        status, _headers, restored = self.json_call(
+            "POST",
+            "/api/quarantine/batches/batch-ui/rollback",
+            {"dry_run": False, "confirm": True},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(restored["result"]["counts"]["restored"], 1)
+        self.assertTrue(path.exists())
+        action = self.connection.execute(
+            "SELECT status FROM quarantine_actions WHERE batch_id = 'batch-ui'"
+        ).fetchone()
+        self.assertEqual(action["status"], "restored")
+
+    def test_invalid_batch_ids_are_rejected_by_batch_routes(self) -> None:
+        self.start_server()
+        for path in (
+            "/api/quarantine/batches/..",
+            "/api/quarantine/batches/CON",
+            "/api/quarantine/batches/bad%2Fid",
+        ):
+            with self.subTest(path=path):
+                status, _headers, payload = self.json_call("GET", path)
+                self.assertEqual(status, 400)
+                self.assertEqual(payload["error"], "invalid_batch")
+        for path in (
+            "/api/quarantine/batches/../rollback",
+            "/api/quarantine/batches/CON/rollback",
+            "/api/quarantine/batches/bad%2Fid/rollback",
+        ):
+            with self.subTest(path=path):
+                status, _headers, payload = self.json_call(
+                    "POST",
+                    path,
+                    {"dry_run": False, "confirm": True},
+                )
+                self.assertEqual(status, 400)
+                self.assertEqual(payload["error"], "invalid_batch")
+
+    def test_single_file_rollback_endpoint(self) -> None:
+        file_id, path = self.add_file("single.txt", content=b"single file")
+        self.add_decision(file_id, verdict="quarantine", confidence=0.96)
+        executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-single",
+        )
+        action_id = int(
+            self.connection.execute(
+                "SELECT action_id FROM quarantine_actions WHERE batch_id = 'batch-single'"
+            ).fetchone()["action_id"]
+        )
+        self.start_server()
+
+        status, _headers, payload = self.json_call(
+            "POST",
+            f"/api/quarantine/actions/{action_id}/rollback",
+            {"dry_run": False, "confirm": True},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["result"]["counts"]["restored"], 1)
+        self.assertTrue(path.exists())
+
+    def test_end_to_end_fixture_workflow(self) -> None:
+        with synthetic_drives() as fixtures:
+            self._run_end_to_end(fixtures)
+
+    def _run_end_to_end(self, fixtures: Any) -> None:
+        # Extra standalone files are created before the scan so the whole pipeline
+        # sees them exactly like an operator's stray downloads.
+        loose = fixtures.d_mock / "Loose"
+        loose.mkdir(parents=True, exist_ok=True)
+        quarantine_me = loose / "quarantine-me.txt"
+        quarantine_me.write_text("stale installer notes\n", encoding="utf-8")
+        review_me = loose / "review-me.txt"
+        review_me.write_text("ambiguous fixture notes\n", encoding="utf-8")
+
+        def resolver(path: Any) -> scanner.VolumeIdentity:
+            name = Path(path).name
+            letter = name.split("_", 1)[0]
+            return scanner.VolumeIdentity(
+                root=str(path), serial=f"FAKE-{letter}", label=f"{letter}_mock"
+            )
+
+        # 1. scan
+        inventory = scanner.InventoryScanner(
+            self.connection, volume_resolver=resolver
+        )
+        stats = inventory.scan(
+            [str(fixtures.c_mock), str(fixtures.d_mock), str(fixtures.e_mock)]
+        )
+        self.assertGreater(stats.files_scanned, 10)
+
+        # 2. dedupe
+        dedupe_stats = dedupe.dedupe_configured(self.db_path, CONFIG_PATH)
+        self.assertGreaterEqual(dedupe_stats.duplicate_groups, 1)
+
+        # 3. deterministic analysis
+        rule_stats = rules.apply_rules(
+            self.connection, settings=rules.load_rule_settings(CONFIG_PATH)
+        )
+        self.assertGreater(rule_stats.decisions_written, 0)
+
+        # 4. dossiers / batches
+        dossier_settings = dossier.load_dossier_settings(CONFIG_PATH)
+        batches = dossier.build_batches(
+            self.connection, settings=dossier_settings, now=NOW
+        )
+        self.assertTrue(batches)
+
+        # 5. LLM verdicts replayed in-process (zero network)
+        responses: list[llm.HttpResponse] = []
+        for batch in batches:
+            verdicts: list[dict[str, Any]] = []
+            for unit in batch.dossiers:
+                path = str(unit.get("path", "")).lower()
+                if "quarantine-me.txt" in path:
+                    verdict = {
+                        "target_id": unit["target_id"],
+                        "verdict": "quarantine",
+                        "confidence": 0.97,
+                        "category": "stale_installer_or_download",
+                        "reason": "fixture stale installer",
+                    }
+                elif "review-me.txt" in path:
+                    verdict = {
+                        "target_id": unit["target_id"],
+                        "verdict": "review",
+                        "confidence": 0.35,
+                        "category": "ambiguous_data",
+                        "reason": "fixture ambiguity needs an operator",
+                    }
+                else:
+                    verdict = {
+                        "target_id": unit["target_id"],
+                        "verdict": "keep",
+                        "confidence": 0.99,
+                        "category": "active_project",
+                        "reason": "fixture active content",
+                    }
+                verdicts.append(verdict)
+            responses.append(
+                llm.HttpResponse(
+                    status=200,
+                    headers={},
+                    body=json.dumps(
+                        {
+                            "choices": [
+                                {
+                                    "message": {
+                                        "content": json.dumps({"verdicts": verdicts})
+                                    }
+                                }
+                            ]
+                        }
+                    ).encode("utf-8"),
+                )
+            )
+
+        settings = llm.LlmSettings(
+            base_url="http://127.0.0.1:11434/v1",
+            model="fixture-model",
+            max_retries=0,
+        )
+        transport = ReplayTransport(responses)
+        client = llm.TriageClient(settings, transport=transport)
+        llm_result = llm.triage_batches(
+            self.connection,
+            batches,
+            settings=settings,
+            client=client,
+            dossier_settings=dossier_settings,
+            now=NOW,
+        )
+        self.assertGreater(llm_result.decisions_written, 0)
+
+        review_row = self.connection.execute(
+            "SELECT d.decision_id, d.verdict, f.file_id FROM triage_decisions d "
+            "JOIN files f ON f.file_id = d.file_id WHERE f.abs_path = ?",
+            (str(review_me.resolve()),),
+        ).fetchone()
+        self.assertIsNotNone(review_row)
+        self.assertEqual(review_row["verdict"], "review")
+
+        # 6. execute the high-confidence quarantine inside the mock drive only
+        execute_result = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=fixtures.d_mock,
+            batch_id="e2e-batch",
+        )
+        self.assertGreaterEqual(execute_result.moved, 1)
+        self.assertFalse(quarantine_me.exists())
+        quarantined_copy = (
+            fixtures.d_mock
+            / "_QUARANTINE"
+            / "e2e-batch"
+            / "Loose"
+            / "quarantine-me.txt"
+        )
+        self.assertTrue(quarantined_copy.exists())
+
+        # 7. review override through the live API
+        self.start_server()
+        status, _headers, queue = self.json_call(
+            "GET", "/api/queue?verdict=review&q=review-me"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(queue["total"], 1)
+        review_decision = queue["items"][0]["decision_id"]
+        status, _headers, override = self.json_call(
+            "POST",
+            f"/api/decisions/{review_decision}/override",
+            {"verdict": "quarantine", "reason": "fixture operator accepted"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(override["decision"]["verdict"], "quarantine")
+        self.assertEqual(override["decision"]["decision_source"], "operator")
+
+        status, _headers, batches_payload = self.json_call(
+            "GET", "/api/quarantine/batches"
+        )
+        self.assertEqual(status, 200)
+        self.assertIn(
+            "e2e-batch",
+            [item["batch_id"] for item in batches_payload["batches"]],
+        )
+
+        # 8. rollback the executed batch
+        status, _headers, rollback = self.json_call(
+            "POST",
+            "/api/quarantine/batches/e2e-batch/rollback",
+            {"dry_run": False, "confirm": True},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(rollback["result"]["counts"]["restored"], 1)
+        self.assertTrue(quarantine_me.exists())
+        self.assertFalse(quarantined_copy.exists())
+
+        action = self.connection.execute(
+            "SELECT status FROM quarantine_actions WHERE batch_id = 'e2e-batch'"
+        ).fetchone()
+        self.assertEqual(action["status"], "restored")
+
+
+if __name__ == "__main__":
+    unittest.main()

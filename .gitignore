@@ -1,0 +1,39 @@
+# Local secrets and runtime artifacts - never commit
+.env
+.env.*
+!.env.example
+.runtime/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+operator_rules.jsonl
+logs/
+reports/
+*.report.json
+*.manifest.json
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Local planning notes - never commit
+docs/roadmaps/
+docs/handoffs/
