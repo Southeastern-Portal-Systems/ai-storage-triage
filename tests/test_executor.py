@@ -25,6 +25,7 @@ from unittest import mock
 
 import triage_cli as cli
 import triage_executor as executor
+import triage_executor_journal as journal
 import triage_guardrails as guardrails
 import triage_identity as identity
 import triage_scanner as scanner
@@ -5490,6 +5491,60 @@ class ExecutorDecompositionTests(unittest.TestCase):
                     ):
                         deletion_sites.append((path.name, node.name))
         self.assertEqual(deletion_sites, [("triage_executor_fs.py", "_delete_file")])
+
+
+class JournalDecompositionTests(unittest.TestCase):
+    def test_journal_facade_keeps_helper_api(self) -> None:
+        expected = (
+            "_JournalPathState",
+            "_action_matches_journal",
+            "_finalize_move_audit",
+            "_finalize_purge_audit",
+            "_finalize_rollback_audit",
+            "_has_journal_conflict",
+            "_journal_conflict_index",
+            "_journal_item_from_row",
+            "_journal_path_key",
+            "_journal_sha",
+            "_mark_journal_needs_operator",
+            "_mark_journal_terminal",
+            "_observe_journal_path",
+            "_purge_file_inventory_scope",
+            "_reconcile_action_hash",
+            "_reconcile_journal_entry",
+            "_reconcile_move_entry",
+            "_reconcile_purge_entry",
+            "_reconcile_quarantine_journal_locked",
+            "_reconcile_rollback_entry",
+            "_stored_action_hash",
+            "_validated_journal_paths",
+            "_verify_journal_file",
+            "_verify_stored_quarantine_source",
+            "reconcile_quarantine_journal",
+        )
+        for name in expected:
+            with self.subTest(name=name):
+                self.assertTrue(callable(getattr(journal, name)))
+        self.assertEqual(
+            set(journal._JOURNAL_ACTIVE_PHASES),
+            {"prepared", "rollback_prepared", "purge_prepared"},
+        )
+
+    def test_journal_modules_stay_below_line_guideline(self) -> None:
+        paths = sorted(REPO_ROOT.glob("triage_executor_journal*.py"))
+        self.assertEqual(
+            [path.name for path in paths],
+            [
+                "triage_executor_journal.py",
+                "triage_executor_journal_purge.py",
+                "triage_executor_journal_reconcile.py",
+                "triage_executor_journal_records.py",
+            ],
+        )
+        for path in paths:
+            with self.subTest(module=path.name):
+                lines = path.read_text(encoding="utf-8").splitlines()
+                self.assertLess(len(lines), 800)
 
 
 if __name__ == "__main__":
