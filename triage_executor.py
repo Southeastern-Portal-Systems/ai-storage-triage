@@ -2582,7 +2582,8 @@ def _candidate_rows(
     )
     sql = (
         "SELECT d.decision_id, d.file_id, d.group_id, d.decision_source, "
-        "       d.confidence, d.reason, f.abs_path, f.size_bytes AS db_size, "
+        "       d.target_type, d.category, d.confidence, d.reason, "
+        "       f.abs_path, f.size_bytes AS db_size, "
         "       f.mtime_utc, f.full_hash, f.drive_serial, f.status AS file_status "
         "FROM triage_decisions d "
         "JOIN files f ON f.file_id = d.file_id "
@@ -2745,6 +2746,26 @@ def _execute_quarantine_locked(
                 _block_decision(connection, int(row["decision_id"]), now_iso)
             continue
         original = _absolute(raw_original)
+        approval_reason = guardrails.ai_quarantine_requires_operator_approval(
+            decision_source=row["decision_source"],
+            target_type=row["target_type"],
+            category=row["category"],
+            filename=raw_original,
+        )
+        if approval_reason is not None:
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=original,
+                    quarantine_path="",
+                    size_bytes=size,
+                    status="blocked",
+                    reason=approval_reason,
+                )
+            )
+            if not dry_run:
+                _block_decision(connection, int(row["decision_id"]), now_iso)
+            continue
         if _has_journal_conflict(
             conflict_index,
             decision_id=int(row["decision_id"]),

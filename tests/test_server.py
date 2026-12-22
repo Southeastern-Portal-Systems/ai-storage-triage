@@ -131,12 +131,13 @@ class ServerTestCase(unittest.TestCase):
         source: str = "llm",
         status: str = "pending",
         group_id: int | None = None,
+        target_type: str | None = "file",
     ) -> int:
         cursor = self.connection.execute(
             "INSERT INTO triage_decisions ("
             "file_id, group_id, verdict, confidence, category, reason, "
-            "decision_source, status, created_at, updated_at"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "decision_source, status, created_at, updated_at, target_type"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 file_id,
                 group_id,
@@ -148,6 +149,7 @@ class ServerTestCase(unittest.TestCase):
                 status,
                 schema.utc_now_iso(),
                 schema.utc_now_iso(),
+                target_type,
             ),
         )
         self.connection.commit()
@@ -576,6 +578,66 @@ class ServerTestCase(unittest.TestCase):
         self.assertEqual(record["verdict"], "quarantine")
         self.assertEqual(record["source_decision_id"], decision_id)
         self.assertIn("Loose", record["path_prefix"])
+
+    def test_operator_overrides_approve_ai_folder_and_high_risk_quarantine(self) -> None:
+        folder_id, folder_path = self.add_file(
+            "tool.bin", parent="OldFolder", content=b"folder member"
+        )
+        photo_id, photo_path = self.add_file(
+            "family.jpg", parent="Photos", content=b"family photo"
+        )
+        folder_decision = self.add_decision(
+            folder_id,
+            verdict="review",
+            confidence=0.95,
+            category="stale_installer_or_download",
+            target_type="folder",
+        )
+        photo_decision = self.add_decision(
+            photo_id,
+            verdict="review",
+            confidence=0.95,
+            category="personal_archive",
+            target_type="file",
+        )
+        self.start_server()
+
+        for decision_id, target_type in (
+            (folder_decision, "folder"),
+            (photo_decision, "file"),
+        ):
+            with self.subTest(decision_id=decision_id):
+                status, _headers, payload = self.json_call(
+                    "POST",
+                    f"/api/decisions/{decision_id}/override",
+                    {
+                        "verdict": "quarantine",
+                        "reason": "operator approved AI cleanup candidate",
+                    },
+                )
+                self.assertEqual(status, 200)
+                decision = payload["decision"]
+                self.assertEqual(decision["verdict"], "quarantine")
+                self.assertEqual(decision["decision_source"], "operator")
+                self.assertEqual(decision["target_type"], target_type)
+
+        result = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-operator-approved",
+            now=NOW,
+        )
+        self.assertEqual(result.moved, 2)
+        self.assertEqual(result.blocked, 0)
+        self.assertFalse(folder_path.exists())
+        self.assertFalse(photo_path.exists())
+        actions = self.connection.execute(
+            "SELECT decision_source FROM quarantine_actions WHERE batch_id = ?",
+            ("batch-operator-approved",),
+        ).fetchall()
+        self.assertEqual(len(actions), 2)
+        self.assertTrue(all(row["decision_source"] == "operator" for row in actions))
 
     def test_override_rejects_protected_paths_and_applied_rows(self) -> None:
         protected_id = self.add_file_row(r"C:\Windows\win.ini")

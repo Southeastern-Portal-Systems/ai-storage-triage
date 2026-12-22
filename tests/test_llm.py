@@ -278,10 +278,12 @@ class LlmTestCase(unittest.TestCase):
         rows = self.decisions()
         self.assertEqual(rows[first]["decision_source"], "llm")
         self.assertEqual(rows[first]["verdict"], "keep")
+        self.assertEqual(rows[first]["target_type"], "file")
         self.assertAlmostEqual(rows[first]["confidence"], 0.92)
         self.assertEqual(rows[second]["verdict"], "quarantine")
         self.assertEqual(rows[second]["category"], "regenerable_build_artifact")
         self.assertEqual(rows[second]["status"], "pending")
+        self.assertEqual(rows[second]["target_type"], "file")
 
         batch_rows = self.batch_rows()
         self.assertEqual(len(batch_rows), 1)
@@ -682,6 +684,7 @@ class LlmTestCase(unittest.TestCase):
             row = self.decisions()[file_id]
             self.assertEqual(row["decision_source"], "llm")
             self.assertEqual(row["verdict"], "review")
+            self.assertEqual(row["target_type"], "duplicate_group")
             self.assertIn("downgraded", row["reason"])
 
     def test_folder_target_members_receive_folder_verdict(self) -> None:
@@ -722,8 +725,73 @@ class LlmTestCase(unittest.TestCase):
         self.assertEqual(result.decisions_written, 2)
         rows = self.decisions()
         for file_id in (first, second):
-            self.assertEqual(rows[file_id]["verdict"], "quarantine")
+            self.assertEqual(rows[file_id]["verdict"], "review")
             self.assertEqual(rows[file_id]["decision_source"], "llm")
+            self.assertEqual(rows[file_id]["target_type"], "folder")
+            self.assertIn("downgraded", rows[file_id]["reason"])
+
+    def test_high_risk_llm_quarantine_is_downgraded_but_regenerable_is_kept(
+        self,
+    ) -> None:
+        photo = self.add_file("photos/family.jpg")
+        document = self.add_file("papers/lease.pdf")
+        personal = self.add_file("archive/family.bin")
+        build = self.add_file("build/output.bin")
+        stale = self.add_file("downloads/installer.bin")
+
+        transport = RecordedTransport(
+            [
+                chat_response(
+                    verdicts=[
+                        verdict(
+                            f"file:{photo}",
+                            decision="quarantine",
+                            confidence=0.99,
+                            category="stale_installer_or_download",
+                        ),
+                        verdict(
+                            f"file:{document}",
+                            decision="quarantine",
+                            confidence=0.99,
+                            category="stale_installer_or_download",
+                        ),
+                        verdict(
+                            f"file:{personal}",
+                            decision="quarantine",
+                            confidence=0.99,
+                            category="personal_archive",
+                        ),
+                        verdict(
+                            f"file:{build}",
+                            decision="quarantine",
+                            confidence=0.99,
+                            category="regenerable_build_artifact",
+                        ),
+                        verdict(
+                            f"file:{stale}",
+                            decision="quarantine",
+                            confidence=0.99,
+                            category="stale_installer_or_download",
+                        ),
+                    ]
+                )
+            ]
+        )
+
+        result = self.run_batches([self.batch(0, [photo, document, personal, build, stale])], transport)
+
+        self.assertEqual(result.decisions_written, 5)
+        rows = self.decisions()
+        for file_id in (photo, document, personal):
+            with self.subTest(file_id=file_id):
+                self.assertEqual(rows[file_id]["verdict"], "review")
+                self.assertEqual(rows[file_id]["decision_source"], "llm")
+                self.assertEqual(rows[file_id]["target_type"], "file")
+                self.assertIn("operator approval", rows[file_id]["reason"])
+        for file_id in (build, stale):
+            with self.subTest(file_id=file_id):
+                self.assertEqual(rows[file_id]["verdict"], "quarantine")
+                self.assertEqual(rows[file_id]["decision_source"], "llm")
 
     # -- schema / idempotency --------------------------------------------
 

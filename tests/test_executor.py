@@ -81,6 +81,8 @@ class ExecutorTestCase(unittest.TestCase):
         mtime_utc: str | None = None,
         inode_id: str | None = None,
         nlink: int = 1,
+        category: str = "stale_installer_or_download",
+        target_type: str | None = "file",
     ) -> int:
         file_id = insert_file_row(
             self.connection,
@@ -95,18 +97,20 @@ class ExecutorTestCase(unittest.TestCase):
         self.connection.execute(
             "INSERT INTO triage_decisions ("
             "file_id, group_id, verdict, confidence, category, reason, "
-            "decision_source, status, created_at, updated_at"
-            ") VALUES (?, ?, ?, ?, 'stale_installer_or_download', ?, ?, ?, ?, ?)",
+            "decision_source, status, created_at, updated_at, target_type"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 file_id,
                 group_id,
                 verdict,
                 confidence,
+                category,
                 "synthetic executor fixture",
                 source,
                 status,
                 schema.utc_now_iso(),
                 schema.utc_now_iso(),
+                target_type,
             ),
         )
         self.connection.commit()
@@ -935,6 +939,101 @@ class ExecutorTestCase(unittest.TestCase):
         self.assertEqual(rows[0]["confidence"], 0.95)
         self.assertEqual(rows[0]["status"], "quarantined")
         self.assertIsNotNone(rows[0]["moved_at"])
+
+    def test_forged_ai_folder_and_high_risk_quarantine_is_refused(self) -> None:
+        folder_member = self.write("Projects/Old/tool.bin", b"folder member")
+        photo = self.write("Photos/family.jpg", b"family photo")
+        personal = self.write("Archive/private.bin", b"private archive")
+        folder_id = self.add_decision(
+            folder_member,
+            confidence=0.99,
+            source="llm",
+            target_type="folder",
+            category="stale_installer_or_download",
+        )
+        photo_id = self.add_decision(
+            photo,
+            confidence=0.99,
+            source="llm",
+            target_type="file",
+            category="stale_installer_or_download",
+        )
+        personal_id = self.add_decision(
+            personal,
+            confidence=0.99,
+            source="llm",
+            target_type="file",
+            category="personal_archive",
+        )
+
+        dry_run = executor.execute_quarantine(
+            self.connection,
+            dry_run=True,
+            drive_root=self.drive,
+            batch_id="batch-ai-gate-dry",
+            now=NOW,
+        )
+        self.assertEqual(dry_run.blocked, 3)
+        self.assertEqual(dry_run.moved, 0)
+        for file_id in (folder_id, photo_id, personal_id):
+            self.assertEqual(self.decision(file_id)["status"], "pending")
+            self.assertEqual(self.decision(file_id)["verdict"], "quarantine")
+            self.assertEqual(self.decision(file_id)["decision_source"], "llm")
+
+        applied = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-ai-gate",
+            now=NOW,
+        )
+        self.assertEqual(applied.blocked, 3)
+        self.assertEqual(applied.moved, 0)
+        for path in (folder_member, photo, personal):
+            self.assertTrue(path.exists())
+        self.assertFalse((self.drive / "_QUARANTINE").exists())
+        self.assertEqual(self.actions(), [])
+        self.assertEqual(self.journals(), [])
+        for file_id in (folder_id, photo_id, personal_id):
+            self.assertEqual(self.decision(file_id)["status"], "blocked_by_guardrail")
+            self.assertEqual(self.decision(file_id)["verdict"], "quarantine")
+            self.assertEqual(self.decision(file_id)["decision_source"], "llm")
+            self.assertEqual(self.file_status(file_id), "active")
+
+    def test_rule_and_operator_high_risk_or_folder_decisions_remain_eligible(self) -> None:
+        rule_photo = self.write("Photos/rule-copy.jpg", b"rule approved")
+        operator_folder = self.write("Projects/Operator/tool.bin", b"operator approved")
+        rule_id = self.add_decision(
+            rule_photo,
+            confidence=0.99,
+            source="rule",
+            target_type="folder",
+            category="personal_archive",
+        )
+        operator_id = self.add_decision(
+            operator_folder,
+            confidence=1.0,
+            source="operator",
+            target_type="folder",
+            category="personal_archive",
+        )
+
+        result = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-human-approved",
+            now=NOW,
+        )
+
+        self.assertEqual(result.moved, 2)
+        self.assertEqual(result.blocked, 0)
+        self.assertFalse(rule_photo.exists())
+        self.assertFalse(operator_folder.exists())
+        self.assertEqual(self.decision(rule_id)["status"], "applied")
+        self.assertEqual(self.decision(operator_id)["status"], "applied")
+        self.assertEqual(self.file_status(rule_id), "quarantined")
+        self.assertEqual(self.file_status(operator_id), "quarantined")
 
     def test_forged_protected_path_is_blocked_at_execution_time(self) -> None:
         windows_root = os.path.splitdrive(os.getcwd())[0] + os.sep

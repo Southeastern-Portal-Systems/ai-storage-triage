@@ -477,8 +477,8 @@ def apply_rules(
             connection.execute(
                 "INSERT INTO triage_decisions ("
                 "file_id, group_id, verdict, confidence, category, reason, "
-                "decision_source, status, created_at, updated_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, 'rule', 'pending', ?, ?) "
+                "decision_source, status, created_at, updated_at, target_type"
+                ") VALUES (?, ?, ?, ?, ?, ?, 'rule', 'pending', ?, ?, 'file') "
                 "ON CONFLICT(file_id) DO UPDATE SET "
                 "group_id = excluded.group_id, "
                 "verdict = excluded.verdict, "
@@ -487,7 +487,8 @@ def apply_rules(
                 "reason = excluded.reason, "
                 "decision_source = 'rule', "
                 "status = 'pending', "
-                "updated_at = excluded.updated_at",
+                "updated_at = excluded.updated_at, "
+                "target_type = 'file'",
                 (
                     file_id,
                     decision.group_id,

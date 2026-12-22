@@ -365,7 +365,8 @@ def _group_payloads(
 
 _QUEUE_SELECT = (
     "SELECT d.decision_id, d.file_id, d.group_id, d.verdict, d.confidence, "
-    "       d.category, d.reason, d.decision_source, d.status AS decision_status, "
+    "       d.category, d.reason, d.decision_source, d.target_type, "
+    "       d.status AS decision_status, "
     "       f.abs_path, f.parent_dir, f.filename, f.size_bytes, f.mtime_utc, "
     "       f.drive_label, f.status AS file_status, "
     "       q.batch_id AS quarantine_batch_id, "
@@ -388,6 +389,7 @@ def _queue_item(row: sqlite3.Row, group: dict[str, Any] | None) -> dict[str, Any
         "category": row["category"],
         "reason": row["reason"],
         "decision_source": row["decision_source"],
+        "target_type": row["target_type"],
         "decision_status": row["decision_status"],
         "abs_path": row["abs_path"],
         "parent_dir": row["parent_dir"],
@@ -669,7 +671,8 @@ def override_decision(
     with connection:
         connection.execute(
             "UPDATE triage_decisions SET verdict = ?, confidence = ?, category = ?, "
-            "reason = ?, decision_source = 'operator', status = 'pending', "
+            "reason = ?, decision_source = 'operator', "
+            "target_type = COALESCE(target_type, 'file'), status = 'pending', "
             "updated_at = ? WHERE decision_id = ?",
             (
                 verdict,

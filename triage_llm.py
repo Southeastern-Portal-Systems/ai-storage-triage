@@ -908,9 +908,11 @@ def persist_verdicts(
     """Write verdicts as ``decision_source='llm'`` rows without clobbering operators.
 
     Existing ``operator`` decisions and concrete ``rule`` decisions are never
-    overwritten.  A group-level ``quarantine`` is downgraded to ``review`` because
-    the group dossier does not identify which copy is canonical; per-file surgery is
-    intentionally deferred to the Phase 5 executor and human review.
+    overwritten.  Group-level and folder-level ``quarantine`` verdicts are
+    downgraded to ``review``: a group dossier does not identify the canonical copy,
+    and folder or high-risk personal media/document targets require explicit
+    operator approval.  Per-file surgery remains deferred to the executor and
+    human review.
     """
 
     if connection.row_factory is None:
@@ -929,17 +931,41 @@ def persist_verdicts(
             "FROM triage_decisions"
         ).fetchall()
     }
+    file_names = {
+        int(row["file_id"]): str(row["filename"] or row["abs_path"] or "")
+        for row in connection.execute(
+            "SELECT file_id, filename, abs_path FROM files"
+        ).fetchall()
+    }
     folder_members: dict[str, tuple[int, ...]] | None = None
     stats = PersistStats()
 
     with connection:
         for verdict in verdicts:
+            target_type: str | None = None
             if verdict.target_id.startswith("folder:"):
+                target_type = "folder"
                 if folder_members is None:
                     folder_members = dossier.folder_target_members(
                         connection, settings=dossier_settings, now=current
                     )
                 file_ids = tuple(folder_members.get(verdict.target_id, ()))
+            elif verdict.target_id.startswith("group:"):
+                target_type = "duplicate_group"
+                file_ids = resolve_target_file_ids(
+                    connection,
+                    verdict.target_id,
+                    now=current,
+                    dossier_settings=dossier_settings,
+                )
+            elif verdict.target_id.startswith("file:"):
+                target_type = "file"
+                file_ids = resolve_target_file_ids(
+                    connection,
+                    verdict.target_id,
+                    now=current,
+                    dossier_settings=dossier_settings,
+                )
             else:
                 file_ids = resolve_target_file_ids(
                     connection,
@@ -962,7 +988,27 @@ def persist_verdicts(
                     group_id = None
                 if effective_verdict == "quarantine":
                     effective_verdict = "review"
-                    suffix = " [group-level quarantine downgraded to review for per-file safety]"
+                    suffix = " [group-level quarantine downgraded to review pending operator approval]"
+                    reason = (reason[: MAX_REASON_CHARS - len(suffix)] + suffix)
+                    stats.downgraded += 1
+            elif target_type == "folder" and effective_verdict == "quarantine":
+                effective_verdict = "review"
+                suffix = " [folder-level quarantine downgraded to review pending operator approval]"
+                reason = (reason[: MAX_REASON_CHARS - len(suffix)] + suffix)
+                stats.downgraded += 1
+            elif effective_verdict == "quarantine":
+                approval_reason = guardrails.ai_quarantine_requires_operator_approval(
+                    decision_source="llm",
+                    target_type=target_type,
+                    category=verdict.category,
+                    filename=file_names.get(file_ids[0], ""),
+                )
+                if approval_reason is not None:
+                    effective_verdict = "review"
+                    suffix = (
+                        " [high-risk quarantine downgraded to review pending "
+                        "operator approval]"
+                    )
                     reason = (reason[: MAX_REASON_CHARS - len(suffix)] + suffix)
                     stats.downgraded += 1
 
@@ -985,8 +1031,8 @@ def persist_verdicts(
                 connection.execute(
                     "INSERT INTO triage_decisions ("
                     "file_id, group_id, verdict, confidence, category, reason, "
-                    "decision_source, status, created_at, updated_at"
-                    ") VALUES (?, ?, ?, ?, ?, ?, 'llm', 'pending', ?, ?) "
+                    "decision_source, status, created_at, updated_at, target_type"
+                    ") VALUES (?, ?, ?, ?, ?, ?, 'llm', 'pending', ?, ?, ?) "
                     "ON CONFLICT(file_id) DO UPDATE SET "
                     "group_id = COALESCE(excluded.group_id, triage_decisions.group_id), "
                     "verdict = excluded.verdict, "
@@ -995,7 +1041,8 @@ def persist_verdicts(
                     "reason = excluded.reason, "
                     "decision_source = 'llm', "
                     "status = 'pending', "
-                    "updated_at = excluded.updated_at",
+                    "updated_at = excluded.updated_at, "
+                    "target_type = excluded.target_type",
                     (
                         file_id,
                         group_id,
@@ -1005,6 +1052,7 @@ def persist_verdicts(
                         reason,
                         now_iso,
                         now_iso,
+                        target_type,
                     ),
                 )
                 stats.written += 1

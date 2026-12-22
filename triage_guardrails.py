@@ -53,6 +53,113 @@ REDACTED = "[REDACTED]"
 REDACTED_ENV_FILE = "[REDACTED_ENV_FILE]"
 QUARANTINE_MIN_CONFIDENCE_FLOOR = 0.90
 
+# AI-only quarantine approval gates.  Folder targets and high-risk personal
+# media/document files must never be auto-quarantined from an LLM verdict alone;
+# a persisted LLM verdict is downgraded to review and the executor refuses a
+# forged quarantine row unless an operator explicitly approved it.
+AI_APPROVAL_REQUIRED_TARGET_TYPES: frozenset[str] = frozenset({"folder"})
+HIGH_RISK_AI_QUARANTINE_CATEGORIES: frozenset[str] = frozenset({"personal_archive"})
+HIGH_RISK_AI_QUARANTINE_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        # Images and camera/design media
+        ".jpg",
+        ".jpeg",
+        ".png",
+        ".gif",
+        ".bmp",
+        ".tif",
+        ".tiff",
+        ".webp",
+        ".heic",
+        ".heif",
+        ".avif",
+        ".raw",
+        ".cr2",
+        ".cr3",
+        ".nef",
+        ".arw",
+        ".dng",
+        ".orf",
+        ".rw2",
+        ".raf",
+        ".psd",
+        ".ai",
+        # Audio and video
+        ".mp3",
+        ".wav",
+        ".flac",
+        ".aac",
+        ".m4a",
+        ".ogg",
+        ".wma",
+        ".aiff",
+        ".mp4",
+        ".mov",
+        ".avi",
+        ".mkv",
+        ".wmv",
+        ".m4v",
+        ".mpg",
+        ".mpeg",
+        ".webm",
+        ".3gp",
+        ".mts",
+        ".m2ts",
+        # Personal/unique documents
+        ".pdf",
+        ".doc",
+        ".docx",
+        ".odt",
+        ".rtf",
+        ".xls",
+        ".xlsx",
+        ".ods",
+        ".ppt",
+        ".pptx",
+        ".odp",
+        ".epub",
+        ".mobi",
+        ".pages",
+        ".numbers",
+        ".key",
+    }
+)
+
+
+def ai_quarantine_requires_operator_approval(
+    *,
+    decision_source: object,
+    target_type: object,
+    category: object,
+    filename: object,
+) -> str | None:
+    """Return a refusal reason for AI-only quarantine, or ``None`` if allowed.
+
+    Rule and operator decisions keep their existing behavior.  For ``llm``
+    decisions, folder targets, high-risk categories, and high-risk
+    media/document extensions require explicit operator approval.
+    """
+
+    if str(decision_source or "").strip().casefold() != "llm":
+        return None
+    target = str(target_type or "").strip().casefold()
+    if target in AI_APPROVAL_REQUIRED_TARGET_TYPES:
+        return "AI-only folder quarantine requires explicit operator approval"
+    category_text = str(category or "").strip().casefold()
+    if category_text in HIGH_RISK_AI_QUARANTINE_CATEGORIES:
+        return (
+            "AI-only quarantine of high-risk personal media/document category "
+            f"'{category_text}' requires explicit operator approval"
+        )
+    name = os.path.basename(str(filename or "").strip())
+    extension = os.path.splitext(name)[1].casefold()
+    if extension in HIGH_RISK_AI_QUARANTINE_EXTENSIONS:
+        return (
+            "AI-only quarantine of high-risk personal media/document type "
+            f"'{extension}' requires explicit operator approval"
+        )
+    return None
+
 # --------------------------------------------------------------------------- #
 # Deny-list definitions
 # --------------------------------------------------------------------------- #
