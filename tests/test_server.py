@@ -509,6 +509,36 @@ class ServerTestCase(unittest.TestCase):
         self.assertTrue(first_path.exists())
         self.assertTrue(second_path.exists())
 
+    def test_api_queue_rejects_confidence_filter_below_floor(self) -> None:
+        first_id, _first_path = self.add_file("floor-first.bin", content=b"first")
+        second_id, _second_path = self.add_file("floor-second.bin", content=b"second")
+        self.add_decision(first_id, verdict="quarantine", confidence=0.90)
+        self.add_decision(second_id, verdict="quarantine", confidence=0.95)
+        self.start_server()
+
+        for value in ("0.0", "0.5", "0.899"):
+            with self.subTest(value=value):
+                status, _headers, payload = self.json_call(
+                    "GET", f"/api/queue?min_confidence={value}"
+                )
+                self.assertEqual(status, 400)
+                self.assertEqual(payload["error"], "invalid_filter")
+                self.assertIn("0.90", payload["detail"])
+
+        status, _headers, payload = self.json_call(
+            "GET", "/api/queue?min_confidence=0.90"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["total"], 2)
+        self.assertEqual(payload["filters"]["min_confidence"], 0.90)
+
+        status, _headers, payload = self.json_call(
+            "GET", "/api/queue?min_confidence=0.95"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["total"], 1)
+        self.assertEqual(payload["items"][0]["confidence"], 0.95)
+
     def test_override_persists_operator_decision_and_rule(self) -> None:
         file_id, _path = self.add_file("review-me.txt", content=b"review")
         decision_id = self.add_decision(file_id, verdict="review", confidence=0.2)

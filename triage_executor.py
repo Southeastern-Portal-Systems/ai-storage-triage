@@ -50,7 +50,8 @@ import triage_guardrails as guardrails
 import triage_schema as schema
 
 QUARANTINE_FOLDER_NAME = "_QUARANTINE"
-DEFAULT_MIN_CONFIDENCE = 0.90
+MIN_CONFIDENCE_FLOOR = guardrails.QUARANTINE_MIN_CONFIDENCE_FLOOR
+DEFAULT_MIN_CONFIDENCE = MIN_CONFIDENCE_FLOOR
 DEFAULT_PURGE_AFTER_DAYS = 30
 COPY_CHUNK_BYTES = 1024 * 1024
 _PARTIAL_PREFIX = ".triage-part-"
@@ -2576,6 +2577,9 @@ def _candidate_rows(
     min_confidence: float,
     limit: int | None,
 ) -> Sequence[sqlite3.Row]:
+    threshold = guardrails.validate_quarantine_min_confidence(
+        min_confidence, label="min_confidence"
+    )
     sql = (
         "SELECT d.decision_id, d.file_id, d.group_id, d.decision_source, "
         "       d.confidence, d.reason, f.abs_path, f.size_bytes AS db_size, "
@@ -2588,7 +2592,7 @@ def _candidate_rows(
         "  AND f.status = 'active' "
         "ORDER BY d.confidence DESC, d.decision_id ASC"
     )
-    params: list[Any] = [float(min_confidence)]
+    params: list[Any] = [threshold]
     if limit is not None:
         sql += " LIMIT ?"
         params.append(int(limit))
@@ -2643,12 +2647,15 @@ def execute_quarantine(
     ``drive_root`` changes the base used to preserve relative paths and defaults
     to each file's volume root.  Tests pass a synthetic drive root so nothing can
     ever touch a real volume.  ``quarantine_root`` is accepted only with an explicit
-    ``drive_root`` and must equal ``<drive_root>/_QUARANTINE``.  Mutating calls
-    acquire the database single-writer lock; dry runs stay read-only.
+    ``drive_root`` and must equal ``<drive_root>/_QUARANTINE``.  ``min_confidence``
+    cannot be lowered below the immutable 0.90 floor; calls below it raise
+    :class:`ValueError` before any lock, database, or filesystem mutation.  Mutating
+    calls acquire the database single-writer lock; dry runs stay read-only.
     """
 
-    if not (0.0 <= float(min_confidence) <= 1.0):
-        raise ValueError("min_confidence must be between 0.0 and 1.0")
+    min_confidence = guardrails.validate_quarantine_min_confidence(
+        min_confidence, label="min_confidence"
+    )
     if limit is not None and int(limit) < 0:
         raise ValueError("limit must be non-negative")
     validate_quarantine_root(drive_root, quarantine_root)
@@ -2686,8 +2693,9 @@ def _execute_quarantine_locked(
 ) -> QuarantineResult:
     if connection.row_factory is None:
         connection.row_factory = sqlite3.Row
-    if not (0.0 <= float(min_confidence) <= 1.0):
-        raise ValueError("min_confidence must be between 0.0 and 1.0")
+    min_confidence = guardrails.validate_quarantine_min_confidence(
+        min_confidence, label="min_confidence"
+    )
     if limit is not None and int(limit) < 0:
         raise ValueError("limit must be non-negative")
 

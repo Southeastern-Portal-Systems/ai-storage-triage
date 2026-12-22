@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import math
 import os
 import re
 import stat
@@ -50,6 +51,7 @@ CLOUD_PLACEHOLDER_ATTRIBUTES = (
 
 REDACTED = "[REDACTED]"
 REDACTED_ENV_FILE = "[REDACTED_ENV_FILE]"
+QUARANTINE_MIN_CONFIDENCE_FLOOR = 0.90
 
 # --------------------------------------------------------------------------- #
 # Deny-list definitions
@@ -1514,13 +1516,44 @@ def _retain_floor(
         )
 
 
+def validate_quarantine_min_confidence(
+    value: Any, *, label: str = "llm.quarantine_min_confidence"
+) -> float:
+    """Return a validated quarantine threshold or raise :class:`ValueError`.
+
+    The 0.90 floor is immutable: callers may raise the threshold up to 1.0, but
+    config, CLI, API, and executor paths cannot lower, disable, or type-bypass it.
+    """
+
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(
+            f"{label} must be a number between "
+            f"{QUARANTINE_MIN_CONFIDENCE_FLOOR:.2f} and 1.0"
+        )
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(
+            f"{label} must be a finite number between "
+            f"{QUARANTINE_MIN_CONFIDENCE_FLOOR:.2f} and 1.0"
+        )
+    if number < QUARANTINE_MIN_CONFIDENCE_FLOOR:
+        raise ValueError(
+            f"{label} cannot be below the immutable "
+            f"{QUARANTINE_MIN_CONFIDENCE_FLOOR:.2f} confidence floor"
+        )
+    if number > 1.0:
+        raise ValueError(f"{label} must be <= 1.0")
+    return number
+
+
 def validate_config(config: Mapping[str, Any]) -> None:
     """Validate the safety-critical shape of ``triage.config.json``.
 
     Raises :class:`ConfigError` without echoing secret values.  Additional keys are
     allowed for forward compatibility; safety invariants are not optional.  Config
     deny-list arrays may add entries beyond the hardcoded floors but cannot remove
-    them or disable ``immutable``.
+    them or disable ``immutable``; ``llm.quarantine_min_confidence`` must be an
+    explicit number at or above the immutable 0.90 floor.
     """
 
     if not isinstance(config, Mapping):
@@ -1533,6 +1566,17 @@ def validate_config(config: Mapping[str, Any]) -> None:
         raise ConfigError("secrets.provider must be 'infisical'")
     if secrets.get("forbid_dotenv") is not True:
         raise ConfigError("secrets.forbid_dotenv must be true")
+
+    llm = config.get("llm")
+    if not isinstance(llm, Mapping):
+        raise ConfigError("llm section is required")
+    try:
+        validate_quarantine_min_confidence(
+            llm.get("quarantine_min_confidence"),
+            label="llm.quarantine_min_confidence",
+        )
+    except ValueError as error:
+        raise ConfigError(str(error)) from error
 
     scan = config.get("scan")
     if not isinstance(scan, Mapping) or not isinstance(scan.get("roots"), list):

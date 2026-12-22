@@ -1689,6 +1689,155 @@ class ExecutorTestCase(unittest.TestCase):
         with self.assertRaises(ValueError):
             executor.execute_quarantine(self.connection, min_confidence=1.5)
 
+    def test_confidence_floor_rejects_below_090_before_mutation(self) -> None:
+        path = self.write("Archive/floor-rejected.bin", b"floor payload")
+        file_id = self.add_decision(path, confidence=0.99)
+        lock_path = schema.writer_lock_path(self.connection)
+
+        for value in (
+            0.0,
+            0.5,
+            0.899,
+            -0.1,
+            True,
+            "0.5",
+            None,
+            float("nan"),
+            float("inf"),
+        ):
+            for dry_run in (True, False):
+                with self.subTest(value=value, dry_run=dry_run):
+                    with (
+                        mock.patch.object(
+                            executor,
+                            "_execute_quarantine_locked",
+                            side_effect=AssertionError("locked executor must not run"),
+                        ),
+                        mock.patch.object(
+                            schema,
+                            "writer_lock",
+                            side_effect=AssertionError("writer lock must not run"),
+                        ),
+                    ):
+                        with self.assertRaises(ValueError) as raised:
+                            executor.execute_quarantine(
+                                self.connection,
+                                min_confidence=value,  # type: ignore[arg-type]
+                                dry_run=dry_run,
+                                drive_root=self.drive,
+                                batch_id="batch-floor-rejected",
+                                now=NOW,
+                            )
+                    self.assertIn("0.90", str(raised.exception))
+
+        self.assertTrue(path.exists())
+        self.assertEqual(path.read_bytes(), b"floor payload")
+        self.assertFalse((self.drive / "_QUARANTINE").exists())
+        self.assertFalse(lock_path.exists())
+        self.assertEqual(self.actions(), [])
+        self.assertEqual(self.journals(), [])
+        self.assertEqual(self.decision(file_id)["status"], "pending")
+        self.assertEqual(self.file_status(file_id), "active")
+
+    def test_confidence_floor_allows_090_and_above(self) -> None:
+        below = self.write("Archive/below-090.bin", b"below")
+        at_floor = self.write("Archive/at-090.bin", b"at-floor")
+        above = self.write("Archive/above-090.bin", b"above")
+        below_id = self.add_decision(below, confidence=0.899)
+        at_id = self.add_decision(at_floor, confidence=0.90)
+        above_id = self.add_decision(above, confidence=0.96)
+
+        floor_result = executor.execute_quarantine(
+            self.connection,
+            min_confidence=0.90,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-floor-090",
+            now=NOW,
+        )
+        self.assertEqual(floor_result.moved, 2)
+        self.assertEqual(floor_result.blocked, 0)
+        self.assertFalse(at_floor.exists())
+        self.assertFalse(above.exists())
+        self.assertTrue(below.exists())
+        self.assertEqual(self.decision(at_id)["status"], "applied")
+        self.assertEqual(self.decision(above_id)["status"], "applied")
+        self.assertEqual(self.decision(below_id)["status"], "pending")
+
+        middle = self.write("Archive/mid-090.bin", b"mid")
+        high = self.write("Archive/high-095.bin", b"high")
+        mid_id = self.add_decision(middle, confidence=0.90)
+        high_id = self.add_decision(high, confidence=0.95)
+
+        high_result = executor.execute_quarantine(
+            self.connection,
+            min_confidence=0.95,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-floor-095",
+            now=NOW,
+        )
+        self.assertEqual(high_result.moved, 1)
+        self.assertEqual(high_result.blocked, 0)
+        self.assertFalse(high.exists())
+        self.assertTrue(middle.exists())
+        self.assertEqual(self.decision(high_id)["status"], "applied")
+        self.assertEqual(self.decision(mid_id)["status"], "pending")
+
+    def test_cli_rejects_confidence_below_floor_before_database_writes(self) -> None:
+        missing_db = self.root / "never-created-floor.sqlite3"
+        for value in ("0.0", "0.5", "0.899"):
+            with self.subTest(value=value):
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    code = cli.main(
+                        [
+                            "execute",
+                            "--db",
+                            str(missing_db),
+                            "--drive-root",
+                            str(self.drive),
+                            "--batch-id",
+                            "batch-cli-floor",
+                            "--min-confidence",
+                            value,
+                            "--apply",
+                        ]
+                    )
+                self.assertEqual(code, 1)
+                self.assertFalse(missing_db.exists())
+                self.assertFalse((self.drive / "_QUARANTINE").exists())
+                self.assertIn("0.90", stderr.getvalue())
+
+        config = json.loads(
+            (REPO_ROOT / "config" / "triage.config.json").read_text(encoding="utf-8")
+        )
+        for bad_value in (None, False, 0.5):
+            with self.subTest(config_value=bad_value):
+                bad_config = self.root / f"bad-config-{bad_value}.json"
+                config["llm"]["quarantine_min_confidence"] = bad_value
+                bad_config.write_text(json.dumps(config), encoding="utf-8")
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    code = cli.main(
+                        [
+                            "execute",
+                            "--config",
+                            str(bad_config),
+                            "--db",
+                            str(missing_db),
+                            "--drive-root",
+                            str(self.drive),
+                            "--batch-id",
+                            "batch-cli-floor-config",
+                            "--apply",
+                        ]
+                    )
+                self.assertEqual(code, 1)
+                self.assertFalse(missing_db.exists())
+                self.assertFalse((self.drive / "_QUARANTINE").exists())
+                self.assertIn("llm.quarantine_min_confidence", stderr.getvalue())
+
     def test_dry_run_operations_do_not_create_lock_file(self) -> None:
         path = self.write("Archive/preview-only.bin", b"preview payload")
         self.add_decision(path)

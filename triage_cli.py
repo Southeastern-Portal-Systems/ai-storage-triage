@@ -137,7 +137,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--min-confidence",
         type=float,
         default=None,
-        help="confidence gate (default: llm.quarantine_min_confidence, 0.90)",
+        help=(
+            "confidence gate (default: llm.quarantine_min_confidence; "
+            "cannot be below 0.90)"
+        ),
     )
     execute.add_argument("--batch-id", default=None, help="override batch id")
     execute.add_argument(
@@ -282,6 +285,9 @@ def _run_execute(args: argparse.Namespace, config: dict[str, Any]) -> int:
             if isinstance(llm_config, dict)
             else executor.DEFAULT_MIN_CONFIDENCE
         )
+    minimum = guardrails.validate_quarantine_min_confidence(
+        minimum, label="min_confidence"
+    )
     if args.batch_id is not None:
         executor.validate_batch_id(args.batch_id)
     executor.validate_quarantine_root(args.drive_root, args.quarantine_root)
@@ -290,7 +296,7 @@ def _run_execute(args: argparse.Namespace, config: dict[str, Any]) -> int:
     try:
         result = executor.execute_quarantine(
             connection,
-            min_confidence=float(minimum),
+            min_confidence=minimum,
             dry_run=bool(args.dry_run),
             batch_id=args.batch_id,
             drive_root=args.drive_root,

@@ -367,6 +367,44 @@ class ConfigTests(unittest.TestCase):
                 with self.assertRaises(guardrails.ConfigError):
                     guardrails.validate_config(mutated)
 
+    def test_config_quarantine_confidence_floor_cannot_be_lowered_or_disabled(
+        self,
+    ) -> None:
+        for value in (
+            0.0,
+            0.5,
+            0.899,
+            None,
+            False,
+            True,
+            "0.9",
+            float("nan"),
+            float("inf"),
+            1.5,
+        ):
+            with self.subTest(value=value):
+                mutated = json.loads(json.dumps(self.config))
+                mutated["llm"]["quarantine_min_confidence"] = value
+                with self.assertRaises(guardrails.ConfigError):
+                    guardrails.validate_config(mutated)
+
+        missing = json.loads(json.dumps(self.config))
+        del missing["llm"]["quarantine_min_confidence"]
+        with self.assertRaises(guardrails.ConfigError):
+            guardrails.validate_config(missing)
+
+        missing_llm = json.loads(json.dumps(self.config))
+        del missing_llm["llm"]
+        with self.assertRaises(guardrails.ConfigError):
+            guardrails.validate_config(missing_llm)
+
+        for value in (0.90, 0.95, 1.0):
+            with self.subTest(allowed=value):
+                allowed = json.loads(json.dumps(self.config))
+                allowed["llm"]["quarantine_min_confidence"] = value
+                guardrails.validate_config(allowed)
+                guardrails.policy_from_config(allowed)
+
     def test_policy_from_config_keeps_floor_separate_and_immutable(self) -> None:
         policy = guardrails.policy_from_config(self.config)
         self.assertEqual(policy.extra_deny, ())

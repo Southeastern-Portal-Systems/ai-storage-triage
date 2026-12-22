@@ -439,9 +439,15 @@ def query_queue(
     search = (_first(query, "q") or "").strip()
     min_confidence = _parse_float(_first(query, "min_confidence"), "min_confidence")
     max_confidence = _parse_float(_first(query, "max_confidence"), "max_confidence")
-    for value, name in ((min_confidence, "min_confidence"), (max_confidence, "max_confidence")):
-        if value is not None and not (0.0 <= value <= 1.0):
-            raise ApiError(400, "invalid_filter", f"{name} must be between 0 and 1")
+    if min_confidence is not None:
+        try:
+            min_confidence = guardrails.validate_quarantine_min_confidence(
+                min_confidence, label="min_confidence"
+            )
+        except ValueError as error:
+            raise ApiError(400, "invalid_filter", str(error)) from error
+    if max_confidence is not None and not (0.0 <= max_confidence <= 1.0):
+        raise ApiError(400, "invalid_filter", "max_confidence must be between 0 and 1")
     page = _parse_int(
         _first(query, "page"), "page", default=1, minimum=1, maximum=1_000_000
     )
