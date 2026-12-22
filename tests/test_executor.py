@@ -7,6 +7,7 @@ must block it before any filesystem call, so the real file is never inspected.
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import hashlib
 import inspect
@@ -4050,6 +4051,54 @@ class ExecutorTestCase(unittest.TestCase):
         self.assertTrue(path.exists())
         self.assertFalse(valid_quarantine.exists())
         self.assertEqual(self.actions(), [])
+
+
+class ExecutorDecompositionTests(unittest.TestCase):
+    def test_facade_keeps_public_and_patchable_executor_api(self) -> None:
+        expected = (
+            "execute_quarantine",
+            "rollback_batch",
+            "rollback_path",
+            "purge_quarantine",
+            "reconcile_quarantine_journal",
+            "verify_quarantine_hashes",
+            "verify_quarantine_provenance",
+            "validate_batch_id",
+            "validate_quarantine_root",
+            "new_batch_id",
+            "list_batches",
+            "_atomic_move",
+            "_delete_file",
+            "_drive_available",
+            "_same_device",
+            "_sha256",
+            "_volume_root",
+            "_finalize_move_audit",
+            "_finalize_rollback_audit",
+            "_finalize_purge_audit",
+            "_verify_stored_quarantine_source",
+        )
+        for name in expected:
+            with self.subTest(name=name):
+                self.assertTrue(callable(getattr(executor, name)))
+
+    def test_only_existing_guarded_primitive_calls_os_remove(self) -> None:
+        deletion_sites: list[tuple[str, str]] = []
+        for path in sorted(REPO_ROOT.glob("triage_executor*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.FunctionDef):
+                    continue
+                for child in ast.walk(node):
+                    if not isinstance(child, ast.Call):
+                        continue
+                    func = child.func
+                    if (
+                        isinstance(func, ast.Attribute)
+                        and func.attr in {"remove", "unlink", "rmtree"}
+                    ):
+                        deletion_sites.append((path.name, node.name))
+        self.assertEqual(deletion_sites, [("triage_executor_fs.py", "_delete_file")])
 
 
 if __name__ == "__main__":
