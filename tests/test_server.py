@@ -134,11 +134,18 @@ class ServerTestCase(unittest.TestCase):
         group_id: int | None = None,
         target_type: str | None = "file",
     ) -> int:
+        file_row = self.connection.execute(
+            "SELECT * FROM files WHERE file_id = ?", (int(file_id),)
+        ).fetchone()
+        if file_row is None:
+            raise RuntimeError("decision file row is missing")
+        source_generation, source_identity = identity.decision_binding(file_row)
         cursor = self.connection.execute(
             "INSERT INTO triage_decisions ("
             "file_id, group_id, verdict, confidence, category, reason, "
-            "decision_source, status, created_at, updated_at, target_type"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "decision_source, status, created_at, updated_at, target_type, "
+            "source_content_generation, source_content_identity"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 file_id,
                 group_id,
@@ -151,6 +158,8 @@ class ServerTestCase(unittest.TestCase):
                 schema.utc_now_iso(),
                 schema.utc_now_iso(),
                 target_type,
+                source_generation,
+                source_identity,
             ),
         )
         self.connection.commit()

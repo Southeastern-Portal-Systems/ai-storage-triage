@@ -26,6 +26,8 @@ from unittest import mock
 import triage_cli as cli
 import triage_executor as executor
 import triage_guardrails as guardrails
+import triage_identity as identity
+import triage_scanner as scanner
 import triage_schema as schema
 from tests.helpers import (
     create_junction,
@@ -67,6 +69,53 @@ class ExecutorTestCase(unittest.TestCase):
         path.write_bytes(payload)
         return path
 
+    def add_decision_for_file(
+        self,
+        file_id: int,
+        *,
+        confidence: float = 0.95,
+        verdict: str = "quarantine",
+        source: str = "llm",
+        status: str = "pending",
+        group_id: int | None = None,
+        category: str = "stale_installer_or_download",
+        target_type: str | None = "file",
+        bind: bool = True,
+    ) -> int:
+        file_row = self.connection.execute(
+            "SELECT * FROM files WHERE file_id = ?", (int(file_id),)
+        ).fetchone()
+        if file_row is None:
+            raise RuntimeError("decision file row is missing")
+        if bind:
+            source_generation, source_identity = identity.decision_binding(file_row)
+        else:
+            source_generation, source_identity = None, None
+        self.connection.execute(
+            "INSERT INTO triage_decisions ("
+            "file_id, group_id, verdict, confidence, category, reason, "
+            "decision_source, status, created_at, updated_at, target_type, "
+            "source_content_generation, source_content_identity"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                file_id,
+                group_id,
+                verdict,
+                confidence,
+                category,
+                "synthetic executor fixture",
+                source,
+                status,
+                schema.utc_now_iso(),
+                schema.utc_now_iso(),
+                target_type,
+                source_generation,
+                source_identity,
+            ),
+        )
+        self.connection.commit()
+        return file_id
+
     def add_decision(
         self,
         path: Path | str,
@@ -84,7 +133,17 @@ class ExecutorTestCase(unittest.TestCase):
         nlink: int = 1,
         category: str = "stale_installer_or_download",
         target_type: str | None = "file",
+        bind: bool = True,
+        drive_serial: str | None = None,
     ) -> int:
+        resolved_inode = inode_id
+        if resolved_inode is None and not absolute:
+            try:
+                info = os.lstat(path)
+            except OSError:
+                pass
+            else:
+                resolved_inode = identity.inode_identifier(info)
         file_id = insert_file_row(
             self.connection,
             str(path) if absolute else path,
@@ -92,30 +151,21 @@ class ExecutorTestCase(unittest.TestCase):
             size_bytes=size_bytes,
             full_hash=full_hash,
             mtime_utc=mtime_utc,
-            inode_id=inode_id,
+            inode_id=resolved_inode,
             nlink=nlink,
+            drive_serial=drive_serial,
         )
-        self.connection.execute(
-            "INSERT INTO triage_decisions ("
-            "file_id, group_id, verdict, confidence, category, reason, "
-            "decision_source, status, created_at, updated_at, target_type"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                file_id,
-                group_id,
-                verdict,
-                confidence,
-                category,
-                "synthetic executor fixture",
-                source,
-                status,
-                schema.utc_now_iso(),
-                schema.utc_now_iso(),
-                target_type,
-            ),
+        return self.add_decision_for_file(
+            file_id,
+            confidence=confidence,
+            verdict=verdict,
+            source=source,
+            status=status,
+            group_id=group_id,
+            category=category,
+            target_type=target_type,
+            bind=bind,
         )
-        self.connection.commit()
-        return file_id
 
     def add_group(self, full_hash: str, *, size_bytes: int, file_count: int) -> int:
         cursor = self.connection.execute(
@@ -1305,6 +1355,198 @@ class ExecutorTestCase(unittest.TestCase):
         self.assertEqual(self.decision(file_id)["status"], "pending")
         self.assertEqual(self.actions(), [])
 
+    def test_approve_replace_rescan_execute_refuses_stale_approval(self) -> None:
+        target = self.write("Archive/rescan-replaced.bin", b"approved content")
+        resolver = lambda path: scanner.VolumeIdentity(  # noqa: E731
+            root=str(self.drive), serial="FAKE-D", label="D_mock"
+        )
+        inventory = scanner.InventoryScanner(
+            self.connection, volume_resolver=resolver
+        )
+        first = inventory.scan([str(self.drive)])
+        self.assertEqual(first.errors, 0)
+        scanned = self.connection.execute(
+            "SELECT * FROM files WHERE abs_path = ?", (str(target),)
+        ).fetchone()
+        self.assertIsNotNone(scanned)
+        file_id = int(scanned["file_id"])
+        self.add_decision_for_file(
+            file_id,
+            confidence=0.95,
+            source="operator",
+        )
+
+        replacement = b"replacement content after approval"
+        target.write_bytes(replacement)
+        future = target.stat().st_mtime + 120
+        os.utime(target, (future, future))
+        second = inventory.scan([str(self.drive)])
+        self.assertEqual(second.updated, 1)
+
+        updated_file = self.connection.execute(
+            "SELECT * FROM files WHERE file_id = ?", (file_id,)
+        ).fetchone()
+        self.assertEqual(updated_file["content_generation"], 2)
+        invalidated = self.decision(file_id)
+        self.assertEqual(invalidated["verdict"], "review")
+        self.assertIn("invalidated: file content changed", invalidated["reason"])
+
+        result = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-rescan-replaced",
+            now=NOW,
+        )
+        self.assertEqual(result.items, ())
+        self.assertEqual(result.moved, 0)
+        self.assertTrue(target.exists())
+        self.assertEqual(target.read_bytes(), replacement)
+        self.assertEqual(self.actions(), [])
+        self.assertEqual(self.journals(), [])
+        decision = self.decision(file_id)
+        self.assertEqual(decision["verdict"], "review")
+        self.assertEqual(decision["status"], "pending")
+        self.assertEqual(decision["source_content_generation"], 1)
+        self.assertEqual(self.file_status(file_id), "active")
+
+    def test_executor_refuses_stale_binding_after_refreshed_inventory(self) -> None:
+        path = self.write("Archive/refreshed-inventory.bin", b"original approved")
+        file_id = self.add_decision(
+            path,
+            full_hash=self.digest(b"original approved"),
+        )
+        self.assertEqual(self.decision(file_id)["source_content_generation"], 1)
+
+        replacement = b"replacement content with refreshed inventory metadata"
+        path.write_bytes(replacement)
+        info = os.lstat(path)
+        mtime_text = schema.to_utc_iso(info.st_mtime)
+        ctime_text = schema.to_utc_iso(info.st_ctime)
+        self.assertIsNotNone(mtime_text)
+        self.assertIsNotNone(ctime_text)
+        self.connection.execute(
+            "UPDATE files SET drive_serial = ?, rel_path = ?, size_bytes = ?, "
+            "mtime_utc = ?, ctime_utc = ?, inode_id = ?, full_hash = ?, "
+            "content_generation = 2 WHERE file_id = ?",
+            (
+                "FAKE-D",
+                "Archive/refreshed-inventory.bin",
+                int(info.st_size),
+                mtime_text,
+                ctime_text,
+                identity.inode_identifier(info),
+                self.digest(replacement),
+                file_id,
+            ),
+        )
+        self.connection.commit()
+
+        result = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-refreshed-inventory",
+            now=NOW,
+        )
+        self.assertEqual(result.blocked, 1)
+        self.assertEqual(result.moved, 0)
+        self.assertTrue(path.exists())
+        self.assertEqual(path.read_bytes(), replacement)
+        self.assertEqual(self.actions(), [])
+        self.assertEqual(self.journals(), [])
+        file_row = self.connection.execute(
+            "SELECT status FROM files WHERE file_id = ?", (file_id,)
+        ).fetchone()
+        self.assertEqual(file_row["status"], "active")
+        decision = self.decision(file_id)
+        self.assertEqual(decision["verdict"], "review")
+        self.assertEqual(decision["confidence"], 0.0)
+        self.assertEqual(decision["status"], "pending")
+        self.assertEqual(decision["source_content_generation"], 1)
+        self.assertIn("content", decision["reason"])
+        self.assertIn("re-review required", decision["reason"])
+
+    def test_executor_refuses_replacement_with_same_size_and_mtime_via_inode(
+        self,
+    ) -> None:
+        payload = b"AAAA"
+        replacement = b"BBBB"
+        path = self.write("Archive/inode-swap.bin", payload)
+        file_id = self.add_decision(path)
+        before = os.lstat(path)
+
+        replacement_path = path.with_name(path.name + ".replacement")
+        replacement_path.write_bytes(replacement)
+        os.utime(
+            replacement_path,
+            ns=(before.st_atime_ns, before.st_mtime_ns),
+        )
+        os.replace(replacement_path, path)
+        after = os.lstat(path)
+        self.assertEqual(int(after.st_size), len(payload))
+        self.assertEqual(after.st_mtime_ns, before.st_mtime_ns)
+        if identity.inode_identifier(after) == identity.inode_identifier(before):
+            self.skipTest("host filesystem reused inode identity for replacement")
+
+        result = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-inode-swap",
+            now=NOW,
+        )
+        self.assertEqual(result.blocked, 1)
+        self.assertEqual(result.moved, 0)
+        self.assertTrue(path.exists())
+        self.assertEqual(path.read_bytes(), replacement)
+        self.assertEqual(self.actions(), [])
+        self.assertEqual(self.journals(), [])
+        decision = self.decision(file_id)
+        self.assertEqual(decision["verdict"], "review")
+        self.assertEqual(decision["status"], "pending")
+        self.assertIn("file identity differs", decision["reason"])
+
+    def test_legacy_unbound_decision_fails_closed(self) -> None:
+        path = self.write("Archive/legacy-unbound.bin", b"legacy content")
+        file_id = self.add_decision(path, bind=False)
+        self.assertIsNone(self.decision(file_id)["source_content_generation"])
+        self.assertIsNone(self.decision(file_id)["source_content_identity"])
+
+        dry = executor.execute_quarantine(
+            self.connection,
+            dry_run=True,
+            drive_root=self.drive,
+            batch_id="batch-legacy-unbound-dry",
+            now=NOW,
+        )
+        self.assertEqual(dry.blocked, 1)
+        self.assertEqual(dry.moved, 0)
+        self.assertEqual(self.decision(file_id)["verdict"], "quarantine")
+        self.assertEqual(self.decision(file_id)["status"], "pending")
+
+        result = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-legacy-unbound",
+            now=NOW,
+        )
+        self.assertEqual(result.blocked, 1)
+        self.assertEqual(result.moved, 0)
+        self.assertTrue(path.exists())
+        self.assertEqual(path.read_bytes(), b"legacy content")
+        self.assertEqual(self.actions(), [])
+        self.assertEqual(self.journals(), [])
+        decision = self.decision(file_id)
+        self.assertEqual(decision["verdict"], "review")
+        self.assertEqual(decision["confidence"], 0.0)
+        self.assertEqual(decision["status"], "pending")
+        self.assertIsNone(decision["source_content_generation"])
+        self.assertIsNone(decision["source_content_identity"])
+        self.assertIn("no content identity binding", decision["reason"])
+        self.assertEqual(self.file_status(file_id), "active")
+
     def test_duplicate_group_moves_copy_only_with_surviving_keeper(self) -> None:
         payload = b"duplicate payload v1"
         digest = self.digest(payload)
@@ -2240,12 +2482,7 @@ class ExecutorTestCase(unittest.TestCase):
     def test_move_prepares_durable_journal_before_filesystem_move(self) -> None:
         payload = b"prepared journal payload"
         path = self.write("Archive/prepared-order.bin", payload)
-        file_id = self.add_decision(path)
-        self.connection.execute(
-            "UPDATE files SET drive_serial = 'FAKE-D' WHERE file_id = ?",
-            (file_id,),
-        )
-        self.connection.commit()
+        file_id = self.add_decision(path, drive_serial="FAKE-D")
         original_move = executor._atomic_move
         observed: dict[str, object] = {}
 
@@ -3147,12 +3384,7 @@ class ExecutorTestCase(unittest.TestCase):
     def test_stale_drive_identity_blocks_rollback_and_purge(self) -> None:
         payload = b"stale serial payload"
         original = self.write("Archive/stale-serial.bin", payload)
-        file_id = self.add_decision(original)
-        self.connection.execute(
-            "UPDATE files SET drive_serial = 'FAKE-D' WHERE file_id = ?",
-            (file_id,),
-        )
-        self.connection.commit()
+        file_id = self.add_decision(original, drive_serial="FAKE-D")
         moved = executor.execute_quarantine(
             self.connection,
             dry_run=False,

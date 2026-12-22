@@ -101,6 +101,83 @@ def parse_content_identity(value: Any) -> dict[str, Any] | None:
     return parsed
 
 
+def inode_identifier(stat_result: Any) -> str | None:
+    """Return the scanner-compatible ``device:inode`` identity for an lstat."""
+
+    device = getattr(stat_result, "st_dev", None)
+    inode = getattr(stat_result, "st_ino", None)
+    if device is None or inode is None:
+        return None
+    return f"{int(device)}:{int(inode)}"
+
+
+def validate_decision_binding(decision_row: Any, file_row: Any) -> str:
+    """Return a refusal reason unless a decision is bound to current content.
+
+    Legacy decisions with ``NULL`` bindings, malformed snapshots, generation
+    drift, and any identity-field mismatch all fail closed with an explicit
+    reason.  The empty string means the decision binding matches the current
+    inventory row.
+    """
+
+    raw_generation = _field(decision_row, "source_content_generation")
+    raw_identity = _field(decision_row, "source_content_identity")
+    if raw_generation is None or raw_identity is None or raw_identity == "":
+        return "decision has no content identity binding; re-review required"
+    if isinstance(raw_generation, bool):
+        return "decision content identity binding is malformed; re-review required"
+    try:
+        bound_generation = int(raw_generation)
+    except (TypeError, ValueError):
+        return "decision content identity binding is malformed; re-review required"
+    if bound_generation < 1:
+        return "decision content identity binding is malformed; re-review required"
+    snapshot = parse_content_identity(raw_identity)
+    if snapshot is None:
+        return "decision content identity binding is malformed; re-review required"
+    if snapshot.get("content_generation") != bound_generation:
+        return (
+            "decision content identity binding is inconsistent; "
+            "re-review required"
+        )
+    try:
+        current = content_identity(file_row)
+    except (TypeError, ValueError):
+        return "inventory content identity is unavailable; re-review required"
+    if current["content_generation"] != bound_generation:
+        return (
+            "decision content generation does not match current inventory; "
+            "re-review required"
+        )
+    for name in CONTENT_IDENTITY_FIELDS:
+        if name not in snapshot:
+            return (
+                "decision content identity binding is incomplete; "
+                "re-review required"
+            )
+        expected = snapshot[name]
+        actual = current[name]
+        if name in {"size_bytes", "nlink", "content_generation"}:
+            if expected is None:
+                return (
+                    "decision content identity binding is malformed; "
+                    "re-review required"
+                )
+            try:
+                expected = int(expected)
+            except (TypeError, ValueError):
+                return (
+                    "decision content identity binding is malformed; "
+                    "re-review required"
+                )
+        if expected != actual:
+            return (
+                "decision content identity no longer matches current inventory "
+                f"({name}); re-review required"
+            )
+    return ""
+
+
 def invalidate_stale_decisions(
     connection: sqlite3.Connection,
     file_id: int,

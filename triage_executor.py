@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Any
 
 import triage_guardrails as guardrails
+import triage_identity as content_identity
 import triage_schema as schema
 
 import triage_executor_fs as _fs
@@ -171,14 +172,31 @@ def _block_decision(
         )
 
 def _return_decision_to_review(
-    connection: sqlite3.Connection, decision_id: int, now_iso: str
+    connection: sqlite3.Connection,
+    decision_id: int,
+    now_iso: str,
+    reason: str = "",
 ) -> None:
+    reason_text = guardrails.redact_text(str(reason or "")).strip()
     with connection:
-        connection.execute(
-            "UPDATE triage_decisions SET verdict = 'review', status = 'pending', "
-            "updated_at = ? WHERE decision_id = ?",
-            (now_iso, decision_id),
-        )
+        if reason_text:
+            connection.execute(
+                "UPDATE triage_decisions SET verdict = 'review', "
+                "confidence = 0.0, status = 'pending', "
+                "reason = CASE "
+                "WHEN reason IS NULL OR reason = '' THEN ? "
+                "WHEN instr(reason, ?) > 0 THEN reason "
+                "ELSE reason || ' | ' || ? END, "
+                "updated_at = ? WHERE decision_id = ?",
+                (reason_text, reason_text, reason_text, now_iso, decision_id),
+            )
+        else:
+            connection.execute(
+                "UPDATE triage_decisions SET verdict = 'review', "
+                "confidence = 0.0, status = 'pending', updated_at = ? "
+                "WHERE decision_id = ?",
+                (now_iso, decision_id),
+            )
 
 def _check_source_freshness(
     path: str,
@@ -186,6 +204,7 @@ def _check_source_freshness(
     expected_size: int,
     expected_mtime: Any,
     expected_hash: Any,
+    expected_inode: Any = None,
 ) -> tuple[str, str, os.stat_result | None]:
     """Verify the source still matches the analyzed inventory row."""
 
@@ -214,6 +233,15 @@ def _check_source_freshness(
             "source changed since analysis: mtime differs from inventory",
             info,
         )
+    expected_inode_text = str(expected_inode) if expected_inode else ""
+    if expected_inode_text:
+        actual_inode = content_identity.inode_identifier(info)
+        if actual_inode is None or actual_inode != expected_inode_text:
+            return (
+                "stale",
+                "source changed since analysis: file identity differs from inventory",
+                info,
+            )
     stored_hash = str(expected_hash) if expected_hash else ""
     if stored_hash:
         try:
@@ -334,8 +362,10 @@ def _candidate_rows(
         "SELECT d.decision_id, d.file_id, d.group_id, d.decision_source, "
         "       d.verdict, d.target_type, d.category, d.confidence, d.reason, "
         "       d.updated_at AS decision_updated_at, "
-        "       f.abs_path, f.size_bytes AS db_size, "
-        "       f.mtime_utc, f.full_hash, f.drive_serial, f.status AS file_status "
+        "       d.source_content_generation, d.source_content_identity, "
+        "       f.drive_serial, f.rel_path, f.abs_path, f.size_bytes, "
+        "       f.mtime_utc, f.ctime_utc, f.inode_id, f.nlink, f.full_hash, "
+        "       f.content_generation, f.status AS file_status "
         "FROM triage_decisions d "
         "JOIN files f ON f.file_id = d.file_id "
         "WHERE d.verdict = 'quarantine' "
@@ -357,7 +387,8 @@ def _decision_changed_reason(
 
     current = connection.execute(
         "SELECT verdict, status, decision_source, target_type, category, "
-        "       confidence, reason, updated_at "
+        "       confidence, reason, updated_at, "
+        "       source_content_generation, source_content_identity "
         "FROM triage_decisions WHERE decision_id = ?",
         (int(row["decision_id"]),),
     ).fetchone()
@@ -372,6 +403,8 @@ def _decision_changed_reason(
         float(row["confidence"]) if row["confidence"] is not None else None,
         str(row["reason"] or ""),
         str(row["decision_updated_at"]),
+        row["source_content_generation"],
+        row["source_content_identity"],
     )
     actual = (
         str(current["verdict"]),
@@ -382,9 +415,24 @@ def _decision_changed_reason(
         float(current["confidence"]) if current["confidence"] is not None else None,
         str(current["reason"] or ""),
         str(current["updated_at"]),
+        current["source_content_generation"],
+        current["source_content_identity"],
     )
     if actual != expected:
         return "decision changed after selection; refusing stale quarantine"
+    file_row = connection.execute(
+        "SELECT file_id, drive_serial, rel_path, abs_path, size_bytes, mtime_utc, "
+        "       ctime_utc, inode_id, nlink, full_hash, content_generation, status "
+        "FROM files WHERE file_id = ?",
+        (int(row["file_id"]),),
+    ).fetchone()
+    if file_row is None:
+        return "source inventory row no longer exists; refusing stale quarantine"
+    if str(file_row["status"]) != "active":
+        return "source inventory row is no longer active; refusing stale quarantine"
+    binding_reason = content_identity.validate_decision_binding(current, file_row)
+    if binding_reason:
+        return binding_reason
     return ""
 
 
@@ -513,7 +561,7 @@ def _execute_quarantine_locked(
     items: list[QuarantineItem] = []
     for row in rows:
         file_id = int(row["file_id"])
-        db_size = int(row["db_size"] or 0)
+        db_size = int(row["size_bytes"] or 0)
         size = db_size
         raw_original = row["abs_path"]
         try:
@@ -594,16 +642,41 @@ def _execute_quarantine_locked(
             )
             continue
 
+        binding_reason = content_identity.validate_decision_binding(row, row)
+        if binding_reason:
+            if not dry_run:
+                _return_decision_to_review(
+                    connection,
+                    int(row["decision_id"]),
+                    now_iso,
+                    reason=binding_reason,
+                )
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=original,
+                    quarantine_path="",
+                    size_bytes=size,
+                    status="blocked",
+                    reason=binding_reason,
+                )
+            )
+            continue
+
         freshness, freshness_reason, source_info = _check_source_freshness(
             original,
             expected_size=db_size,
             expected_mtime=row["mtime_utc"],
             expected_hash=row["full_hash"],
+            expected_inode=row["inode_id"],
         )
         if freshness != "ok":
             if freshness == "stale" and not dry_run:
                 _return_decision_to_review(
-                    connection, int(row["decision_id"]), now_iso
+                    connection,
+                    int(row["decision_id"]),
+                    now_iso,
+                    reason=freshness_reason,
                 )
             items.append(
                 QuarantineItem(
