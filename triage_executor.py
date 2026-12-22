@@ -317,48 +317,138 @@ def validate_quarantine_root(
     return expected
 
 
-def _quarantine_path_structure(
-    path: str | os.PathLike[str], batch_id: Any
-) -> tuple[Path, Path, Path]:
-    """Validate a stored quarantine path and return ``(root, qroot, batch_root)``."""
+def _validated_provenance(
+    *,
+    batch_id: Any,
+    original_path: Any,
+    quarantine_path: Any,
+    drive_root: Any,
+    quarantine_root: Any,
+    batch_rel_path: Any,
+    label: str,
+) -> dict[str, Any]:
+    """Validate paths against independently recorded quarantine provenance.
 
-    guardrails.validate_path_form(path)
-    raw_path = os.fspath(path)
-    if not os.path.isabs(raw_path):
-        raise ValueError("quarantine path must be absolute")
+    The trusted drive/quarantine roots and batch-relative layout are taken from
+    the stored provenance columns, never inferred from ``quarantine_path``.  A
+    same-named ``_QUARANTINE/<batch>`` tree elsewhere on disk therefore cannot
+    satisfy containment.
+    """
+
     validated_batch = validate_batch_id(batch_id)
-    absolute = Path(_absolute(raw_path))
-    parts = absolute.parts
-    matches = [
-        index
-        for index, component in enumerate(parts)
-        if component.casefold() == QUARANTINE_FOLDER_NAME.casefold()
-    ]
-    if len(matches) != 1:
-        raise ValueError("quarantine path must contain exactly one _QUARANTINE folder")
-    index = matches[0]
-    if index == 0 or index + 2 >= len(parts):
-        raise ValueError("quarantine path is not inside a batch folder")
-    actual_batch = parts[index + 1]
-    guardrails.validate_path_component(actual_batch)
-    if actual_batch.casefold() != validated_batch.casefold():
-        raise ValueError("quarantine path is not inside its recorded batch folder")
-    for component in parts[index + 2 :]:
-        guardrails.validate_path_component(component)
+    for field_name, value in (
+        ("drive_root", drive_root),
+        ("quarantine_root", quarantine_root),
+        ("batch_rel_path", batch_rel_path),
+    ):
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(
+                f"{label} has missing trusted quarantine root provenance "
+                f"({field_name}); run 'verify-quarantine-roots --apply' first"
+            )
 
-    root = Path(*parts[:index])
-    qroot = root / QUARANTINE_FOLDER_NAME
-    batch_root = qroot / actual_batch
-    canonical_path = guardrails.normalize_path(absolute)
-    canonical_qroot = guardrails.normalize_path(qroot)
-    canonical_batch_root = guardrails.normalize_path(batch_root)
-    if canonical_path in (canonical_qroot, canonical_batch_root):
-        raise ValueError("quarantine path must point to a file inside its batch folder")
-    if not _is_within(canonical_path, canonical_qroot):
-        raise ValueError("quarantine path is outside the canonical quarantine root")
-    if not _is_within(canonical_path, canonical_batch_root):
-        raise ValueError("quarantine path is outside its batch folder")
-    return root, qroot, batch_root
+    original = _absolute(
+        guardrails.validate_path_form(original_path, require_absolute=True)
+    )
+    quarantine = _absolute(
+        guardrails.validate_path_form(quarantine_path, require_absolute=True)
+    )
+    drive = Path(
+        _absolute(
+            guardrails.validate_path_form(drive_root, require_absolute=True)
+        )
+    )
+    expected_qroot = validate_quarantine_root(drive, quarantine_root)
+    if expected_qroot is None:
+        raise ValueError(f"{label} has no trusted quarantine root")
+    batch_root = expected_qroot / validated_batch
+
+    raw_relative = str(batch_rel_path)
+    relative_path = Path(raw_relative)
+    if relative_path.is_absolute() or relative_path.drive:
+        raise ValueError(f"{label} batch_rel_path must be relative")
+    relative = _validate_relative_path(relative_path)
+    if not relative.parts:
+        raise ValueError(f"{label} batch_rel_path is empty")
+    expected_quarantine = batch_root / relative
+    if guardrails.normalize_path(quarantine) != guardrails.normalize_path(
+        expected_quarantine
+    ):
+        raise ValueError(
+            f"{label} quarantine_path does not match recorded trusted root "
+            "provenance"
+        )
+    if not _is_within(original, drive) or guardrails.normalize_path(
+        original
+    ) == guardrails.normalize_path(drive):
+        raise ValueError(
+            f"{label} original path is outside its recorded trusted drive root"
+        )
+    original_relative = _relative_to_root(original, str(drive))
+    if original_relative is None or not original_relative.parts:
+        raise ValueError(
+            f"{label} original path has no batch-relative layout inside drive_root"
+        )
+    original_relative = _validate_relative_path(original_relative)
+    if guardrails.normalize_path(str(original_relative)) != guardrails.normalize_path(
+        str(relative)
+    ):
+        raise ValueError(
+            f"{label} batch_rel_path does not match original path layout"
+        )
+
+    return {
+        "batch_id": validated_batch,
+        "original": original,
+        "quarantine": quarantine,
+        "drive_root": str(drive),
+        "quarantine_root": str(expected_qroot),
+        "batch_root": str(batch_root),
+        "batch_rel_path": relative.as_posix(),
+    }
+
+
+def _normalized_drive_identity(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("stored drive identity is invalid")
+    return value.strip().casefold()
+
+
+def _validated_action_provenance(
+    connection: sqlite3.Connection,
+    row: sqlite3.Row,
+    *,
+    label: str = "quarantine action",
+) -> dict[str, Any]:
+    """Validate one quarantine action against its independent root provenance."""
+
+    validated = _validated_provenance(
+        batch_id=row["batch_id"],
+        original_path=row["original_path"],
+        quarantine_path=row["quarantine_path"],
+        drive_root=row["drive_root"],
+        quarantine_root=row["quarantine_root"],
+        batch_rel_path=row["batch_rel_path"],
+        label=label,
+    )
+    raw_serial = row["drive_serial"]
+    serial = _normalized_drive_identity(raw_serial)
+    file_id = row["file_id"]
+    if file_id is not None:
+        file_row = connection.execute(
+            "SELECT drive_serial FROM files WHERE file_id = ?", (int(file_id),)
+        ).fetchone()
+        if file_row is not None and file_row["drive_serial"] is not None:
+            file_serial = _normalized_drive_identity(file_row["drive_serial"])
+            if serial is None or serial != file_serial:
+                raise ValueError(
+                    f"{label} stored drive identity does not match inventory "
+                    "drive_serial"
+                )
+    validated["drive_serial"] = raw_serial.strip() if isinstance(raw_serial, str) else None
+    return validated
 
 
 def _is_within(path: str | os.PathLike[str], root: str | os.PathLike[str]) -> bool:
@@ -736,53 +826,24 @@ def _reconcile_action_hash(
 
 
 def _validated_journal_paths(row: sqlite3.Row) -> dict[str, Any]:
-    batch_id = validate_batch_id(row["batch_id"])
-    original_raw = guardrails.validate_path_form(
-        row["original_path"], require_absolute=True
+    validated = _validated_provenance(
+        batch_id=row["batch_id"],
+        original_path=row["original_path"],
+        quarantine_path=row["quarantine_path"],
+        drive_root=row["drive_root"],
+        quarantine_root=row["quarantine_root"],
+        batch_rel_path=row["batch_rel_path"],
+        label="journal entry",
     )
-    quarantine_raw = guardrails.validate_path_form(
-        row["quarantine_path"], require_absolute=True
+    raw_serial = row["drive_serial"]
+    try:
+        _normalized_drive_identity(raw_serial)
+    except ValueError as error:
+        raise ValueError("journal drive identity is invalid") from error
+    validated["drive_serial"] = (
+        raw_serial.strip() if isinstance(raw_serial, str) else None
     )
-    original = _absolute(original_raw)
-    quarantine = _absolute(quarantine_raw)
-    derived_root, qroot, batch_root = _quarantine_path_structure(
-        quarantine_raw, batch_id
-    )
-    if row["drive_root"] is not None:
-        drive_raw = guardrails.validate_path_form(
-            row["drive_root"], require_absolute=True
-        )
-        if guardrails.normalize_path(_absolute(drive_raw)) != guardrails.normalize_path(
-            derived_root
-        ):
-            raise ValueError("journal drive_root does not match quarantine path")
-    if row["quarantine_root"] is not None:
-        qroot_raw = guardrails.validate_path_form(
-            row["quarantine_root"], require_absolute=True
-        )
-        if guardrails.normalize_path(
-            _absolute(qroot_raw)
-        ) != guardrails.normalize_path(qroot):
-            raise ValueError("journal quarantine_root does not match quarantine path")
-    if row["batch_rel_path"] is not None:
-        if not str(row["batch_rel_path"]).strip():
-            raise ValueError("journal batch_rel_path is empty")
-        relative = _validate_relative_path(Path(str(row["batch_rel_path"])))
-        expected_path = batch_root / relative
-        if guardrails.normalize_path(str(expected_path)) != guardrails.normalize_path(
-            quarantine
-        ):
-            raise ValueError("journal batch_rel_path does not match quarantine path")
-    if not _is_within(original, str(derived_root)):
-        raise ValueError("journal original path is outside its drive root")
-    return {
-        "batch_id": batch_id,
-        "original": original,
-        "quarantine": quarantine,
-        "drive_root": derived_root,
-        "quarantine_root": qroot,
-        "batch_root": batch_root,
-    }
+    return validated
 
 
 def _journal_item_from_row(
@@ -879,11 +940,27 @@ def _mark_journal_terminal(
 def _action_matches_journal(
     action: sqlite3.Row, validated: dict[str, Any]
 ) -> bool:
+    def serial_key(value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str) or not value.strip():
+            return ""
+        return value.strip().casefold()
+
     return (
         _journal_path_key(action["original_path"])
         == _journal_path_key(validated["original"])
         and _journal_path_key(action["quarantine_path"])
         == _journal_path_key(validated["quarantine"])
+        and str(action["batch_id"]) == str(validated["batch_id"])
+        and _journal_path_key(action["drive_root"])
+        == _journal_path_key(validated["drive_root"])
+        and _journal_path_key(action["quarantine_root"])
+        == _journal_path_key(validated["quarantine_root"])
+        and _journal_path_key(action["batch_rel_path"])
+        == _journal_path_key(validated["batch_rel_path"])
+        and serial_key(action["drive_serial"])
+        == serial_key(validated.get("drive_serial"))
     )
 
 
@@ -1685,7 +1762,9 @@ def verify_quarantine_hashes(
     the guardrails and its size still matches the stored action size.  A
     present hash is verified, never overwritten; missing, unreadable, mismatched,
     or conflicting rows stay ``NULL`` and are reported as blocked/missing.
-    Non-dry-run calls acquire the single-writer lock for the whole upgrade.
+    Rows without trusted root provenance are blocked; run
+    ``verify-quarantine-roots --apply`` first.  Non-dry-run calls acquire the
+    single-writer lock for the whole upgrade.
     """
 
     if batch_id is not None:
@@ -1729,11 +1808,7 @@ def _verify_quarantine_hashes_locked(
         raw_source = row["quarantine_path"]
         raw_original = row["original_path"]
         try:
-            guardrails.validate_path_form(raw_original)
-            guardrails.validate_path_form(raw_source)
-            structure_root, _qroot, _batch_root = _quarantine_path_structure(
-                raw_source, row["batch_id"]
-            )
+            validated = _validated_action_provenance(connection, row)
         except (TypeError, ValueError) as error:
             items.append(
                 QuarantineItem(
@@ -1748,8 +1823,9 @@ def _verify_quarantine_hashes_locked(
                 )
             )
             continue
-        source = _absolute(raw_source)
-        original = _absolute(raw_original)
+        structure_root = validated["drive_root"]
+        source = validated["quarantine"]
+        original = validated["original"]
         if _has_journal_conflict(
             conflict_index,
             action_id=action_id,
@@ -1933,6 +2009,388 @@ def _verify_quarantine_hashes_locked(
                 size_bytes=size,
                 status="verified",
                 reason="baseline SHA-256 stored",
+            )
+        )
+
+    return QuarantineResult(
+        batch_id=validated_filter, dry_run=dry_run, items=tuple(items)
+    )
+
+
+def verify_quarantine_provenance(
+    connection: sqlite3.Connection,
+    *,
+    batch_id: str | None = None,
+    drive_root: str | os.PathLike[str] | None = None,
+    dry_run: bool = True,
+    extra_deny: Iterable[str | os.PathLike[str]] | None = None,
+    policy: guardrails.GuardrailPolicy | None = None,
+) -> QuarantineResult:
+    """Verify trusted root provenance and upgrade legacy quarantine rows.
+
+    Rows with missing root provenance are never trusted from their stored
+    ``quarantine_path``.  This explicit operator step derives the expected
+    ``<drive_root>/_QUARANTINE/<batch>/<relative>`` layout from an explicit
+    ``drive_root`` (or, for legacy volume-root actions, the original path's
+    volume root), requires the stored quarantine path and live file to match,
+    and writes the provenance columns only when all root metadata is absent.
+    Conflicting or partially populated provenance is blocked and never
+    overwritten.  Non-dry-run calls acquire the single-writer lock.
+    """
+
+    if batch_id is not None:
+        validate_batch_id(batch_id)
+    explicit_qroot = validate_quarantine_root(drive_root, None)
+    explicit_root = explicit_qroot.parent if explicit_qroot is not None else None
+    guard = schema.writer_lock(connection) if not dry_run else nullcontext()
+    with guard:
+        return _verify_quarantine_provenance_locked(
+            connection,
+            batch_id=batch_id,
+            explicit_root=explicit_root,
+            dry_run=dry_run,
+            extra_deny=extra_deny,
+            policy=policy,
+        )
+
+
+def _verify_quarantine_provenance_locked(
+    connection: sqlite3.Connection,
+    *,
+    batch_id: str | None,
+    explicit_root: Path | None,
+    dry_run: bool,
+    extra_deny: Iterable[str | os.PathLike[str]] | None,
+    policy: guardrails.GuardrailPolicy | None,
+) -> QuarantineResult:
+    if connection.row_factory is None:
+        connection.row_factory = sqlite3.Row
+    validated_filter = validate_batch_id(batch_id) if batch_id is not None else None
+    conflict_index = _journal_conflict_index(connection)
+    sql = "SELECT * FROM quarantine_actions WHERE status = 'quarantined'"
+    params: list[Any] = []
+    if validated_filter is not None:
+        sql += " AND batch_id = ?"
+        params.append(validated_filter)
+    sql += " ORDER BY action_id"
+    rows = connection.execute(sql, params).fetchall()
+    items: list[QuarantineItem] = []
+
+    for row in rows:
+        action_id = int(row["action_id"])
+        size = int(row["size_bytes"] or 0)
+        file_id = int(row["file_id"]) if row["file_id"] is not None else None
+        raw_source = row["quarantine_path"]
+        raw_original = row["original_path"]
+        try:
+            guardrails.validate_path_form(raw_original, require_absolute=True)
+            guardrails.validate_path_form(raw_source, require_absolute=True)
+            original_abs = _absolute(raw_original)
+            source_abs = _absolute(raw_source)
+        except (TypeError, ValueError) as error:
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=str(raw_original or ""),
+                    quarantine_path=str(raw_source or ""),
+                    size_bytes=size,
+                    status="blocked",
+                    reason=guardrails.redact_text(
+                        f"quarantine path failed containment check: {error}"
+                    ),
+                )
+            )
+            continue
+        if _has_journal_conflict(
+            conflict_index,
+            action_id=action_id,
+            file_id=file_id,
+            paths=(original_abs, source_abs),
+        ):
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=original_abs,
+                    quarantine_path=source_abs,
+                    size_bytes=size,
+                    status="blocked",
+                    reason=(
+                        "unresolved quarantine journal conflict blocks root "
+                        "provenance verification for this path"
+                    ),
+                )
+            )
+            continue
+
+        root_values = (
+            row["drive_root"],
+            row["quarantine_root"],
+            row["batch_rel_path"],
+        )
+        root_present = [
+            value is not None and str(value).strip() != "" for value in root_values
+        ]
+        mode = "verify"
+        try:
+            if all(root_present):
+                validated = _validated_action_provenance(connection, row)
+            elif any(root_present):
+                raise ValueError(
+                    "quarantine action has incomplete trusted quarantine root "
+                    "provenance; manual review required"
+                )
+            else:
+                mode = "upgrade"
+                validated_batch = validate_batch_id(row["batch_id"])
+                root = (
+                    explicit_root
+                    if explicit_root is not None
+                    else _volume_root(original_abs)
+                )
+                if not _is_within(original_abs, root) or guardrails.normalize_path(
+                    original_abs
+                ) == guardrails.normalize_path(root):
+                    raise ValueError(
+                        "legacy action original path is outside the trusted "
+                        "drive root"
+                    )
+                relative_source = _relative_to_root(original_abs, str(root))
+                if relative_source is None or not relative_source.parts:
+                    raise ValueError(
+                        "legacy action original path has no safe relative layout"
+                    )
+                relative = _validate_relative_path(relative_source)
+                qroot = root / QUARANTINE_FOLDER_NAME
+                expected_quarantine = qroot / validated_batch / relative
+                if guardrails.normalize_path(
+                    expected_quarantine
+                ) != guardrails.normalize_path(source_abs):
+                    raise ValueError(
+                        "legacy action quarantine_path does not match the trusted "
+                        "root layout"
+                    )
+                raw_serial = row["drive_serial"]
+                serial = _normalized_drive_identity(raw_serial)
+                effective_serial = (
+                    raw_serial.strip()
+                    if isinstance(raw_serial, str) and raw_serial.strip()
+                    else None
+                )
+                if file_id is not None:
+                    file_row = connection.execute(
+                        "SELECT drive_serial FROM files WHERE file_id = ?",
+                        (file_id,),
+                    ).fetchone()
+                    if (
+                        file_row is not None
+                        and file_row["drive_serial"] is not None
+                    ):
+                        file_serial_raw = file_row["drive_serial"]
+                        file_serial = _normalized_drive_identity(file_serial_raw)
+                        if serial is not None and serial != file_serial:
+                            raise ValueError(
+                                "legacy action stored drive identity does not "
+                                "match inventory drive_serial"
+                            )
+                        if effective_serial is None:
+                            effective_serial = str(file_serial_raw).strip()
+                validated = {
+                    "batch_id": validated_batch,
+                    "original": original_abs,
+                    "quarantine": source_abs,
+                    "drive_root": str(root),
+                    "quarantine_root": str(qroot),
+                    "batch_rel_path": relative.as_posix(),
+                    "drive_serial": effective_serial,
+                }
+        except (TypeError, ValueError) as error:
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=str(raw_original or ""),
+                    quarantine_path=str(raw_source or ""),
+                    size_bytes=size,
+                    status="blocked",
+                    reason=guardrails.redact_text(
+                        f"quarantine path failed containment check: {error}"
+                    ),
+                )
+            )
+            continue
+
+        source = validated["quarantine"]
+        original = validated["original"]
+        source_result = guardrails.check_guarded_path(
+            source,
+            anchor=validated["drive_root"],
+            extra_deny=extra_deny,
+            policy=policy,
+            allow_missing=False,
+        )
+        if not source_result.safe:
+            if source_result.reason in (
+                "path does not exist",
+                "anchor path does not exist",
+            ):
+                if not _drive_available(source):
+                    items.append(
+                        QuarantineItem(
+                            file_id=file_id,
+                            original_path=original,
+                            quarantine_path=source,
+                            size_bytes=size,
+                            status="blocked",
+                            reason="drive offline or unavailable",
+                        )
+                    )
+                else:
+                    items.append(
+                        QuarantineItem(
+                            file_id=file_id,
+                            original_path=original,
+                            quarantine_path=source,
+                            size_bytes=size,
+                            status="missing",
+                            reason="quarantined file is no longer present",
+                        )
+                    )
+                continue
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=original,
+                    quarantine_path=source,
+                    size_bytes=size,
+                    status="blocked",
+                    reason=f"quarantined path blocked: {source_result.reason}",
+                )
+            )
+            continue
+        if source_result.info is None or not stat.S_ISREG(source_result.info.st_mode):
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=original,
+                    quarantine_path=source,
+                    size_bytes=size,
+                    status="blocked",
+                    reason="quarantined path is not a regular file",
+                )
+            )
+            continue
+        if int(source_result.info.st_size) != size:
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=original,
+                    quarantine_path=source,
+                    size_bytes=size,
+                    status="blocked",
+                    reason=(
+                        "quarantined file failed verification: size "
+                        f"{int(source_result.info.st_size)} != recorded {size}"
+                    ),
+                )
+            )
+            continue
+        if row["sha256"] is not None:
+            stored_sha, hash_error = _stored_action_hash(row)
+            if stored_sha is None:
+                items.append(
+                    QuarantineItem(
+                        file_id=file_id,
+                        original_path=original,
+                        quarantine_path=source,
+                        size_bytes=size,
+                        status="blocked",
+                        reason=hash_error,
+                    )
+                )
+                continue
+            verified, why = _verify_journal_file(
+                source,
+                source_result.info,
+                expected_size=size,
+                expected_sha256=stored_sha,
+            )
+            if not verified:
+                items.append(
+                    QuarantineItem(
+                        file_id=file_id,
+                        original_path=original,
+                        quarantine_path=source,
+                        size_bytes=size,
+                        status="blocked",
+                        reason=(
+                            "quarantined file failed verification: " + why
+                        ),
+                    )
+                )
+                continue
+
+        if mode == "verify":
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=original,
+                    quarantine_path=source,
+                    size_bytes=size,
+                    status="verified",
+                    reason="trusted quarantine root provenance verified",
+                )
+            )
+            continue
+        if dry_run:
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=original,
+                    quarantine_path=source,
+                    size_bytes=size,
+                    status="planned",
+                    reason="dry run; legacy quarantine root provenance not stored",
+                )
+            )
+            continue
+        with schema.durable_write(connection):
+            with connection:
+                cursor = connection.execute(
+                    "UPDATE quarantine_actions SET drive_root = ?, "
+                    "drive_serial = ?, quarantine_root = ?, batch_rel_path = ? "
+                    "WHERE action_id = ? AND status = 'quarantined' "
+                    "AND drive_root IS NULL AND quarantine_root IS NULL "
+                    "AND batch_rel_path IS NULL",
+                    (
+                        validated["drive_root"],
+                        validated["drive_serial"],
+                        validated["quarantine_root"],
+                        validated["batch_rel_path"],
+                        action_id,
+                    ),
+                )
+        if cursor.rowcount != 1:
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=original,
+                    quarantine_path=source,
+                    size_bytes=size,
+                    status="blocked",
+                    reason=(
+                        "legacy quarantine root provenance update conflicted; "
+                        "retry verification"
+                    ),
+                )
+            )
+            continue
+        items.append(
+            QuarantineItem(
+                file_id=file_id,
+                original_path=original,
+                quarantine_path=source,
+                size_bytes=size,
+                status="verified",
+                reason="legacy quarantine root provenance stored and verified",
             )
         )
 
@@ -2715,11 +3173,7 @@ def _rollback_rows(
         raw_source = row["quarantine_path"]
         raw_destination = row["original_path"]
         try:
-            guardrails.validate_path_form(raw_destination)
-            guardrails.validate_path_form(raw_source)
-            structure_root, qroot, batch_root = _quarantine_path_structure(
-                raw_source, row["batch_id"]
-            )
+            validated = _validated_action_provenance(connection, row)
         except (TypeError, ValueError) as error:
             items.append(
                 QuarantineItem(
@@ -2734,8 +3188,11 @@ def _rollback_rows(
                 )
             )
             continue
-        source = _absolute(raw_source)
-        destination = _absolute(raw_destination)
+        structure_root = validated["drive_root"]
+        qroot = validated["quarantine_root"]
+        batch_root = validated["batch_root"]
+        source = validated["quarantine"]
+        destination = validated["original"]
         if _has_journal_conflict(
             conflict_index,
             action_id=action_id,
@@ -2954,13 +3411,9 @@ def _rollback_rows(
             if not _same_device(source, os.path.dirname(destination))
             else None
         )
-        relative_source = _relative_to_root(source, str(batch_root))
-        batch_rel_path = str(
-            row["batch_rel_path"]
-            or (relative_source.as_posix() if relative_source is not None else "")
-        )
-        root_text = str(row["drive_root"] or _absolute(structure_root))
-        qroot_text = str(row["quarantine_root"] or _absolute(qroot))
+        batch_rel_path = validated["batch_rel_path"]
+        root_text = validated["drive_root"]
+        qroot_text = validated["quarantine_root"]
         decision_row = (
             connection.execute(
                 "SELECT decision_id FROM triage_decisions WHERE file_id = ? "
@@ -2991,7 +3444,7 @@ def _rollback_rows(
                             decision_id,
                             file_id,
                             root_text,
-                            row["drive_serial"],
+                            validated["drive_serial"],
                             qroot_text,
                             batch_rel_path,
                             destination,
@@ -3283,12 +3736,7 @@ def _purge_quarantine_locked(
         raw_source = row["quarantine_path"]
         raw_original = row["original_path"]
         try:
-            guardrails.validate_path_form(raw_original)
-            original = _absolute(raw_original)
-            guardrails.validate_path_form(raw_source)
-            structure_root, qroot, batch_root = _quarantine_path_structure(
-                raw_source, row["batch_id"]
-            )
+            validated = _validated_action_provenance(connection, row)
         except (TypeError, ValueError) as error:
             items.append(
                 QuarantineItem(
@@ -3303,7 +3751,10 @@ def _purge_quarantine_locked(
                 )
             )
             continue
-        source = _absolute(raw_source)
+        structure_root = validated["drive_root"]
+        qroot = validated["quarantine_root"]
+        original = validated["original"]
+        source = validated["quarantine"]
         if _has_journal_conflict(
             conflict_index,
             action_id=action_id,
@@ -3435,13 +3886,9 @@ def _purge_quarantine_locked(
             )
             continue
 
-        relative_source = _relative_to_root(source, str(batch_root))
-        batch_rel_path = str(
-            row["batch_rel_path"]
-            or (relative_source.as_posix() if relative_source is not None else "")
-        )
-        root_text = str(row["drive_root"] or _absolute(structure_root))
-        qroot_text = str(row["quarantine_root"] or _absolute(qroot))
+        batch_rel_path = validated["batch_rel_path"]
+        root_text = validated["drive_root"]
+        qroot_text = validated["quarantine_root"]
         decision_row = (
             connection.execute(
                 "SELECT decision_id FROM triage_decisions WHERE file_id = ? "
@@ -3472,7 +3919,7 @@ def _purge_quarantine_locked(
                             decision_id,
                             file_id,
                             root_text,
-                            row["drive_serial"],
+                            validated["drive_serial"],
                             qroot_text,
                             batch_rel_path,
                             original,

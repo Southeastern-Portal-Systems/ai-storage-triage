@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import http.client
 import json
+import os
 import tempfile
 import threading
 import unittest
@@ -41,6 +42,7 @@ CONFIG_PATH = REPO_ROOT / "config" / "triage.config.json"
 FRONTEND = REPO_ROOT / "frontend"
 FIXTURE_PARENT = REPO_ROOT / ".runtime" / "test-tmp"
 NOW = datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc)
+_AUTO = object()
 
 EVIL_FILENAME = "<img src=x onerror=alert(1)>.txt"
 EVIL_REASON = '<script>alert("review me")</script>'
@@ -183,13 +185,44 @@ class ServerTestCase(unittest.TestCase):
         batch_id: str = "fixture-batch",
         status: str = "quarantined",
         sha256: str | None = None,
+        drive_root: object = _AUTO,
+        drive_serial: object = _AUTO,
+        quarantine_root: object = _AUTO,
+        batch_rel_path: object = _AUTO,
     ) -> int:
+        if drive_root is _AUTO:
+            resolved_root: str | None = str(self.drive)
+        elif drive_root is None:
+            resolved_root = None
+        else:
+            resolved_root = str(drive_root)
+        if resolved_root is not None and quarantine_root is _AUTO:
+            resolved_qroot: str | None = os.path.join(
+                resolved_root, executor.QUARANTINE_FOLDER_NAME
+            )
+        else:
+            resolved_qroot = (
+                str(quarantine_root) if quarantine_root is not None else None
+            )
+        if resolved_root is not None and batch_rel_path is _AUTO:
+            relative = os.path.relpath(
+                os.path.abspath(original_path), os.path.abspath(resolved_root)
+            )
+            resolved_rel: str | None = relative.replace(os.sep, "/")
+        else:
+            resolved_rel = (
+                str(batch_rel_path) if batch_rel_path is not None else None
+            )
+        resolved_serial = (
+            "FAKE-D" if drive_serial is _AUTO else drive_serial
+        )
         action_id = int(
             self.connection.execute(
                 "INSERT INTO quarantine_actions ("
                 "batch_id, file_id, original_path, quarantine_path, size_bytes, "
-                "decision_source, confidence, reason, status, moved_at, sha256) "
-                "VALUES (?, ?, ?, ?, ?, 'llm', 0.97, 'fixture', ?, ?, ?)",
+                "decision_source, confidence, reason, status, moved_at, sha256, "
+                "drive_root, drive_serial, quarantine_root, batch_rel_path) "
+                "VALUES (?, ?, ?, ?, ?, 'llm', 0.97, 'fixture', ?, ?, ?, ?, ?, ?, ?)",
                 (
                     batch_id,
                     file_id,
@@ -199,6 +232,10 @@ class ServerTestCase(unittest.TestCase):
                     status,
                     schema.utc_now_iso(),
                     sha256,
+                    resolved_root,
+                    resolved_serial,
+                    resolved_qroot,
+                    resolved_rel,
                 ),
             ).lastrowid
         )
@@ -697,6 +734,62 @@ class ServerTestCase(unittest.TestCase):
         self.assertEqual(response["result"]["counts"]["restored"], 0)
         self.assertTrue(payload.exists())
         self.assertFalse(original.exists())
+
+    def test_rollback_endpoints_block_forged_quarantine_root_provenance(self) -> None:
+        payload = b"forged server root payload"
+        elsewhere = (
+            self.root
+            / "Elsewhere"
+            / "_QUARANTINE"
+            / "batch-server-forged"
+            / "Archive"
+            / "forged.bin"
+        )
+        elsewhere.parent.mkdir(parents=True, exist_ok=True)
+        elsewhere.write_bytes(payload)
+        original = self.drive / "Archive" / "forged.bin"
+        action_id = self.add_quarantine_action(
+            file_id=None,
+            original_path=str(original),
+            quarantine_path=str(elsewhere),
+            size_bytes=len(payload),
+            batch_id="batch-server-forged",
+            sha256=hashlib.sha256(payload).hexdigest(),
+        )
+        self.start_server()
+
+        for path, body in (
+            (
+                "/api/quarantine/batches/batch-server-forged/rollback",
+                {"dry_run": False, "confirm": True},
+            ),
+            (
+                f"/api/quarantine/actions/{action_id}/rollback",
+                {"dry_run": False, "confirm": True},
+            ),
+            (
+                "/api/quarantine/batches/batch-server-forged/rollback",
+                {},
+            ),
+        ):
+            with self.subTest(path=path, body=body):
+                status, _headers, payload_response = self.json_call(
+                    "POST", path, body
+                )
+                self.assertEqual(status, 200)
+                result = payload_response["result"]
+                self.assertEqual(result["counts"]["blocked"], 1)
+                self.assertEqual(result["counts"]["planned"], 0)
+                self.assertEqual(result["counts"]["restored"], 0)
+                self.assertTrue(elsewhere.exists())
+                self.assertFalse(original.exists())
+                row = self.connection.execute(
+                    "SELECT status, restored_at FROM quarantine_actions "
+                    "WHERE action_id = ?",
+                    (action_id,),
+                ).fetchone()
+                self.assertEqual(row["status"], "quarantined")
+                self.assertIsNone(row["restored_at"])
 
     def test_rollback_returns_busy_when_writer_lock_is_held(self) -> None:
         source = (

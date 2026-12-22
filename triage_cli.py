@@ -9,6 +9,7 @@ Commands:
 * ``rollback`` — restore one batch or one original path.
 * ``purge-quarantine`` — approval-gated permanent deletion of aged quarantine files.
 * ``verify-quarantine-hashes`` — baseline-hash legacy quarantined rows under lock.
+* ``verify-quarantine-roots`` — verify or upgrade legacy quarantine root provenance.
 * ``reconcile`` — classify interrupted quarantine journal intents.
 * ``batches`` — read-only quarantine batch summary.
 
@@ -188,6 +189,21 @@ def build_parser() -> argparse.ArgumentParser:
         "--batch", default=None, help="limit to one batch id"
     )
 
+    verify_roots = subparsers.add_parser(
+        "verify-quarantine-roots",
+        parents=[common],
+        help="verify trusted quarantine root provenance and upgrade legacy rows",
+    )
+    _move_flags(verify_roots)
+    verify_roots.add_argument(
+        "--batch", default=None, help="limit to one batch id"
+    )
+    verify_roots.add_argument(
+        "--drive-root",
+        default=None,
+        help="trusted canonical drive root for upgrading legacy rows",
+    )
+
     subparsers.add_parser(
         "reconcile",
         parents=[common],
@@ -305,6 +321,12 @@ def _run_rollback(args: argparse.Namespace, config: dict[str, Any]) -> int:
     finally:
         connection.close()
     _print(result.as_dict())
+    if result.blocked or result.failed:
+        print(
+            "one or more rollback items were blocked or failed; review before retrying",
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 
@@ -340,6 +362,12 @@ def _run_purge(args: argparse.Namespace, config: dict[str, Any]) -> int:
             file=sys.stderr,
         )
         return 3
+    if result.blocked or result.failed:
+        print(
+            "one or more purge items were blocked or failed; review before retrying",
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 
@@ -363,6 +391,35 @@ def _run_verify_quarantine_hashes(
     if result.blocked or result.failed or result.skipped:
         print(
             "one or more quarantined rows remain unverified or unreadable; "
+            "review the listed items before rollback or purge",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+def _run_verify_quarantine_roots(
+    args: argparse.Namespace, config: dict[str, Any]
+) -> int:
+    if args.batch is not None:
+        executor.validate_batch_id(args.batch)
+    executor.validate_quarantine_root(args.drive_root, None)
+    policy = guardrails.policy_from_config(config)
+    connection = schema.connect_database(_resolve_db(args, config))
+    try:
+        result = executor.verify_quarantine_provenance(
+            connection,
+            batch_id=args.batch,
+            drive_root=args.drive_root,
+            dry_run=bool(args.dry_run),
+            policy=policy,
+        )
+    finally:
+        connection.close()
+    _print(result.as_dict())
+    if result.blocked or result.failed or result.skipped:
+        print(
+            "one or more quarantined rows lack verified trusted root provenance; "
             "review the listed items before rollback or purge",
             file=sys.stderr,
         )
@@ -407,6 +464,7 @@ _HANDLERS = {
     "rollback": _run_rollback,
     "purge-quarantine": _run_purge,
     "verify-quarantine-hashes": _run_verify_quarantine_hashes,
+    "verify-quarantine-roots": _run_verify_quarantine_roots,
     "reconcile": _run_reconcile,
     "batches": _run_batches,
 }

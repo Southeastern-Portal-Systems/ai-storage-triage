@@ -36,6 +36,7 @@ from tests.helpers import (
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURE_PARENT = REPO_ROOT / ".runtime" / "test-tmp"
 NOW = datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc)
+_AUTO = object()
 
 
 class CrashInjected(BaseException):
@@ -175,12 +176,47 @@ class ExecutorTestCase(unittest.TestCase):
         moved_at: str | None = None,
         status: str = "quarantined",
         sha256: str | None = None,
+        drive_root: object = _AUTO,
+        drive_serial: object = _AUTO,
+        quarantine_root: object = _AUTO,
+        batch_rel_path: object = _AUTO,
     ) -> int:
+        if drive_root is _AUTO:
+            resolved_root: str | None = str(self.drive)
+        elif drive_root is None:
+            resolved_root = None
+        else:
+            resolved_root = str(drive_root)
+        if resolved_root is not None and quarantine_root is _AUTO:
+            resolved_qroot: str | None = os.path.join(
+                resolved_root, executor.QUARANTINE_FOLDER_NAME
+            )
+        else:
+            resolved_qroot = (
+                str(quarantine_root) if quarantine_root is not None else None
+            )
+        if resolved_root is not None and batch_rel_path is _AUTO:
+            try:
+                relative = os.path.relpath(
+                    os.path.abspath(original_path), os.path.abspath(resolved_root)
+                )
+            except ValueError:
+                relative = ""
+            resolved_rel: str | None = relative.replace(os.sep, "/")
+        else:
+            resolved_rel = (
+                str(batch_rel_path) if batch_rel_path is not None else None
+            )
+        resolved_serial = (
+            "FAKE-D" if drive_serial is _AUTO else drive_serial
+        )
         cursor = self.connection.execute(
             "INSERT INTO quarantine_actions ("
             "batch_id, file_id, original_path, quarantine_path, size_bytes, "
-            "decision_source, confidence, reason, status, moved_at, sha256"
-            ") VALUES (?, NULL, ?, ?, ?, 'operator', 1.0, 'fixture', ?, ?, ?)",
+            "decision_source, confidence, reason, status, moved_at, sha256, "
+            "drive_root, drive_serial, quarantine_root, batch_rel_path"
+            ") VALUES (?, NULL, ?, ?, ?, 'operator', 1.0, 'fixture', ?, ?, ?, "
+            "?, ?, ?, ?)",
             (
                 batch_id,
                 original_path,
@@ -193,6 +229,10 @@ class ExecutorTestCase(unittest.TestCase):
                     or schema.utc_now_iso()
                 ),
                 sha256,
+                resolved_root,
+                resolved_serial,
+                resolved_qroot,
+                resolved_rel,
             ),
         )
         self.connection.commit()
@@ -2662,6 +2702,553 @@ class ExecutorTestCase(unittest.TestCase):
         self.assertTrue(path.exists())
         self.assertEqual(self.actions(), [])
         self.assertEqual(self.decision(file_id)["status"], "pending")
+
+    def test_forged_quarantine_path_at_same_named_root_elsewhere_is_blocked(
+        self,
+    ) -> None:
+        payload = b"trusted forged-root payload"
+        original = self.write("Archive/forged-root.bin", payload)
+        file_id = self.add_decision(original)
+        moved = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-forged-root",
+            now=NOW,
+        )
+        self.assertEqual(moved.moved, 1)
+        trusted_source = Path(moved.items[0].quarantine_path)
+        elsewhere = (
+            self.root
+            / "Elsewhere"
+            / "_QUARANTINE"
+            / "batch-forged-root"
+            / "Archive"
+            / "forged-root.bin"
+        )
+        elsewhere.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(trusted_source, elsewhere)
+        self.connection.execute(
+            "UPDATE quarantine_actions SET quarantine_path = ? WHERE batch_id = ?",
+            (str(elsewhere), "batch-forged-root"),
+        )
+        aged = schema.to_utc_iso((NOW - timedelta(days=31)).timestamp())
+        self.connection.execute(
+            "UPDATE quarantine_actions SET moved_at = ? WHERE batch_id = ?",
+            (aged, "batch-forged-root"),
+        )
+        self.connection.commit()
+
+        no_filesystem = (
+            mock.patch.object(
+                executor.guardrails,
+                "check_guarded_path",
+                side_effect=AssertionError("unexpected union guard check"),
+            ),
+            mock.patch.object(
+                executor,
+                "_verify_stored_quarantine_source",
+                side_effect=AssertionError("unexpected file open/hash"),
+            ),
+            mock.patch.object(
+                executor,
+                "_atomic_move",
+                side_effect=AssertionError("unexpected rename/copy"),
+            ),
+            mock.patch.object(
+                executor,
+                "_delete_file",
+                side_effect=AssertionError("unexpected delete"),
+            ),
+            mock.patch.object(
+                executor.guardrails,
+                "create_guarded_directory",
+                side_effect=AssertionError("unexpected mkdir"),
+            ),
+        )
+        with no_filesystem[0], no_filesystem[1], no_filesystem[2], no_filesystem[3], no_filesystem[4]:
+            rollback_preview = executor.rollback_batch(
+                self.connection, "batch-forged-root", now=NOW
+            )
+            rollback_blocked = executor.rollback_batch(
+                self.connection, "batch-forged-root", dry_run=False, now=NOW
+            )
+            purge_preview = executor.purge_quarantine(
+                self.connection,
+                batch_id="batch-forged-root",
+                older_than_days=30,
+                confirm=True,
+                dry_run=True,
+                now=NOW,
+            )
+            purge_blocked = executor.purge_quarantine(
+                self.connection,
+                batch_id="batch-forged-root",
+                older_than_days=30,
+                confirm=True,
+                dry_run=False,
+                now=NOW,
+            )
+
+        for result in (
+            rollback_preview,
+            rollback_blocked,
+            purge_preview,
+            purge_blocked,
+        ):
+            self.assertEqual(result.blocked, 1)
+            self.assertEqual(result.planned, 0)
+            self.assertEqual(result.restored, 0)
+            self.assertEqual(result.purged, 0)
+            self.assertIn("does not match recorded trusted root", result.items[0].reason)
+        self.assertTrue(elsewhere.exists())
+        self.assertFalse(original.exists())
+        action = self.actions("batch-forged-root")[0]
+        self.assertEqual(action["status"], "quarantined")
+        self.assertIsNone(action["restored_at"])
+        self.assertIsNone(action["purged_at"])
+        self.assertEqual(self.file_status(file_id), "quarantined")
+        self.assertEqual(self.decision(file_id)["status"], "applied")
+        self.assertEqual(
+            [
+                row
+                for row in self.journals()
+                if row["operation"] in ("rollback", "purge")
+            ],
+            [],
+        )
+
+    def test_alternate_or_conflicting_root_provenance_is_blocked(self) -> None:
+        payload = b"alternate root payload"
+        alt_root = self.root / "OtherDrive"
+        alt_source = (
+            alt_root
+            / "_QUARANTINE"
+            / "batch-alt-root"
+            / "Archive"
+            / "alt.bin"
+        )
+        alt_source.parent.mkdir(parents=True, exist_ok=True)
+        alt_source.write_bytes(payload)
+        original = self.drive / "Archive" / "alt.bin"
+        aged = schema.to_utc_iso((NOW - timedelta(days=31)).timestamp())
+        self.add_action(
+            batch_id="batch-alt-root",
+            original_path=str(original),
+            quarantine_path=str(alt_source),
+            size_bytes=len(payload),
+            moved_at=aged,
+            sha256=self.digest(payload),
+            drive_root=str(self.drive),
+            quarantine_root=str(alt_root / "_QUARANTINE"),
+            batch_rel_path="Archive/alt.bin",
+        )
+
+        rollback = executor.rollback_batch(
+            self.connection, "batch-alt-root", dry_run=False, now=NOW
+        )
+        purge = executor.purge_quarantine(
+            self.connection,
+            batch_id="batch-alt-root",
+            older_than_days=30,
+            confirm=True,
+            dry_run=False,
+            now=NOW,
+        )
+        self.assertEqual(rollback.blocked, 1)
+        self.assertEqual(rollback.restored, 0)
+        self.assertEqual(purge.blocked, 1)
+        self.assertEqual(purge.purged, 0)
+        self.assertTrue(alt_source.exists())
+        self.assertFalse(original.exists())
+        self.assertEqual(
+            self.actions("batch-alt-root")[0]["status"], "quarantined"
+        )
+
+        outside_original = self.drive / "Archive" / "alt-outside.bin"
+        outside_source = (
+            alt_root
+            / "_QUARANTINE"
+            / "batch-outside-drive"
+            / "Archive"
+            / "alt-outside.bin"
+        )
+        outside_source.parent.mkdir(parents=True, exist_ok=True)
+        outside_source.write_bytes(payload)
+        self.add_action(
+            batch_id="batch-outside-drive",
+            original_path=str(outside_original),
+            quarantine_path=str(outside_source),
+            size_bytes=len(payload),
+            moved_at=aged,
+            sha256=self.digest(payload),
+            drive_root=str(alt_root),
+            quarantine_root=str(alt_root / "_QUARANTINE"),
+            batch_rel_path="Archive/alt-outside.bin",
+        )
+        outside = executor.rollback_batch(
+            self.connection, "batch-outside-drive", dry_run=False, now=NOW
+        )
+        self.assertEqual(outside.blocked, 1)
+        self.assertEqual(outside.restored, 0)
+        self.assertIn("outside its recorded trusted drive root", outside.items[0].reason)
+        self.assertTrue(outside_source.exists())
+        self.assertFalse(outside_original.exists())
+
+    def test_stale_drive_identity_blocks_rollback_and_purge(self) -> None:
+        payload = b"stale serial payload"
+        original = self.write("Archive/stale-serial.bin", payload)
+        file_id = self.add_decision(original)
+        self.connection.execute(
+            "UPDATE files SET drive_serial = 'FAKE-D' WHERE file_id = ?",
+            (file_id,),
+        )
+        self.connection.commit()
+        moved = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-stale-serial",
+            now=NOW,
+        )
+        self.assertEqual(moved.moved, 1)
+        source = Path(moved.items[0].quarantine_path)
+        self.connection.execute(
+            "UPDATE files SET drive_serial = 'OTHER-D' WHERE file_id = ?",
+            (file_id,),
+        )
+        self.connection.execute(
+            "UPDATE quarantine_actions SET moved_at = ? WHERE batch_id = ?",
+            (
+                schema.to_utc_iso((NOW - timedelta(days=31)).timestamp()),
+                "batch-stale-serial",
+            ),
+        )
+        self.connection.commit()
+
+        rollback = executor.rollback_batch(
+            self.connection, "batch-stale-serial", dry_run=False, now=NOW
+        )
+        purge = executor.purge_quarantine(
+            self.connection,
+            batch_id="batch-stale-serial",
+            older_than_days=30,
+            confirm=True,
+            dry_run=False,
+            now=NOW,
+        )
+        self.assertEqual(rollback.blocked, 1)
+        self.assertEqual(rollback.restored, 0)
+        self.assertEqual(purge.blocked, 1)
+        self.assertEqual(purge.purged, 0)
+        self.assertTrue(source.exists())
+        self.assertFalse(original.exists())
+        self.assertEqual(
+            self.actions("batch-stale-serial")[0]["status"], "quarantined"
+        )
+        self.assertEqual(self.file_status(file_id), "quarantined")
+        self.assertEqual(self.decision(file_id)["status"], "applied")
+
+    def test_legacy_missing_root_provenance_requires_locked_upgrade(self) -> None:
+        payload = b"legacy root rollback payload"
+        original = self.drive / "Archive" / "legacy-root.bin"
+        source = (
+            self.drive
+            / "_QUARANTINE"
+            / "batch-legacy-root"
+            / "Archive"
+            / "legacy-root.bin"
+        )
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(payload)
+        aged = schema.to_utc_iso((NOW - timedelta(days=31)).timestamp())
+        action_id = self.add_action(
+            batch_id="batch-legacy-root",
+            original_path=str(original),
+            quarantine_path=str(source),
+            size_bytes=len(payload),
+            moved_at=aged,
+            sha256=self.digest(payload),
+            drive_root=None,
+            drive_serial=None,
+            quarantine_root=None,
+            batch_rel_path=None,
+        )
+        row = lambda: self.connection.execute(  # noqa: E731
+            "SELECT * FROM quarantine_actions WHERE action_id = ?", (action_id,)
+        ).fetchone()
+        self.assertIsNone(row()["drive_root"])
+        self.assertIsNone(row()["quarantine_root"])
+        self.assertIsNone(row()["batch_rel_path"])
+        self.assertIsNone(row()["drive_serial"])
+
+        rollback_preview = executor.rollback_batch(
+            self.connection, "batch-legacy-root", now=NOW
+        )
+        rollback_blocked = executor.rollback_batch(
+            self.connection, "batch-legacy-root", dry_run=False, now=NOW
+        )
+        purge_preview = executor.purge_quarantine(
+            self.connection,
+            batch_id="batch-legacy-root",
+            older_than_days=30,
+            confirm=True,
+            dry_run=True,
+            now=NOW,
+        )
+        purge_blocked = executor.purge_quarantine(
+            self.connection,
+            batch_id="batch-legacy-root",
+            older_than_days=30,
+            confirm=True,
+            dry_run=False,
+            now=NOW,
+        )
+        for result in (
+            rollback_preview,
+            rollback_blocked,
+            purge_preview,
+            purge_blocked,
+        ):
+            self.assertEqual(result.blocked, 1)
+            self.assertEqual(result.planned, 0)
+            self.assertEqual(result.restored, 0)
+            self.assertEqual(result.purged, 0)
+            self.assertIn("verify-quarantine-roots", result.items[0].reason)
+        self.assertTrue(source.exists())
+        self.assertFalse(original.exists())
+        self.assertEqual(row()["status"], "quarantined")
+        self.assertEqual(self.journals("batch-legacy-root"), [])
+
+        derived = executor.verify_quarantine_provenance(
+            self.connection, batch_id="batch-legacy-root", dry_run=False
+        )
+        self.assertEqual(derived.blocked, 1)
+        self.assertEqual(derived.verified, 0)
+        self.assertIsNone(row()["drive_root"])
+
+        dry = executor.verify_quarantine_provenance(
+            self.connection,
+            batch_id="batch-legacy-root",
+            drive_root=self.drive,
+            dry_run=True,
+        )
+        self.assertEqual(dry.planned, 1)
+        self.assertIsNone(row()["drive_root"])
+        with schema.writer_lock(self.connection):
+            with self.assertRaises(schema.WriterLockBusy):
+                executor.verify_quarantine_provenance(
+                    self.connection,
+                    batch_id="batch-legacy-root",
+                    drive_root=self.drive,
+                    dry_run=False,
+                )
+        self.assertIsNone(row()["drive_root"])
+
+        upgraded = executor.verify_quarantine_provenance(
+            self.connection,
+            batch_id="batch-legacy-root",
+            drive_root=self.drive,
+            dry_run=False,
+        )
+        self.assertEqual(upgraded.verified, 1)
+        self.assertEqual(upgraded.blocked, 0)
+        self.assertEqual(
+            guardrails.normalize_path(row()["drive_root"]),
+            guardrails.normalize_path(self.drive),
+        )
+        self.assertEqual(
+            guardrails.normalize_path(row()["quarantine_root"]),
+            guardrails.normalize_path(self.drive / "_QUARANTINE"),
+        )
+        self.assertEqual(row()["batch_rel_path"], "Archive/legacy-root.bin")
+        self.assertEqual(row()["status"], "quarantined")
+
+        restored = executor.rollback_batch(
+            self.connection, "batch-legacy-root", dry_run=False, now=NOW
+        )
+        self.assertEqual(restored.restored, 1)
+        self.assertEqual(original.read_bytes(), payload)
+        self.assertFalse(source.exists())
+        self.assertEqual(row()["status"], "restored")
+
+        purge_payload = b"legacy root purge payload"
+        purge_original = self.drive / "Archive" / "legacy-root-purge.iso"
+        purge_source = (
+            self.drive
+            / "_QUARANTINE"
+            / "batch-legacy-root-purge"
+            / "Archive"
+            / "legacy-root-purge.iso"
+        )
+        purge_source.parent.mkdir(parents=True, exist_ok=True)
+        purge_source.write_bytes(purge_payload)
+        purge_action = self.add_action(
+            batch_id="batch-legacy-root-purge",
+            original_path=str(purge_original),
+            quarantine_path=str(purge_source),
+            size_bytes=len(purge_payload),
+            moved_at=aged,
+            sha256=self.digest(purge_payload),
+            drive_root=None,
+            drive_serial=None,
+            quarantine_root=None,
+            batch_rel_path=None,
+        )
+        upgraded_purge = executor.verify_quarantine_provenance(
+            self.connection,
+            batch_id="batch-legacy-root-purge",
+            drive_root=self.drive,
+            dry_run=False,
+        )
+        self.assertEqual(upgraded_purge.verified, 1)
+        purged = executor.purge_quarantine(
+            self.connection,
+            batch_id="batch-legacy-root-purge",
+            older_than_days=30,
+            confirm=True,
+            dry_run=False,
+            now=NOW,
+        )
+        self.assertEqual(purged.purged, 1)
+        self.assertFalse(purge_source.exists())
+        purge_row = self.connection.execute(
+            "SELECT status, batch_rel_path FROM quarantine_actions "
+            "WHERE action_id = ?",
+            (purge_action,),
+        ).fetchone()
+        self.assertEqual(purge_row["status"], "purged")
+        self.assertEqual(purge_row["batch_rel_path"], "Archive/legacy-root-purge.iso")
+
+    def test_cli_verify_quarantine_roots_and_refuses_missing_provenance(self) -> None:
+        payload = b"cli legacy root payload"
+        original = self.drive / "Archive" / "cli-legacy-root.bin"
+        source = (
+            self.drive
+            / "_QUARANTINE"
+            / "batch-cli-legacy-root"
+            / "Archive"
+            / "cli-legacy-root.bin"
+        )
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(payload)
+        action_id = self.add_action(
+            batch_id="batch-cli-legacy-root",
+            original_path=str(original),
+            quarantine_path=str(source),
+            size_bytes=len(payload),
+            sha256=self.digest(payload),
+            drive_root=None,
+            drive_serial=None,
+            quarantine_root=None,
+            batch_rel_path=None,
+        )
+
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            code = cli.main(
+                [
+                    "verify-quarantine-roots",
+                    "--db",
+                    str(self.db_path),
+                    "--batch",
+                    "batch-cli-legacy-root",
+                    "--drive-root",
+                    str(self.drive),
+                ]
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(stdout.getvalue())["counts"]["planned"], 1)
+        self.assertIsNone(
+            self.connection.execute(
+                "SELECT drive_root FROM quarantine_actions WHERE action_id = ?",
+                (action_id,),
+            ).fetchone()["drive_root"]
+        )
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = cli.main(
+                [
+                    "rollback",
+                    "--db",
+                    str(self.db_path),
+                    "--batch",
+                    "batch-cli-legacy-root",
+                    "--apply",
+                ]
+            )
+        self.assertEqual(code, 1)
+        self.assertIn("blocked", stderr.getvalue())
+        self.assertTrue(source.exists())
+        self.assertFalse(original.exists())
+
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            code = cli.main(
+                [
+                    "verify-quarantine-roots",
+                    "--db",
+                    str(self.db_path),
+                    "--batch",
+                    "batch-cli-legacy-root",
+                    "--drive-root",
+                    str(self.drive),
+                    "--apply",
+                ]
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(stdout.getvalue())["counts"]["verified"], 1)
+        self.assertEqual(
+            self.connection.execute(
+                "SELECT batch_rel_path FROM quarantine_actions WHERE action_id = ?",
+                (action_id,),
+            ).fetchone()["batch_rel_path"],
+            "Archive/cli-legacy-root.bin",
+        )
+
+        forged_action = self.add_action(
+            batch_id="batch-cli-forged-root",
+            original_path=str(self.drive / "Archive" / "cli-forged-root.iso"),
+            quarantine_path=str(
+                self.root
+                / "Elsewhere"
+                / "_QUARANTINE"
+                / "batch-cli-forged-root"
+                / "Archive"
+                / "cli-forged-root.iso"
+            ),
+            size_bytes=3,
+            sha256=self.digest(b"abc"),
+            drive_root=None,
+            drive_serial=None,
+            quarantine_root=None,
+            batch_rel_path=None,
+        )
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = cli.main(
+                [
+                    "verify-quarantine-roots",
+                    "--db",
+                    str(self.db_path),
+                    "--batch",
+                    "batch-cli-forged-root",
+                    "--drive-root",
+                    str(self.drive),
+                    "--apply",
+                ]
+            )
+        self.assertEqual(code, 1)
+        self.assertIn("trusted root provenance", stderr.getvalue())
+        forged_row = self.connection.execute(
+            "SELECT drive_root, status FROM quarantine_actions WHERE action_id = ?",
+            (forged_action,),
+        ).fetchone()
+        self.assertIsNone(forged_row["drive_root"])
+        self.assertEqual(forged_row["status"], "quarantined")
 
     def test_legacy_null_hash_requires_locked_upgrade_before_rollback_and_purge(
         self,
