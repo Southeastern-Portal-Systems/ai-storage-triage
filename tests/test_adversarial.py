@@ -2696,18 +2696,17 @@ class AdversarialTestCase(unittest.TestCase):
         custom_md.write_text("custom secret text\n", encoding="utf-8")
         floor_md = self.root / "AppData" / "Local" / "floor-blocked.md"
         floor_md.write_text("floor secret text\n", encoding="utf-8")
+        # Never create or open a real .env fixture; use a nonexistent path plus
+        # mocked access to prove the dossier boundary skips it unopened.
         env_file = self.root / "work" / ".env"
-        env_file.parent.mkdir(parents=True, exist_ok=True)
-        env_file.write_text(
-            "TRIAGE_FIXTURE_ONLY=placeholder-not-a-secret\n", encoding="utf-8"
-        )
         linked_md = link / "linked-notes.md"
         (real_dir / "linked-notes.md").write_text(
             "linked note content\n", encoding="utf-8"
         )
         safe_md = self.root / "work" / "safe-notes.md"
+        safe_md.parent.mkdir(parents=True, exist_ok=True)
         safe_md.write_text("safe notes\n", encoding="utf-8")
-        for path in (custom_md, floor_md, env_file, linked_md, safe_md):
+        for path in (custom_md, floor_md, linked_md, safe_md):
             insert_file_row(
                 dossier_connection,
                 path,
@@ -2715,6 +2714,14 @@ class AdversarialTestCase(unittest.TestCase):
                 size_bytes=path.stat().st_size,
                 mtime_utc=utc_days_ago(1),
             )
+        insert_file_row(
+            dossier_connection,
+            env_file,
+            run_id=dossier_run_id,
+            size_bytes=32,
+            mtime_utc=utc_days_ago(1),
+        )
+        self.assertFalse(env_file.exists())
         settings = dossier.settings_from_config(config)
         self.assertIsNotNone(settings.policy)
         dossiers = dossier.build_dossiers(
