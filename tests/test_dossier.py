@@ -17,8 +17,15 @@ from pathlib import Path
 from unittest import mock
 
 import triage_dossier as dossier
+import triage_guardrails as guardrails
 import triage_schema as schema
-from tests.helpers import insert_file_row, insert_scan_run, utc_days_ago
+from tests.helpers import (
+    create_junction,
+    insert_file_row,
+    insert_scan_run,
+    remove_junction,
+    utc_days_ago,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CONFIG_PATH = REPO_ROOT / "config" / "triage.config.json"
@@ -449,6 +456,74 @@ class DossierTestCase(unittest.TestCase):
         self.assertNotIn("AppData", serialized)
         self.assertEqual(len(dossiers), 1)
         self.assertEqual(dossiers[0]["name"], "notes.txt")
+
+    def test_custom_policy_and_floor_blocked_at_dossier_boundary(self) -> None:
+        custom = self.root / "CustomKeep"
+        blocked = self.write("CustomKeep/custom-blocked.md", "custom secret text\n")
+        floor_file = self.write("AppData/Local/floor-blocked.md", "floor secret text\n")
+        safe = self.write("work/safe-notes.md", "safe notes\n")
+        for path in (blocked, floor_file, safe):
+            self.add_row(path, mtime_utc=utc_days_ago(1))
+
+        config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        config["scan"]["extra_deny"] = [str(custom)]
+        config["deny_list"]["components"].append("CustomProtected")
+        guardrails.validate_config(config)
+        settings = dossier.settings_from_config(config)
+        self.assertIsNotNone(settings.policy)
+
+        dossiers = dossier.build_dossiers(
+            self.connection, settings=settings, now=NOW
+        )
+        serialized = self.json(dossiers)
+        self.assertNotIn("custom secret text", serialized)
+        self.assertNotIn("floor secret text", serialized)
+        self.assertNotIn("custom-blocked.md", serialized)
+        self.assertNotIn("floor-blocked.md", serialized)
+        self.assertEqual([item["name"] for item in dossiers], ["safe-notes.md"])
+
+        allowed, _reason = dossier.is_safe_snippet_file(blocked, settings)
+        self.assertFalse(allowed)
+        allowed, _reason = dossier.is_safe_snippet_file(floor_file, settings)
+        self.assertFalse(allowed)
+        with mock.patch.object(
+            guardrails.os, "open", side_effect=AssertionError("must not open")
+        ):
+            self.assertIsNone(
+                dossier.extract_text_snippet(blocked, settings=settings)
+            )
+            self.assertIsNone(
+                dossier.extract_text_snippet(floor_file, settings=settings)
+            )
+
+    def test_ancestor_junction_dossier_target_is_refused_before_access(self) -> None:
+        real_dir = self.root / "real"
+        real_dir.mkdir(parents=True, exist_ok=True)
+        target = real_dir / "linked-notes.md"
+        target.write_text("linked note content\n", encoding="utf-8")
+        link = create_junction(self.root / "linked", real_dir)
+        if link is None:
+            self.skipTest("host could not create a junction")
+        self.addCleanup(remove_junction, link)
+        linked_target = link / "linked-notes.md"
+
+        self.add_row(linked_target, size_bytes=target.stat().st_size, mtime_utc=utc_days_ago(1))
+        safe = self.write("work/safe.md", "safe notes\n")
+        self.add_row(safe, mtime_utc=utc_days_ago(1))
+
+        dossiers = dossier.build_dossiers(self.connection, now=NOW)
+        serialized = self.json(dossiers)
+        self.assertNotIn("linked note content", serialized)
+        self.assertNotIn(str(linked_target), serialized)
+        self.assertEqual([item["name"] for item in dossiers], ["safe.md"])
+
+        allowed, reason = dossier.is_safe_snippet_file(linked_target)
+        self.assertFalse(allowed)
+        self.assertIn("reparse", reason)
+        with mock.patch.object(
+            guardrails.os, "open", side_effect=AssertionError("must not open")
+        ):
+            self.assertIsNone(dossier.extract_text_snippet(linked_target))
 
 
 if __name__ == "__main__":

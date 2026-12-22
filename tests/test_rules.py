@@ -297,8 +297,13 @@ class StaleRuleTests(PhaseTwoRulesTestCase):
     def test_stale_duplicate_keeps_canonical_decision(self) -> None:
         canonical = self.write("archive/report.txt", b"G" * 700)
         stale_copy = self.write("backup/report.txt", b"G" * 700)
+        stale_mtime = utc_days_ago(900)
+        parsed = schema.parse_utc_iso(stale_mtime)
+        assert parsed is not None
+        stale_timestamp = parsed.timestamp()
+        os.utime(stale_copy, (stale_timestamp, stale_timestamp))
         self.add_file(canonical, inode="dev:1", size=700)
-        self.add_file(stale_copy, inode="dev:2", size=700, mtime=utc_days_ago(900))
+        self.add_file(stale_copy, inode="dev:2", size=700, mtime=stale_mtime)
         dedupe.Deduplicator(self.connection).run()
 
         stats = rules.apply_rules(

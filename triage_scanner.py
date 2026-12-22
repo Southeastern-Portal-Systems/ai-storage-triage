@@ -24,6 +24,7 @@ import json
 import logging
 import os
 import sqlite3
+import stat
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -74,6 +75,7 @@ class ScanSettings:
     exclude_drive_letters: frozenset[str] = frozenset()
     count_hardlinks_once: bool = True
     database_path: str | None = None
+    policy: guardrails.GuardrailPolicy | None = None
 
 
 def settings_from_config(config: dict[str, Any]) -> ScanSettings:
@@ -93,6 +95,7 @@ def settings_from_config(config: dict[str, Any]) -> ScanSettings:
         exclude_drive_letters=exclude,
         count_hardlinks_once=scan.get("count_hardlinks_once", True) is not False,
         database_path=str(database) if database else None,
+        policy=guardrails.policy_from_config(config),
     )
 
 
@@ -320,9 +323,11 @@ class InventoryScanner:
         exclude_drive_letters: Iterable[str] | None = None,
         count_hardlinks_once: bool | None = None,
         volume_resolver: VolumeResolver | None = None,
+        policy: guardrails.GuardrailPolicy | None = None,
     ) -> None:
         self.connection = connection
         self.settings = settings or ScanSettings()
+        self.policy = policy if policy is not None else self.settings.policy
         self.extra_deny = tuple(
             extra_deny if extra_deny is not None else self.settings.extra_deny
         )
@@ -471,6 +476,28 @@ class InventoryScanner:
 
     # -- traversal --------------------------------------------------------- #
 
+    def _check_guarded(
+        self,
+        path: str,
+        anchor: str,
+        *,
+        allow_missing: bool = False,
+    ) -> guardrails.GuardrailPathResult:
+        return guardrails.check_guarded_path(
+            path,
+            anchor=anchor,
+            extra_deny=self.extra_deny,
+            policy=self.policy,
+            allow_missing=allow_missing,
+        )
+
+    @staticmethod
+    def _skip_bucket(reason: str) -> str:
+        lowered = reason.casefold()
+        if "reparse" in lowered or "junction" in lowered or "symlink" in lowered:
+            return "reparse"
+        return "protected"
+
     def _scan_root(
         self,
         root: str,
@@ -492,13 +519,18 @@ class InventoryScanner:
             logger.info("skipping internal scan root %s", root)
             return False
 
-        safe, reason = guardrails.is_safe_to_traverse(root, extra_deny=self.extra_deny)
-        if not safe:
-            stats.skipped_roots += 1
-            logger.warning("skipping protected scan root %s: %s", root, reason)
+        anchor = volume.root or _drive_root(root)
+        root_result = self._check_guarded(root, anchor)
+        if not root_result.safe:
+            reason = root_result.reason
+            if "does not exist" in reason.casefold():
+                stats.errors += 1
+                logger.warning("scan root does not exist: %s", root)
+            else:
+                stats.skipped_roots += 1
+                logger.warning("skipping protected scan root %s: %s", root, reason)
             return False
-
-        if not os.path.isdir(root):
+        if root_result.info is None or not stat.S_ISDIR(root_result.info.st_mode):
             stats.errors += 1
             logger.warning("scan root is not a readable directory: %s", root)
             return False
@@ -506,6 +538,21 @@ class InventoryScanner:
         pending: list[str] = [os.path.abspath(root)]
         while pending:
             current = pending.pop()
+            current_result = self._check_guarded(current, anchor)
+            if (
+                not current_result.safe
+                or current_result.info is None
+                or not stat.S_ISDIR(current_result.info.st_mode)
+            ):
+                if self._skip_bucket(current_result.reason) == "reparse":
+                    stats.skipped_reparse += 1
+                else:
+                    stats.skipped_protected += 1
+                logger.debug(
+                    "skipping unsafe directory during scan: %s",
+                    current_result.reason,
+                )
+                continue
             try:
                 with os.scandir(current) as iterator:
                     entries = sorted(iterator, key=lambda item: os.path.normcase(item.name))
@@ -523,25 +570,23 @@ class InventoryScanner:
                 ):
                     logger.debug("skipping internal scanner path %s", path)
                     continue
-                blocked, blocked_reason = guardrails.is_protected_path(
-                    path, extra_deny=self.extra_deny
-                )
-                if blocked:
-                    stats.skipped_protected += 1
-                    logger.debug("skipping protected entry %s: %s", path, blocked_reason)
+                result = self._check_guarded(path, anchor)
+                if not result.safe:
+                    if self._skip_bucket(result.reason) == "reparse":
+                        stats.skipped_reparse += 1
+                    else:
+                        stats.skipped_protected += 1
+                    logger.debug("skipping guarded entry %s: %s", path, result.reason)
                     continue
-
-                if guardrails.is_reparse_point(path):
-                    stats.skipped_reparse += 1
-                    logger.debug("skipping reparse point %s", path)
+                if result.info is None:
+                    continue
+                if stat.S_ISDIR(result.info.st_mode):
+                    child_directories.append(path)
+                    continue
+                if not stat.S_ISREG(result.info.st_mode):
                     continue
 
                 try:
-                    if entry.is_dir(follow_symlinks=False):
-                        child_directories.append(path)
-                        continue
-                    if not entry.is_file(follow_symlinks=False):
-                        continue
                     # ``DirEntry.stat`` on Windows reports ``st_nlink`` as 0, so use
                     # ``os.stat`` for accurate hardlink counts and file ids.
                     stat_result = os.stat(path, follow_symlinks=False)

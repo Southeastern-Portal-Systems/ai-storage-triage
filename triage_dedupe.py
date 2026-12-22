@@ -26,13 +26,14 @@ import hashlib
 import logging
 import os
 import sqlite3
+import stat
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import triage_guardrails as guardrails
-from triage_schema import connect_database, utc_now_iso
+from triage_schema import connect_database, to_utc_iso, utc_now_iso
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +57,7 @@ class DedupeSettings:
 
     partial_chunk_bytes: int = PARTIAL_CHUNK_BYTES
     full_chunk_bytes: int = FULL_CHUNK_BYTES
+    policy: guardrails.GuardrailPolicy | None = None
 
 
 def _positive_int(value: Any, name: str, default: int) -> int:
@@ -83,6 +85,7 @@ def settings_from_config(config: Mapping[str, Any]) -> DedupeSettings:
         full_chunk_bytes=_positive_int(
             dedupe.get("full_chunk_bytes"), "dedupe.full_chunk_bytes", FULL_CHUNK_BYTES
         ),
+        policy=guardrails.policy_from_config(config),
     )
 
 
@@ -155,27 +158,47 @@ def compute_partial_hash(
     path: str | os.PathLike[str],
     size_bytes: int | None = None,
     chunk_bytes: int = PARTIAL_CHUNK_BYTES,
+    *,
+    policy: guardrails.GuardrailPolicy | None = None,
+    anchor: str | os.PathLike[str] | None = None,
 ) -> str:
-    """Return the hex SHA-256 of the merged partial ranges of ``path``."""
+    """Return the hex SHA-256 of the merged partial ranges of ``path``.
 
-    if size_bytes is None:
-        size_bytes = os.stat(path, follow_symlinks=False).st_size
+    Reads happen only through the shared guarded-open contract so every ancestor
+    component is validated and the opened handle identity is compared with the
+    validated ``lstat`` before any bytes are read.
+    """
+
     digest = hashlib.sha256()
-    if size_bytes <= 0:
-        return digest.hexdigest()
-    with open(path, "rb") as handle:
+    with guardrails.open_guarded_file(
+        path, anchor=anchor, policy=policy
+    ) as (handle, info):
+        if size_bytes is None:
+            size_bytes = int(info.st_size)
+        elif int(info.st_size) != int(size_bytes):
+            raise guardrails.GuardrailBlocked(
+                "file size changed since inventory; refusing to hash"
+            )
+        if size_bytes <= 0:
+            return digest.hexdigest()
         for start, end in partial_ranges(size_bytes, chunk_bytes):
             digest.update(_read_range(handle, start, end))
     return digest.hexdigest()
 
 
 def compute_full_hash(
-    path: str | os.PathLike[str], chunk_bytes: int = FULL_CHUNK_BYTES
+    path: str | os.PathLike[str],
+    chunk_bytes: int = FULL_CHUNK_BYTES,
+    *,
+    policy: guardrails.GuardrailPolicy | None = None,
+    anchor: str | os.PathLike[str] | None = None,
 ) -> str:
     """Stream ``path`` through SHA-256 without loading it into memory."""
 
     digest = hashlib.sha256()
-    with open(path, "rb") as handle:
+    with guardrails.open_guarded_file(
+        path, anchor=anchor, policy=policy
+    ) as (handle, _info):
         while True:
             block = handle.read(chunk_bytes)
             if not block:
@@ -192,15 +215,30 @@ class FileHasher:
         *,
         partial_chunk_bytes: int = PARTIAL_CHUNK_BYTES,
         full_chunk_bytes: int = FULL_CHUNK_BYTES,
+        policy: guardrails.GuardrailPolicy | None = None,
+        anchor: str | os.PathLike[str] | None = None,
     ) -> None:
         self.partial_chunk_bytes = partial_chunk_bytes
         self.full_chunk_bytes = full_chunk_bytes
+        self.policy = policy
+        self.anchor = anchor
 
     def partial(self, path: str, size_bytes: int) -> str:
-        return compute_partial_hash(path, size_bytes, self.partial_chunk_bytes)
+        return compute_partial_hash(
+            path,
+            size_bytes,
+            self.partial_chunk_bytes,
+            policy=self.policy,
+            anchor=self.anchor,
+        )
 
     def full(self, path: str) -> str:
-        return compute_full_hash(path, self.full_chunk_bytes)
+        return compute_full_hash(
+            path,
+            self.full_chunk_bytes,
+            policy=self.policy,
+            anchor=self.anchor,
+        )
 
 
 # --------------------------------------------------------------------------- #
@@ -245,14 +283,17 @@ class Deduplicator:
         *,
         settings: DedupeSettings | None = None,
         hasher: FileHasher | None = None,
+        policy: guardrails.GuardrailPolicy | None = None,
     ) -> None:
         self.connection = connection
         if self.connection.row_factory is None:
             self.connection.row_factory = sqlite3.Row
         self.settings = settings or DedupeSettings()
+        self.policy = policy if policy is not None else self.settings.policy
         self.hasher = hasher or FileHasher(
             partial_chunk_bytes=self.settings.partial_chunk_bytes,
             full_chunk_bytes=self.settings.full_chunk_bytes,
+            policy=self.policy,
         )
 
     # -- public API -------------------------------------------------------- #
@@ -272,9 +313,12 @@ class Deduplicator:
 
                 partial_buckets: dict[str, list[list[sqlite3.Row]]] = {}
                 for copy_rows in copies:
-                    digest = self._ensure_partial(copy_rows, stats)
+                    valid_rows = self._validated_rows(copy_rows, stats)
+                    if not valid_rows:
+                        continue
+                    digest = self._ensure_partial(valid_rows, stats)
                     if digest is not None:
-                        partial_buckets.setdefault(digest, []).append(copy_rows)
+                        partial_buckets.setdefault(digest, []).append(valid_rows)
 
                 for partial_digest, partial_copies in partial_buckets.items():
                     if len(partial_copies) < 2:
@@ -282,9 +326,12 @@ class Deduplicator:
                     stats.partial_groups += 1
                     full_buckets: dict[str, list[list[sqlite3.Row]]] = {}
                     for copy_rows in partial_copies:
-                        digest = self._ensure_full(copy_rows, stats)
+                        valid_rows = self._validated_rows(copy_rows, stats)
+                        if not valid_rows:
+                            continue
+                        digest = self._ensure_full(valid_rows, stats)
                         if digest is not None:
-                            full_buckets.setdefault(digest, []).append(copy_rows)
+                            full_buckets.setdefault(digest, []).append(valid_rows)
                     for digest, full_copies in full_buckets.items():
                         if len(full_copies) >= 2:
                             groups.append((digest, size_bytes, full_copies))
@@ -319,8 +366,8 @@ class Deduplicator:
         groups: list[tuple[int, list[sqlite3.Row]]] = []
         for size_row in size_rows:
             rows = self.connection.execute(
-                "SELECT file_id, abs_path, filename, size_bytes, inode_id, "
-                "partial_hash, full_hash, nlink "
+                "SELECT file_id, abs_path, filename, size_bytes, mtime_utc, "
+                "inode_id, is_reparse, partial_hash, full_hash, nlink "
                 "FROM files WHERE status = 'active' AND size_bytes = ? "
                 "ORDER BY abs_path",
                 (size_row["size_bytes"],),
@@ -344,6 +391,59 @@ class Deduplicator:
 
     # -- staged hashing ---------------------------------------------------- #
 
+    def _row_state(self, row: sqlite3.Row) -> tuple[bool, str]:
+        if int(row["is_reparse"] or 0):
+            return False, "inventory row is marked as a reparse point"
+        path = str(row["abs_path"])
+        result = guardrails.check_guarded_path(
+            path,
+            policy=self.policy,
+            allow_missing=False,
+        )
+        if not result.safe:
+            return False, result.reason
+        info = result.info
+        if info is None or not stat.S_ISREG(info.st_mode):
+            return False, "path is not a regular file"
+        try:
+            expected_size = int(row["size_bytes"])
+        except (TypeError, ValueError):
+            return False, "inventory size is unknown"
+        if int(info.st_size) != expected_size:
+            return False, "file size changed since inventory"
+        stored_mtime = row["mtime_utc"]
+        if not stored_mtime or to_utc_iso(info.st_mtime) != stored_mtime:
+            return False, "file mtime changed since inventory"
+        return True, ""
+
+    def _clear_hashes(self, rows: Iterable[sqlite3.Row]) -> None:
+        ids = [int(row["file_id"]) for row in rows]
+        if not ids:
+            return
+        placeholders = ", ".join("?" for _ in ids)
+        self.connection.execute(
+            f"UPDATE files SET partial_hash = NULL, full_hash = NULL "
+            f"WHERE file_id IN ({placeholders})",
+            tuple(ids),
+        )
+
+    def _validated_rows(
+        self, copy_rows: list[sqlite3.Row], stats: DedupeStats
+    ) -> list[sqlite3.Row]:
+        valid: list[sqlite3.Row] = []
+        for row in copy_rows:
+            ok, reason = self._row_state(row)
+            if ok:
+                valid.append(row)
+                continue
+            self._clear_hashes([row])
+            stats.hashing_errors += 1
+            logger.warning(
+                "skipping unsafe or changed hash candidate (%s)",
+                guardrails.redact_text(reason),
+            )
+        return valid
+
     def _ensure_partial(self, copy_rows: list[sqlite3.Row], stats: DedupeStats) -> str | None:
         representative = next(
             (row for row in copy_rows if row["partial_hash"]), copy_rows[0]
@@ -356,10 +456,21 @@ class Deduplicator:
             digest = self.hasher.partial(
                 representative["abs_path"], int(representative["size_bytes"])
             )
-        except OSError:
+        except OSError as error:
             stats.hashing_errors += 1
+            self._clear_hashes(copy_rows)
             logger.warning(
-                "cannot read candidate for partial hash: %s", representative["abs_path"]
+                "cannot read candidate for partial hash (%s)",
+                guardrails.redact_text(str(error)),
+            )
+            return None
+        ok, reason = self._row_state(representative)
+        if not ok:
+            stats.hashing_errors += 1
+            self._clear_hashes(copy_rows)
+            logger.warning(
+                "candidate changed while hashing (%s)",
+                guardrails.redact_text(reason),
             )
             return None
         stats.partial_hashed += 1
@@ -376,10 +487,21 @@ class Deduplicator:
             return str(digest)
         try:
             digest = self.hasher.full(representative["abs_path"])
-        except OSError:
+        except OSError as error:
             stats.hashing_errors += 1
+            self._clear_hashes(copy_rows)
             logger.warning(
-                "cannot read candidate for full hash: %s", representative["abs_path"]
+                "cannot read candidate for full hash (%s)",
+                guardrails.redact_text(str(error)),
+            )
+            return None
+        ok, reason = self._row_state(representative)
+        if not ok:
+            stats.hashing_errors += 1
+            self._clear_hashes(copy_rows)
+            logger.warning(
+                "candidate changed while hashing (%s)",
+                guardrails.redact_text(reason),
             )
             return None
         stats.full_hashed += 1

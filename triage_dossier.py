@@ -37,6 +37,7 @@ import logging
 import os
 import re
 import sqlite3
+import stat
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -143,6 +144,7 @@ class DossierSettings:
     max_snippets_per_folder: int = 2
     max_group_copies: int = 10
     max_top_extensions: int = 8
+    policy: guardrails.GuardrailPolicy | None = None
 
 
 def _positive_int(value: Any, name: str, *, maximum: int | None = None) -> int:
@@ -229,6 +231,7 @@ def settings_from_config(config: Mapping[str, Any]) -> DossierSettings:
             "dossier.max_top_extensions",
             maximum=16,
         ),
+        policy=guardrails.policy_from_config(config),
     )
 
 
@@ -276,23 +279,32 @@ def is_safe_snippet_file(
         return False, "empty path"
 
     name = os.path.basename(os.path.normpath(raw))
-    if guardrails.is_secret_path(raw) or name.casefold().startswith(".env"):
+    policy = settings.policy
+    extra_patterns = policy.extra_secret_patterns if policy is not None else None
+    if guardrails.is_secret_path(raw, extra_patterns=extra_patterns) or name.casefold().startswith(".env"):
         return False, "secret-bearing path"
 
     ext = os.path.splitext(name)[1].casefold()
     if ext not in settings.safe_extensions:
         return False, "extension not in safe text allow-list"
 
-    blocked, reason = guardrails.is_protected_path(raw)
-    if blocked:
-        return False, reason
-    if guardrails.is_reparse_point(raw):
-        return False, "reparse point (junction/symlink); target not followed"
-    if guardrails.is_cloud_placeholder(raw):
-        return False, "cloud placeholder; content not recalled"
-    if not os.path.isfile(raw):
+    result = guardrails.check_guarded_path(
+        raw, policy=policy, allow_missing=False
+    )
+    if not result.safe:
+        return False, result.reason
+    if result.info is None or not stat.S_ISREG(result.info.st_mode):
         return False, "not a regular file"
     return True, ""
+
+
+def _row_guardrail_safe(path: str | os.PathLike[str], settings: DossierSettings) -> bool:
+    """Validate an inventory row path through the shared ancestor gate."""
+
+    result = guardrails.check_guarded_path(
+        path, policy=settings.policy, allow_missing=True
+    )
+    return result.safe
 
 
 @dataclass(frozen=True)
@@ -331,10 +343,12 @@ def extract_text_snippet(
 
     limit = min(settings.max_snippet_bytes, HARD_MAX_SNIPPET_BYTES)
     try:
-        truncated = os.path.getsize(path) > limit
-        with open(path, "rb") as handle:  # noqa: PTH123 - deliberate binary head read
+        with guardrails.open_guarded_file(
+            path, policy=settings.policy
+        ) as (handle, info):
+            truncated = int(info.st_size) > limit
             raw = handle.read(limit)
-    except OSError:
+    except (OSError, guardrails.GuardrailBlocked):
         logger.debug("snippet skipped (read error)")
         return None
 
@@ -436,9 +450,11 @@ def _physical_key(row: sqlite3.Row) -> str:
     return str(row["inode_id"] or f"path:{os.path.normcase(row['abs_path'])}")
 
 
-def _markers_in(directory: str) -> tuple[str, ...]:
+def _markers_in(directory: str, settings: DossierSettings) -> tuple[str, ...]:
     """Return canonical marker names present in ``directory`` (listing only)."""
 
+    if not _row_guardrail_safe(directory, settings):
+        return ()
     canonical = {name.casefold(): name for name in SIBLING_MARKER_NAMES}
     found: set[str] = set()
     try:
@@ -494,8 +510,10 @@ def _make_rollup(
         newest_mtime_utc=newest,
         oldest_mtime_utc=oldest,
         top_extensions=top,
-        sibling_markers=_markers_in(parent) if parent and parent != path else (),
-        local_markers=_markers_in(path),
+        sibling_markers=(
+            _markers_in(parent, settings) if parent and parent != path else ()
+        ),
+        local_markers=_markers_in(path, settings),
         snippet_candidates=tuple(candidates),
     )
 
@@ -531,8 +549,7 @@ def collect_folder_rollups(
     for row in raw_rows:
         if int(row["is_reparse"] or 0):
             continue
-        blocked, _reason = guardrails.is_protected_path(row["abs_path"])
-        if blocked:
+        if not _row_guardrail_safe(row["abs_path"], settings):
             continue
         rows.append(row)
     if not rows:
@@ -834,14 +851,21 @@ def build_duplicate_group_dossiers(
 
     dossiers: list[dict[str, Any]] = []
     for group in groups:
-        copies = connection.execute(
-            "SELECT f.file_id, f.abs_path, f.rel_path, f.filename, f.size_bytes, "
-            "f.mtime_utc, f.drive_label, f.drive_serial "
-            "FROM files f JOIN triage_decisions d ON d.file_id = f.file_id "
-            "WHERE d.group_id = ? AND f.status = 'active' "
-            "ORDER BY f.abs_path LIMIT ?",
-            (int(group["group_id"]), settings.max_group_copies),
-        ).fetchall()
+        copies = [
+            copy
+            for copy in connection.execute(
+                "SELECT f.file_id, f.abs_path, f.rel_path, f.filename, f.size_bytes, "
+                "f.mtime_utc, f.drive_label, f.drive_serial, f.is_reparse "
+                "FROM files f JOIN triage_decisions d ON d.file_id = f.file_id "
+                "WHERE d.group_id = ? AND f.status = 'active' "
+                "ORDER BY f.abs_path LIMIT ?",
+                (int(group["group_id"]), settings.max_group_copies),
+            ).fetchall()
+            if int(copy["is_reparse"] or 0) == 0
+            and _row_guardrail_safe(copy["abs_path"], settings)
+        ]
+        if not copies:
+            continue
         dossiers.append(
             {
                 "target_id": f"group:{int(group['group_id'])}",
@@ -913,6 +937,7 @@ def folder_target_members(
 
     if connection.row_factory is None:
         connection.row_factory = sqlite3.Row
+    settings = settings or DossierSettings()
     rollups = collect_folder_rollups(connection, settings=settings, now=now)
     if not rollups:
         return {}
@@ -937,8 +962,7 @@ def folder_target_members(
     ).fetchall():
         if int(row["is_reparse"] or 0):
             continue
-        blocked, _reason = guardrails.is_protected_path(row["abs_path"])
-        if blocked:
+        if not _row_guardrail_safe(row["abs_path"], settings):
             continue
         normalized = guardrails.normalize_path(row["abs_path"])
         for target_id, prefix, _level in ordered:
@@ -986,8 +1010,7 @@ def build_dossiers(
         file_id = int(row["file_id"])
         if file_id in rollup_ids or file_id in group_ids:
             continue
-        blocked, _reason = guardrails.is_protected_path(row["abs_path"])
-        if blocked:
+        if not _row_guardrail_safe(row["abs_path"], settings):
             continue
         dossiers.append(
             build_file_dossier(

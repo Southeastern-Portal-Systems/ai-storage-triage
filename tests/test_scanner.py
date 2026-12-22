@@ -13,11 +13,17 @@ import tempfile
 import unittest
 from collections.abc import Callable
 from pathlib import Path
+from unittest import mock
 
 import triage_guardrails as guardrails
 import triage_scanner as scanner
 import triage_schema as schema
-from tests.helpers import DUPLICATE_PAYLOAD, synthetic_drives
+from tests.helpers import (
+    DUPLICATE_PAYLOAD,
+    create_junction,
+    remove_junction,
+    synthetic_drives,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CONFIG_PATH = REPO_ROOT / "config" / "triage.config.json"
@@ -764,6 +770,72 @@ class IncrementalRescanTests(DatabaseTestCase):
             for row in rows:
                 self.assertEqual(row["drive_serial"], "FAKE-D")
                 self.assertTrue(Path(row["abs_path"]).is_relative_to(renamed))
+
+
+class GuardrailConsumerIntegrationTests(DatabaseTestCase):
+    def test_custom_policy_and_floor_are_blocked_at_scanner_boundary(self) -> None:
+        with synthetic_drives() as fixtures:
+            custom = fixtures.c_mock / "CustomKeep"
+            self.assertTrue(
+                (fixtures.c_mock / "Users" / "Me" / "Downloads").is_dir()
+            )
+            custom.mkdir(parents=True, exist_ok=True)
+            (custom / "blocked.txt").write_text("blocked\n", encoding="utf-8")
+
+            config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            config["scan"]["extra_deny"] = [str(custom)]
+            config["scan"]["exclude_drive_letters"] = []
+            config["deny_list"]["components"].append("CustomProtected")
+            guardrails.validate_config(config)
+            settings = scanner.settings_from_config(config)
+            self.assertIsNotNone(settings.policy)
+
+            inventory = scanner.InventoryScanner(
+                self.connection,
+                settings=settings,
+                volume_resolver=resolver_for({str(fixtures.c_mock): "FAKE-C"}),
+            )
+            stats = inventory.scan([fixtures.c_mock])
+            filenames = {
+                row["filename"] for row in self.rows("SELECT filename FROM files")
+            }
+
+            self.assertNotIn("blocked.txt", filenames)
+            self.assertNotIn("config", filenames)  # .git/config hard floor
+            self.assertNotIn(".env", filenames)  # secret-bearing hard floor
+            self.assertIn("README.md", filenames)
+            self.assertGreaterEqual(stats.skipped_protected, 2)
+
+            blocked_root_stats = scanner.InventoryScanner(
+                self.connection,
+                settings=settings,
+                volume_resolver=resolver_for({str(fixtures.c_mock): "FAKE-C"}),
+            ).scan([custom])
+            self.assertEqual(blocked_root_stats.skipped_roots, 1)
+            self.assertEqual(blocked_root_stats.files_scanned, 0)
+
+    def test_ancestor_junction_above_scan_root_is_refused_before_traversal(self) -> None:
+        case = Path(self._temp.name) / "ancestor-junction"
+        nested = case / "real" / "nested"
+        nested.mkdir(parents=True)
+        (nested / "note.txt").write_text("synthetic\n", encoding="utf-8")
+        link = create_junction(case / "linked", case / "real")
+        if link is None:
+            self.skipTest("host could not create a junction")
+        self.addCleanup(remove_junction, link)
+
+        inventory = scanner.InventoryScanner(
+            self.connection,
+            volume_resolver=resolver_for({str(case): "FAKE-J"}),
+        )
+        with mock.patch.object(
+            scanner.os, "scandir", side_effect=AssertionError("must not traverse")
+        ):
+            stats = inventory.scan([link / "nested"])
+
+        self.assertEqual(stats.skipped_roots, 1)
+        self.assertEqual(stats.files_scanned, 0)
+        self.assertEqual(self.rows("SELECT * FROM files"), [])
 
 
 class ConfigAndVolumeTests(DatabaseTestCase):

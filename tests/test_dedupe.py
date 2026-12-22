@@ -8,24 +8,30 @@ opened and that a second run reuses stored hashes.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import sqlite3
 import tempfile
 import unittest
 from collections.abc import Callable
 from pathlib import Path
+from unittest import mock
 
 import triage_dedupe as dedupe
+import triage_guardrails as guardrails
 import triage_scanner as scanner
 import triage_schema as schema
 from tests.helpers import (
     DUPLICATE_PAYLOAD,
+    create_junction,
     insert_file_row,
     insert_scan_run,
+    remove_junction,
     synthetic_drives,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+CONFIG_PATH = REPO_ROOT / "config" / "triage.config.json"
 FIXTURE_PARENT = REPO_ROOT / ".runtime" / "test-tmp"
 
 
@@ -331,6 +337,137 @@ class HashingStageTests(PhaseTwoTestCase):
 
         self.assertEqual(stats.size_groups, 0)
         self.assertEqual(hasher.partial_paths, [])
+        self.assertEqual(self.rows("SELECT * FROM duplicate_groups"), [])
+
+
+class ReadBoundaryTests(PhaseTwoTestCase):
+    def custom_policy(self, prefix: Path) -> guardrails.GuardrailPolicy:
+        config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        config["scan"]["extra_deny"] = [str(prefix)]
+        guardrails.validate_config(config)
+        return guardrails.policy_from_config(config)
+
+    def test_custom_policy_prefix_blocks_dedupe_reads_and_leaves_hashes_null(self) -> None:
+        blocked_dir = self.root / "CustomKeep"
+        left = self.write("CustomKeep/a.bin", b"X" * 128)
+        right = self.write("CustomKeep/b.bin", b"X" * 128)
+        normal = self.write("normal/c.bin", b"X" * 128)
+        self.add_file(left, inode="dev:1")
+        self.add_file(right, inode="dev:2")
+        self.add_file(normal, inode="dev:3")
+        policy = self.custom_policy(blocked_dir)
+
+        hasher = CountingHasher()
+        with mock.patch.object(
+            guardrails.os, "open", wraps=os.open
+        ) as mocked_open:
+            stats = dedupe.Deduplicator(
+                self.connection, hasher=hasher, policy=policy
+            ).run()
+
+        self.assertEqual(stats.hashing_errors, 2)
+        hashed_paths = {
+            os.path.normcase(path)
+            for path in hasher.partial_paths + hasher.full_paths
+        }
+        self.assertNotIn(os.path.normcase(str(left)), hashed_paths)
+        self.assertNotIn(os.path.normcase(str(right)), hashed_paths)
+        self.assertIn(os.path.normcase(str(normal)), hashed_paths)
+        opened_paths = {
+            os.path.normcase(os.path.abspath(str(call.args[0])))
+            for call in mocked_open.call_args_list
+        }
+        self.assertNotIn(os.path.normcase(str(left)), opened_paths)
+        self.assertNotIn(os.path.normcase(str(right)), opened_paths)
+        for path in (left, right):
+            row = self.rows(
+                "SELECT * FROM files WHERE abs_path = ?", (os.path.abspath(path),)
+            )[0]
+            self.assertIsNone(row["partial_hash"])
+            self.assertIsNone(row["full_hash"])
+        normal_row = self.rows(
+            "SELECT * FROM files WHERE abs_path = ?", (os.path.abspath(normal),)
+        )[0]
+        self.assertIsNotNone(normal_row["partial_hash"])
+        self.assertEqual(self.rows("SELECT * FROM duplicate_groups"), [])
+
+    def test_hardcoded_floor_still_blocks_when_config_is_customized(self) -> None:
+        floor_file = self.write("AppData/Local/floor.bin", b"Y" * 64)
+        normal = self.write("normal/floor-copy.bin", b"Y" * 64)
+        self.add_file(floor_file, inode="dev:1")
+        self.add_file(normal, inode="dev:2")
+        policy = self.custom_policy(self.root / "CustomKeep")
+
+        hasher = CountingHasher()
+        stats = dedupe.Deduplicator(
+            self.connection, hasher=hasher, policy=policy
+        ).run()
+
+        hashed_paths = {
+            os.path.normcase(path)
+            for path in hasher.partial_paths + hasher.full_paths
+        }
+        self.assertNotIn(os.path.normcase(str(floor_file)), hashed_paths)
+        row = self.rows(
+            "SELECT * FROM files WHERE abs_path = ?", (os.path.abspath(floor_file),)
+        )[0]
+        self.assertIsNone(row["partial_hash"])
+        self.assertIsNone(row["full_hash"])
+        self.assertGreaterEqual(stats.hashing_errors, 1)
+        self.assertEqual(self.rows("SELECT * FROM duplicate_groups"), [])
+
+    def test_changed_file_clears_stale_hashes_and_is_not_grouped(self) -> None:
+        left = self.write("changed/a.bin", b"A" * 80)
+        right = self.write("changed/b.bin", b"A" * 80)
+        self.add_file(
+            left,
+            inode="dev:1",
+            partial_hash="deadbeef",
+            full_hash="cafebabe",
+        )
+        self.add_file(right, inode="dev:2")
+        future = left.stat().st_mtime + 120
+        os.utime(left, (future, future))
+
+        stats = dedupe.Deduplicator(self.connection).run()
+
+        left_row = self.rows(
+            "SELECT * FROM files WHERE abs_path = ?", (os.path.abspath(left),)
+        )[0]
+        self.assertIsNone(left_row["partial_hash"])
+        self.assertIsNone(left_row["full_hash"])
+        self.assertGreaterEqual(stats.hashing_errors, 1)
+        self.assertEqual(self.rows("SELECT * FROM duplicate_groups"), [])
+
+    def test_ancestor_junction_on_hash_target_is_refused_before_access(self) -> None:
+        real_dir = self.root / "real"
+        real_dir.mkdir(parents=True, exist_ok=True)
+        target = real_dir / "copy.bin"
+        target.write_bytes(b"Z" * 96)
+        normal = self.write("normal/copy.bin", b"Z" * 96)
+        link = create_junction(self.root / "linked", real_dir)
+        if link is None:
+            self.skipTest("host could not create a junction")
+        self.addCleanup(remove_junction, link)
+        linked_target = link / "copy.bin"
+
+        self.add_file(linked_target, inode="dev:1")
+        self.add_file(normal, inode="dev:2")
+        hasher = CountingHasher()
+        stats = dedupe.Deduplicator(self.connection, hasher=hasher).run()
+
+        hashed_paths = {
+            os.path.normcase(path)
+            for path in hasher.partial_paths + hasher.full_paths
+        }
+        self.assertNotIn(os.path.normcase(str(linked_target)), hashed_paths)
+        row = self.rows(
+            "SELECT * FROM files WHERE abs_path = ?",
+            (os.path.abspath(linked_target),),
+        )[0]
+        self.assertIsNone(row["partial_hash"])
+        self.assertIsNone(row["full_hash"])
+        self.assertGreaterEqual(stats.hashing_errors, 1)
         self.assertEqual(self.rows("SELECT * FROM duplicate_groups"), [])
 
 
