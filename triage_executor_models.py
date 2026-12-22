@@ -35,6 +35,27 @@ ITEM_STATUSES: tuple[str, ...] = (
 )
 
 @dataclass(frozen=True)
+class FileIdentity:
+    """Handle-validated identity for a mutation source or destination."""
+
+    path: str
+    device: int
+    inode: int
+    size: int
+    mtime: float
+    mtime_ns: int
+    sha256: str
+
+
+class MutationVerificationError(OSError):
+    """Fail-closed mutation identity error with an optional journal conflict."""
+
+    def __init__(self, message: str, *, conflict_state: str | None = None) -> None:
+        super().__init__(message)
+        self.conflict_state = conflict_state
+
+
+@dataclass(frozen=True)
 class QuarantineItem:
     """Outcome for one candidate path."""
 

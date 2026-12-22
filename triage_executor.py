@@ -86,8 +86,10 @@ from triage_executor_models import (
     DEFAULT_PURGE_AFTER_DAYS,
     ITEM_STATUSES,
     MIN_CONFIDENCE_FLOOR,
+    FileIdentity,
     JournalReconciliationItem,
     JournalReconciliationResult,
+    MutationVerificationError,
     QuarantineItem,
     QuarantineResult,
     _PARTIAL_PREFIX,
@@ -150,17 +152,58 @@ def _same_device(first: str, second: str) -> bool:
 
 
 def _atomic_move(
-    source: str, destination: str, *, temp_path: str | None = None
+    source: str,
+    destination: str,
+    *,
+    temp_path: str | None = None,
+    expected_identity: FileIdentity | None = None,
 ) -> str:
-    return _fs._atomic_move(source, destination, temp_path=temp_path)
+    return _fs._atomic_move(
+        source,
+        destination,
+        temp_path=temp_path,
+        expected_identity=expected_identity,
+    )
 
 
-def _delete_file(path: str) -> None:
-    return _fs._delete_file(path)
+def _delete_file(
+    path: str,
+    *,
+    expected_identity: FileIdentity | None = None,
+) -> None:
+    return _fs._delete_file(path, expected_identity=expected_identity)
 
 
 def _sha256(path: str) -> str:
     return _fs._sha256(path)
+
+
+def _capture_file_identity(
+    path: str,
+    *,
+    expected_size: int | None = None,
+    expected_sha256: str | None = None,
+) -> FileIdentity:
+    return _fs._capture_file_identity(
+        path,
+        expected_size=expected_size,
+        expected_sha256=expected_sha256,
+    )
+
+
+def _verify_destination_identity(
+    destination: str,
+    expected_identity: FileIdentity,
+    *,
+    require_same_location: bool,
+    label: str = "destination",
+) -> FileIdentity:
+    return _fs._verify_destination_identity(
+        destination,
+        expected_identity,
+        require_same_location=require_same_location,
+        label=label,
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -261,6 +304,37 @@ def _check_source_freshness(
                 info,
             )
     return "ok", "", info
+
+
+def _source_snapshot_stale_reason(
+    snapshot: FileIdentity,
+    *,
+    expected_size: int,
+    expected_mtime: Any,
+    expected_hash: Any,
+    expected_inode: Any,
+) -> str:
+    if int(snapshot.size) != int(expected_size):
+        return (
+            f"source changed since analysis: size {int(snapshot.size)} "
+            f"!= inventory {int(expected_size)}"
+        )
+    expected_mtime_text = str(expected_mtime or "")
+    actual_mtime_text = schema.to_utc_iso(snapshot.mtime) or ""
+    if not expected_mtime_text or actual_mtime_text != expected_mtime_text:
+        return "source changed since analysis: mtime differs from inventory"
+    expected_inode_text = str(expected_inode) if expected_inode else ""
+    if expected_inode_text:
+        actual_inode = f"{int(snapshot.device)}:{int(snapshot.inode)}"
+        if actual_inode != expected_inode_text:
+            return (
+                "source changed since analysis: file identity differs from inventory"
+            )
+    stored_hash = str(expected_hash or "")
+    if stored_hash and snapshot.sha256.lower() != stored_hash.lower():
+        return "source changed since analysis: full hash differs from inventory"
+    return ""
+
 
 def _survivor_unavailable_reason(
     path: str,
@@ -959,7 +1033,7 @@ def _execute_quarantine_locked(
             continue
 
         try:
-            expected_sha256 = _sha256(original)
+            source_identity = _capture_file_identity(original)
         except (OSError, ValueError):
             _return_decision_to_review(connection, int(row["decision_id"]), now_iso)
             items.append(
@@ -973,6 +1047,32 @@ def _execute_quarantine_locked(
                 )
             )
             continue
+        stale_reason = _source_snapshot_stale_reason(
+            source_identity,
+            expected_size=db_size,
+            expected_mtime=row["mtime_utc"],
+            expected_hash=row["full_hash"],
+            expected_inode=row["inode_id"],
+        )
+        if stale_reason:
+            _return_decision_to_review(
+                connection,
+                int(row["decision_id"]),
+                now_iso,
+                reason=stale_reason,
+            )
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=original,
+                    quarantine_path=destination,
+                    size_bytes=size,
+                    status="blocked",
+                    reason=stale_reason,
+                )
+            )
+            continue
+        expected_sha256 = source_identity.sha256
 
         temp_path = (
             _new_partial_path(destination)
@@ -1017,9 +1117,24 @@ def _execute_quarantine_locked(
                         )
                     journal_id = int(cursor.lastrowid)
                 if temp_path is not None:
-                    _atomic_move(original, destination, temp_path=temp_path)
+                    move_mode = _atomic_move(
+                        original,
+                        destination,
+                        temp_path=temp_path,
+                        expected_identity=source_identity,
+                    )
                 else:
-                    _atomic_move(original, destination)
+                    move_mode = _atomic_move(
+                        original,
+                        destination,
+                        expected_identity=source_identity,
+                    )
+                _verify_destination_identity(
+                    destination,
+                    source_identity,
+                    require_same_location=(move_mode == "rename"),
+                    label="quarantine destination",
+                )
                 _finalize_move_audit(
                     connection,
                     journal_id=journal_id,
@@ -1047,13 +1162,23 @@ def _execute_quarantine_locked(
                         (journal_id,),
                     ).fetchone()
                     if journal_row is not None:
-                        _reconcile_journal_entry(
-                            connection,
-                            journal_row,
-                            now_iso=now_iso,
-                            extra_deny=extra_deny,
-                            policy=policy,
-                        )
+                        conflict_state = getattr(error, "conflict_state", None)
+                        if conflict_state:
+                            _mark_journal_needs_operator(
+                                connection,
+                                journal_row,
+                                conflict_state=str(conflict_state),
+                                detail=guardrails.redact_text(str(error)),
+                                now_iso=now_iso,
+                            )
+                        else:
+                            _reconcile_journal_entry(
+                                connection,
+                                journal_row,
+                                now_iso=now_iso,
+                                extra_deny=extra_deny,
+                                policy=policy,
+                            )
                 except (OSError, sqlite3.Error, ValueError):
                     pass
             items.append(
@@ -1062,7 +1187,11 @@ def _execute_quarantine_locked(
                     original_path=original,
                     quarantine_path=destination,
                     size_bytes=size,
-                    status="failed",
+                    status=(
+                        "blocked"
+                        if isinstance(error, MutationVerificationError)
+                        else "failed"
+                    ),
                     reason=guardrails.redact_text(str(error)),
                 )
             )

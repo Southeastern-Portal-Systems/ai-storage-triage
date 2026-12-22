@@ -17,12 +17,14 @@ from triage_executor_fs import _prune_empty_parents
 from triage_executor_journal import (
     _has_journal_conflict,
     _journal_conflict_index,
+    _mark_journal_needs_operator,
     _reconcile_journal_entry,
     _reconcile_quarantine_journal_locked,
     _stored_action_hash,
 )
 from triage_executor_models import (
     DEFAULT_PURGE_AFTER_DAYS,
+    MutationVerificationError,
     QuarantineItem,
     QuarantineResult,
     _require_bool,
@@ -327,6 +329,27 @@ def _purge_quarantine_locked(
             )
             continue
 
+        try:
+            source_identity = executor_facade()._capture_file_identity(
+                source,
+                expected_size=size,
+                expected_sha256=stored_sha,
+            )
+        except (OSError, ValueError) as error:
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=original,
+                    quarantine_path=source,
+                    size_bytes=size,
+                    status="blocked",
+                    reason=guardrails.redact_text(
+                        f"quarantined file failed verification: {error}"
+                    ),
+                )
+            )
+            continue
+
         batch_rel_path = validated["batch_rel_path"]
         root_text = validated["drive_root"]
         qroot_text = validated["quarantine_root"]
@@ -376,7 +399,9 @@ def _purge_quarantine_locked(
                             "could not allocate quarantine journal id"
                         )
                     journal_id = int(cursor.lastrowid)
-                executor_facade()._delete_file(source)
+                executor_facade()._delete_file(
+                    source, expected_identity=source_identity
+                )
                 executor_facade()._finalize_purge_audit(
                     connection,
                     journal_id=journal_id,
@@ -392,13 +417,23 @@ def _purge_quarantine_locked(
                         (journal_id,),
                     ).fetchone()
                     if journal_row is not None:
-                        _reconcile_journal_entry(
-                            connection,
-                            journal_row,
-                            now_iso=now_iso,
-                            extra_deny=extra_deny,
-                            policy=policy,
-                        )
+                        conflict_state = getattr(error, "conflict_state", None)
+                        if conflict_state:
+                            _mark_journal_needs_operator(
+                                connection,
+                                journal_row,
+                                conflict_state=str(conflict_state),
+                                detail=guardrails.redact_text(str(error)),
+                                now_iso=now_iso,
+                            )
+                        else:
+                            _reconcile_journal_entry(
+                                connection,
+                                journal_row,
+                                now_iso=now_iso,
+                                extra_deny=extra_deny,
+                                policy=policy,
+                            )
                 except (OSError, sqlite3.Error, ValueError):
                     pass
             items.append(
@@ -407,7 +442,11 @@ def _purge_quarantine_locked(
                     original_path=original,
                     quarantine_path=source,
                     size_bytes=size,
-                    status="failed",
+                    status=(
+                        "blocked"
+                        if isinstance(error, MutationVerificationError)
+                        else "failed"
+                    ),
                     reason=guardrails.redact_text(str(error)),
                 )
             )

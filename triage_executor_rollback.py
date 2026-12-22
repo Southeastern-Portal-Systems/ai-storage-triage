@@ -17,11 +17,13 @@ from triage_executor_fs import _new_partial_path, _prune_empty_parents
 from triage_executor_journal import (
     _has_journal_conflict,
     _journal_conflict_index,
+    _mark_journal_needs_operator,
     _reconcile_journal_entry,
     _reconcile_quarantine_journal_locked,
     _stored_action_hash,
 )
 from triage_executor_models import (
+    MutationVerificationError,
     QuarantineItem,
     QuarantineResult,
     _require_bool,
@@ -328,6 +330,26 @@ def _rollback_rows(
                 )
             )
             continue
+        try:
+            source_identity = executor_facade()._capture_file_identity(
+                source,
+                expected_size=size,
+                expected_sha256=stored_sha,
+            )
+        except (OSError, ValueError) as error:
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=destination,
+                    quarantine_path=source,
+                    size_bytes=size,
+                    status="blocked",
+                    reason=guardrails.redact_text(
+                        f"quarantined file failed verification: {error}"
+                    ),
+                )
+            )
+            continue
         expected_sha256 = stored_sha
 
         temp_path = (
@@ -386,9 +408,24 @@ def _rollback_rows(
                         )
                     journal_id = int(cursor.lastrowid)
                 if temp_path is not None:
-                    executor_facade()._atomic_move(source, destination, temp_path=temp_path)
+                    move_mode = executor_facade()._atomic_move(
+                        source,
+                        destination,
+                        temp_path=temp_path,
+                        expected_identity=source_identity,
+                    )
                 else:
-                    executor_facade()._atomic_move(source, destination)
+                    move_mode = executor_facade()._atomic_move(
+                        source,
+                        destination,
+                        expected_identity=source_identity,
+                    )
+                executor_facade()._verify_destination_identity(
+                    destination,
+                    source_identity,
+                    require_same_location=(move_mode == "rename"),
+                    label="restored destination",
+                )
                 executor_facade()._finalize_rollback_audit(
                     connection,
                     journal_id=journal_id,
@@ -405,13 +442,23 @@ def _rollback_rows(
                         (journal_id,),
                     ).fetchone()
                     if journal_row is not None:
-                        _reconcile_journal_entry(
-                            connection,
-                            journal_row,
-                            now_iso=now_iso,
-                            extra_deny=extra_deny,
-                            policy=policy,
-                        )
+                        conflict_state = getattr(error, "conflict_state", None)
+                        if conflict_state:
+                            _mark_journal_needs_operator(
+                                connection,
+                                journal_row,
+                                conflict_state=str(conflict_state),
+                                detail=guardrails.redact_text(str(error)),
+                                now_iso=now_iso,
+                            )
+                        else:
+                            _reconcile_journal_entry(
+                                connection,
+                                journal_row,
+                                now_iso=now_iso,
+                                extra_deny=extra_deny,
+                                policy=policy,
+                            )
                 except (OSError, sqlite3.Error, ValueError):
                     pass
             items.append(
@@ -420,7 +467,11 @@ def _rollback_rows(
                     original_path=destination,
                     quarantine_path=source,
                     size_bytes=size,
-                    status="failed",
+                    status=(
+                        "blocked"
+                        if isinstance(error, MutationVerificationError)
+                        else "failed"
+                    ),
                     reason=guardrails.redact_text(str(error)),
                 )
             )

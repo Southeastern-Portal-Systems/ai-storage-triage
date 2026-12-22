@@ -1998,7 +1998,7 @@ class ExecutorTestCase(unittest.TestCase):
         original_move = executor._atomic_move
         original_delete = executor._delete_file
 
-        def observing_move(source: str, destination: str) -> str:
+        def observing_move(source: str, destination: str, **kwargs: object) -> str:
             observed.append(
                 (
                     "move",
@@ -2007,9 +2007,9 @@ class ExecutorTestCase(unittest.TestCase):
                     ),
                 )
             )
-            return original_move(source, destination)
+            return original_move(source, destination, **kwargs)
 
-        def observing_delete(target: str) -> None:
+        def observing_delete(target: str, **kwargs: object) -> None:
             observed.append(
                 (
                     "purge",
@@ -2018,7 +2018,7 @@ class ExecutorTestCase(unittest.TestCase):
                     ),
                 )
             )
-            original_delete(target)
+            original_delete(target, **kwargs)
 
         self.assertEqual(
             int(self.connection.execute("PRAGMA synchronous").fetchone()[0]), 1
@@ -2683,8 +2683,10 @@ class ExecutorTestCase(unittest.TestCase):
             destination: str,
             *,
             temp_path: str | None = None,
+            expected_identity: object = None,
         ) -> str:
             self.assertIsNotNone(temp_path)
+            self.assertIsNotNone(expected_identity)
             Path(str(temp_path)).write_bytes(Path(source).read_bytes())
             raise CrashInjected("during cross-volume copy")
 
@@ -4697,6 +4699,311 @@ class ExecutorTestCase(unittest.TestCase):
         self.assertEqual(self.actions(), [])
 
 
+    # -- mutation-adjacent identity revalidation (7A.17 / R3) --------------
+
+    def test_replace_between_journal_and_move_refuses_without_mutation(self) -> None:
+        payload = b"original move payload"
+        replacement = b"R" * len(payload)
+        path = self.write("Archive/replaced-before-move.bin", payload)
+        file_id = self.add_decision(path)
+        destination = (
+            self.drive
+            / "_QUARANTINE"
+            / "batch-replaced-move"
+            / "Archive"
+            / "replaced-before-move.bin"
+        )
+        original_move = executor._atomic_move
+        observed: dict[str, str] = {}
+
+        def replace_then_move(
+            source: str,
+            destination_path: str,
+            **kwargs: object,
+        ) -> str:
+            observer = schema.connect_database(self.db_path, initialize=False)
+            try:
+                journal = observer.execute(
+                    "SELECT phase FROM quarantine_journal ORDER BY journal_id DESC LIMIT 1"
+                ).fetchone()
+            finally:
+                observer.close()
+            observed["phase"] = str(journal["phase"])
+            Path(source).write_bytes(replacement)
+            return original_move(source, destination_path, **kwargs)
+
+        with mock.patch.object(executor, "_atomic_move", side_effect=replace_then_move):
+            result = executor.execute_quarantine(
+                self.connection,
+                dry_run=False,
+                drive_root=self.drive,
+                batch_id="batch-replaced-move",
+                now=NOW,
+            )
+        self.assertEqual(observed["phase"], "prepared")
+        self.assertEqual(result.blocked, 1)
+        self.assertEqual(result.moved, 0)
+        self.assertIn("changed immediately before mutation", result.items[0].reason)
+        self.assertEqual(path.read_bytes(), replacement)
+        self.assertFalse(destination.exists())
+        self.assertEqual(self.actions(), [])
+        self.assertEqual(self.file_status(file_id), "active")
+        self.assertEqual(self.decision(file_id)["status"], "pending")
+        self.assertEqual(self.decision(file_id)["verdict"], "quarantine")
+        journal = self.journals("batch-replaced-move")[0]
+        self.assertEqual(journal["phase"], "aborted")
+        self.assertIsNone(journal["action_id"])
+
+    def test_replace_between_journal_and_rollback_needs_operator(self) -> None:
+        payload = b"original rollback payload"
+        replacement = b"R" * len(payload)
+        original = self.write("Archive/replaced-before-rollback.bin", payload)
+        file_id = self.add_decision(original)
+        moved = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-replaced-rollback",
+            now=NOW,
+        )
+        self.assertEqual(moved.moved, 1)
+        source = Path(moved.items[0].quarantine_path)
+        original_move = executor._atomic_move
+        observed: dict[str, str] = {}
+
+        def replace_then_move(
+            source_path: str,
+            destination: str,
+            **kwargs: object,
+        ) -> str:
+            observer = schema.connect_database(self.db_path, initialize=False)
+            try:
+                journal = observer.execute(
+                    "SELECT phase FROM quarantine_journal "
+                    "WHERE operation = 'rollback' ORDER BY journal_id DESC LIMIT 1"
+                ).fetchone()
+            finally:
+                observer.close()
+            observed["phase"] = str(journal["phase"])
+            Path(source_path).write_bytes(replacement)
+            return original_move(source_path, destination, **kwargs)
+
+        with mock.patch.object(executor, "_atomic_move", side_effect=replace_then_move):
+            result = executor.rollback_batch(
+                self.connection,
+                "batch-replaced-rollback",
+                dry_run=False,
+                now=NOW,
+            )
+        self.assertEqual(observed["phase"], "rollback_prepared")
+        self.assertEqual(result.blocked, 1)
+        self.assertEqual(result.restored, 0)
+        self.assertIn("changed immediately before mutation", result.items[0].reason)
+        self.assertEqual(source.read_bytes(), replacement)
+        self.assertFalse(original.exists())
+        self.assertEqual(self.file_status(file_id), "quarantined")
+        action = self.actions("batch-replaced-rollback")[0]
+        self.assertEqual(action["status"], "quarantined")
+        self.assertIsNone(action["restored_at"])
+        journal = [
+            row for row in self.journals() if row["operation"] == "rollback"
+        ][0]
+        self.assertEqual(journal["phase"], "needs_operator")
+        self.assertEqual(journal["conflict_state"], "hash_mismatch")
+
+    def test_replace_between_journal_and_purge_needs_operator(self) -> None:
+        payload = b"original purge payload"
+        replacement = b"R" * len(payload)
+        original = self.write("Archive/replaced-before-purge.iso", payload)
+        file_id = self.add_decision(original)
+        moved = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-replaced-purge",
+            now=NOW,
+        )
+        self.assertEqual(moved.moved, 1)
+        source = Path(moved.items[0].quarantine_path)
+        aged = schema.to_utc_iso((NOW - timedelta(days=31)).timestamp())
+        self.connection.execute(
+            "UPDATE quarantine_actions SET moved_at = ? WHERE batch_id = ?",
+            (aged, "batch-replaced-purge"),
+        )
+        self.connection.commit()
+        original_delete = executor._delete_file
+        observed: dict[str, str] = {}
+
+        def replace_then_delete(target: str, **kwargs: object) -> None:
+            observer = schema.connect_database(self.db_path, initialize=False)
+            try:
+                journal = observer.execute(
+                    "SELECT phase FROM quarantine_journal "
+                    "WHERE operation = 'purge' ORDER BY journal_id DESC LIMIT 1"
+                ).fetchone()
+            finally:
+                observer.close()
+            observed["phase"] = str(journal["phase"])
+            Path(target).write_bytes(replacement)
+            original_delete(target, **kwargs)
+
+        with mock.patch.object(executor, "_delete_file", side_effect=replace_then_delete):
+            result = executor.purge_quarantine(
+                self.connection,
+                batch_id="batch-replaced-purge",
+                older_than_days=30,
+                confirm=True,
+                dry_run=False,
+                now=NOW,
+            )
+        self.assertEqual(observed["phase"], "purge_prepared")
+        self.assertEqual(result.blocked, 1)
+        self.assertEqual(result.purged, 0)
+        self.assertIn("changed immediately before mutation", result.items[0].reason)
+        self.assertTrue(source.exists())
+        self.assertEqual(source.read_bytes(), replacement)
+        self.assertEqual(self.file_status(file_id), "quarantined")
+        action = self.actions("batch-replaced-purge")[0]
+        self.assertEqual(action["status"], "quarantined")
+        self.assertIsNone(action["purged_at"])
+        journal = [row for row in self.journals() if row["operation"] == "purge"][0]
+        self.assertEqual(journal["phase"], "needs_operator")
+        self.assertEqual(journal["conflict_state"], "hash_mismatch")
+
+    def test_post_move_destination_mismatch_marks_needs_operator(self) -> None:
+        payload = b"post move original payload"
+        replacement = b"T" * len(payload)
+        path = self.write("Archive/post-move-tamper.bin", payload)
+        file_id = self.add_decision(path)
+        destination = (
+            self.drive
+            / "_QUARANTINE"
+            / "batch-post-move-tamper"
+            / "Archive"
+            / "post-move-tamper.bin"
+        )
+        original_move = executor._atomic_move
+
+        def move_then_replace(
+            source: str,
+            destination_path: str,
+            **kwargs: object,
+        ) -> str:
+            mode = original_move(source, destination_path, **kwargs)
+            Path(destination_path).write_bytes(replacement)
+            return mode
+
+        with mock.patch.object(executor, "_atomic_move", side_effect=move_then_replace):
+            result = executor.execute_quarantine(
+                self.connection,
+                dry_run=False,
+                drive_root=self.drive,
+                batch_id="batch-post-move-tamper",
+                now=NOW,
+            )
+        self.assertEqual(result.blocked, 1)
+        self.assertEqual(result.moved, 0)
+        self.assertIn("changed immediately after mutation", result.items[0].reason)
+        self.assertFalse(path.exists())
+        self.assertEqual(destination.read_bytes(), replacement)
+        self.assertEqual(self.actions(), [])
+        self.assertEqual(self.file_status(file_id), "active")
+        self.assertEqual(self.decision(file_id)["status"], "pending")
+        journal = self.journals("batch-post-move-tamper")[0]
+        self.assertEqual(journal["phase"], "needs_operator")
+        self.assertEqual(journal["conflict_state"], "hash_mismatch")
+
+    def test_post_rollback_destination_mismatch_marks_needs_operator(self) -> None:
+        payload = b"post rollback original payload"
+        replacement = b"T" * len(payload)
+        original = self.write("Archive/post-rollback-tamper.bin", payload)
+        file_id = self.add_decision(original)
+        moved = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-post-rollback-tamper",
+            now=NOW,
+        )
+        self.assertEqual(moved.moved, 1)
+        source = Path(moved.items[0].quarantine_path)
+        original_move = executor._atomic_move
+
+        def move_then_replace(
+            source_path: str,
+            destination: str,
+            **kwargs: object,
+        ) -> str:
+            mode = original_move(source_path, destination, **kwargs)
+            Path(destination).write_bytes(replacement)
+            return mode
+
+        with mock.patch.object(executor, "_atomic_move", side_effect=move_then_replace):
+            result = executor.rollback_batch(
+                self.connection,
+                "batch-post-rollback-tamper",
+                dry_run=False,
+                now=NOW,
+            )
+        self.assertEqual(result.blocked, 1)
+        self.assertEqual(result.restored, 0)
+        self.assertIn("changed immediately after mutation", result.items[0].reason)
+        self.assertFalse(source.exists())
+        self.assertEqual(original.read_bytes(), replacement)
+        self.assertEqual(self.file_status(file_id), "quarantined")
+        action = self.actions("batch-post-rollback-tamper")[0]
+        self.assertEqual(action["status"], "quarantined")
+        self.assertIsNone(action["restored_at"])
+        journal = [
+            row for row in self.journals() if row["operation"] == "rollback"
+        ][0]
+        self.assertEqual(journal["phase"], "needs_operator")
+        self.assertEqual(journal["conflict_state"], "hash_mismatch")
+
+    def test_cross_volume_source_replacement_before_remove_preserves_both(self) -> None:
+        payload = b"cross volume original payload"
+        replacement = b"R" * len(payload)
+        path = self.write("Archive/replaced-before-remove.bin", payload)
+        file_id = self.add_decision(path)
+        destination = (
+            self.drive
+            / "_QUARANTINE"
+            / "batch-replaced-remove"
+            / "Archive"
+            / "replaced-before-remove.bin"
+        )
+        original_delete = executor._delete_file
+
+        def replace_then_delete(target: str, **kwargs: object) -> None:
+            if Path(target) == path:
+                Path(target).write_bytes(replacement)
+            original_delete(target, **kwargs)
+
+        with (
+            mock.patch.object(executor, "_same_device", return_value=False),
+            mock.patch.object(
+                executor, "_delete_file", side_effect=replace_then_delete
+            ),
+        ):
+            result = executor.execute_quarantine(
+                self.connection,
+                dry_run=False,
+                drive_root=self.drive,
+                batch_id="batch-replaced-remove",
+                now=NOW,
+            )
+        self.assertEqual(result.blocked, 1)
+        self.assertEqual(result.moved, 0)
+        self.assertIn("changed immediately before mutation", result.items[0].reason)
+        self.assertEqual(path.read_bytes(), replacement)
+        self.assertEqual(destination.read_bytes(), payload)
+        self.assertEqual(self.actions(), [])
+        self.assertEqual(self.file_status(file_id), "active")
+        self.assertEqual(self.decision(file_id)["status"], "pending")
+        journal = self.journals("batch-replaced-remove")[0]
+        self.assertEqual(journal["phase"], "needs_operator")
+        self.assertEqual(journal["conflict_state"], "source_changed_before_remove")
+
     def test_decision_changed_after_selection_is_not_moved(self) -> None:
         path = self.write("Archive/changed-decision.bin", b"payload")
         file_id = self.add_decision(path)
@@ -4851,6 +5158,8 @@ class ExecutorDecompositionTests(unittest.TestCase):
             "_finalize_rollback_audit",
             "_finalize_purge_audit",
             "_verify_stored_quarantine_source",
+            "_capture_file_identity",
+            "_verify_destination_identity",
         )
         for name in expected:
             with self.subTest(name=name):
