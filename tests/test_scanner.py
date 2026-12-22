@@ -1700,15 +1700,19 @@ class ConfigAndVolumeTests(DatabaseTestCase):
 
         self.assertEqual(config["secrets"]["provider"], "infisical")
         self.assertTrue(config["secrets"]["forbid_dotenv"])
-        self.assertEqual(settings.roots, ())
+        self.assertEqual(settings.roots, (r"E:\Archive",))
         self.assertIn("C", settings.exclude_drive_letters)
         self.assertTrue(settings.count_hardlinks_once)
         self.assertEqual(settings.database_path, ".runtime/triage.sqlite3")
         self.assertEqual(settings.checkpoint_batch_size, 500)
 
     def test_configured_scan_refuses_to_guess_a_volume(self) -> None:
+        config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        config["scan"]["roots"] = []
+        empty_roots_config = Path(self._temp.name) / "empty-roots-config.json"
+        empty_roots_config.write_text(json.dumps(config), encoding="utf-8")
         with self.assertRaises(ValueError):
-            scanner.scan_configured(CONFIG_PATH)
+            scanner.scan_configured(empty_roots_config)
         self.assertEqual(
             self.rows("SELECT COUNT(*) AS n FROM scan_runs")[0]["n"], 0
         )

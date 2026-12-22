@@ -17,7 +17,7 @@
       "infisical_path": "/ai-storage-triage",
       "key": "TRIAGE_LLM_API_KEY"
     },
-    "model": "llama3.1:8b",
+    "model": "qwen3.5:4b",
     "timeout_seconds": 60,
     "max_requests_per_run": 200,
     "max_tokens_per_run": 200000,
@@ -29,7 +29,9 @@
     "review_below_confidence": 0.6
   },
   "scan": {
-    "roots": [],
+    "roots": [
+      "E:\\Archive"
+    ],
     "extra_deny": [],
     "exclude_drive_letters": [
       "C"
@@ -41,7 +43,7 @@
   },
   "drive_priority": [
     {
-      "pattern": "D:\\Archive",
+      "pattern": "E:\\Archive",
       "rank": 10
     },
     {
@@ -49,7 +51,7 @@
       "rank": 20
     },
     {
-      "pattern": "E:\\Old_Backup",
+      "pattern": "H:\\Archive",
       "rank": 90
     }
   ],
