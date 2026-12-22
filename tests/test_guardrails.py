@@ -382,6 +382,14 @@ class ConfigTests(unittest.TestCase):
                 with self.assertRaises(guardrails.ConfigError):
                     guardrails.validate_config(mutated)
 
+    def test_config_rejects_invalid_checkpoint_batch_size(self) -> None:
+        for value in (0, -1, True, "10", 1.5):
+            with self.subTest(value=value):
+                mutated = json.loads(json.dumps(self.config))
+                mutated["scan"]["checkpoint_batch_size"] = value
+                with self.assertRaises(guardrails.ConfigError):
+                    guardrails.validate_config(mutated)
+
     def test_config_quarantine_confidence_floor_cannot_be_lowered_or_disabled(
         self,
     ) -> None:

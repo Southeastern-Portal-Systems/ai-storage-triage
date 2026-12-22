@@ -37,7 +37,12 @@ live run, and which improvements are intentionally left for later.
   verified.
 - Volume serial matching assumes stable Windows volume identity. Keep the source drive
   mounted and avoid changing files through other tools while scan, execute, rollback, or
-  purge operations are running.
+  purge operations are running. An interrupted scan resumes only when every root's mounted
+  volume serial still matches its checkpoint; otherwise the scanner refuses to resume and
+  requires a fresh scan after verifying the drive.
+- Previews and bulk approval are snapshots of reviewed content. If files or decisions
+  change after review, refresh the preview or queue and review again; stale previews and
+  selections are intentionally refused.
 
 ## Known security notes and residual risks
 
@@ -64,8 +69,8 @@ live run, and which improvements are intentionally left for later.
 
 ## Planned improvements
 
-These are post-`v0.1.0` ergonomics and scale improvements, not missing safety controls:
+Bounded-memory resumable scanning, grouped cleanup previews, and content-bound bulk pending
+approval shipped after `v0.1.0`. The remaining planned improvement is not a missing safety
+control:
 
-- Bounded-memory, resumable scanning for very large multi-drive inventories.
-- Grouped cleanup previews and bulk approval ergonomics in the review console.
 - A consolidated adversarial regression suite alongside the existing focused tests.

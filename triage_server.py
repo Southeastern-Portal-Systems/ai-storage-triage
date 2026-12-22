@@ -13,8 +13,13 @@ Endpoints
   counts, and the latest scan run.
 * ``GET  /api/queue`` — paginated, filtered ``triage_decisions`` joined with file
   metadata, plus duplicate-group copies for side-by-side comparison.
+* ``GET  /api/preview`` — read-only grouped cleanup preview (zero writes).
 * ``POST /api/decisions/<id>/override`` — operator verdict override.  A request to
   quarantine a protected path is refused by the same guardrails the executor uses.
+* ``POST /api/decisions/bulk-override`` — all-or-nothing pending-decision override;
+  every selection is bound to the reviewed content generation/identity and
+  decision timestamp, validates every ID, and guardrail-rechecks every quarantine
+  target before writing.  It never moves files.
 * ``GET  /api/quarantine/batches`` — live quarantine batch summary.
 * ``GET  /api/quarantine/batches/<id>`` — every action in one batch.
 * ``POST /api/quarantine/batches/<id>/rollback`` — preview (default) or restore a
@@ -33,6 +38,7 @@ config (``.env`` is rejected as a config path).  No environment values are print
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import math
@@ -50,6 +56,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import triage_executor as executor
 import triage_guardrails as guardrails
 import triage_identity as content_identity
+import triage_preview as preview
 import triage_schema as schema
 
 REPO_ROOT = Path(__file__).resolve().parent
@@ -61,6 +68,9 @@ MAX_BODY_BYTES = 64 * 1024
 MAX_PAGE_SIZE = 200
 DEFAULT_PAGE_SIZE = 50
 MAX_REASON_CHARS = 500
+MAX_BULK_DECISIONS = 200
+BULK_OVERRIDE_PATH = "/api/decisions/bulk-override"
+_SELECTION_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 
 VERDICT_VALUES: tuple[str, ...] = ("keep", "quarantine", "review")
 DECISION_STATUSES: tuple[str, ...] = (
@@ -367,9 +377,10 @@ def _group_payloads(
 _QUEUE_SELECT = (
     "SELECT d.decision_id, d.file_id, d.group_id, d.verdict, d.confidence, "
     "       d.category, d.reason, d.decision_source, d.target_type, "
-    "       d.status AS decision_status, "
+    "       d.status AS decision_status, d.updated_at AS decision_updated_at, "
+    "       d.source_content_generation, d.source_content_identity, "
     "       f.abs_path, f.parent_dir, f.filename, f.size_bytes, f.mtime_utc, "
-    "       f.drive_label, f.status AS file_status, "
+    "       f.drive_label, f.status AS file_status, f.content_generation, "
     "       q.batch_id AS quarantine_batch_id, "
     "       q.quarantine_path AS quarantine_path, "
     "       q.moved_at AS quarantined_at "
@@ -378,6 +389,26 @@ _QUEUE_SELECT = (
     "LEFT JOIN quarantine_actions q "
     "       ON q.file_id = f.file_id AND q.status = 'quarantined' "
 )
+
+
+def _source_identity_digest(value: Any) -> str | None:
+    if not isinstance(value, str) or not value:
+        return None
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _queue_selection_binding(row: sqlite3.Row) -> dict[str, Any]:
+    source_generation = row["source_content_generation"]
+    return {
+        "content_generation": int(row["content_generation"]),
+        "source_content_generation": (
+            int(source_generation) if source_generation is not None else None
+        ),
+        "source_content_identity_sha256": _source_identity_digest(
+            row["source_content_identity"]
+        ),
+        "decision_updated_at": str(row["decision_updated_at"]),
+    }
 
 
 def _queue_item(row: sqlite3.Row, group: dict[str, Any] | None) -> dict[str, Any]:
@@ -392,6 +423,7 @@ def _queue_item(row: sqlite3.Row, group: dict[str, Any] | None) -> dict[str, Any
         "decision_source": row["decision_source"],
         "target_type": row["target_type"],
         "decision_status": row["decision_status"],
+        "review_binding": _queue_selection_binding(row),
         "abs_path": row["abs_path"],
         "parent_dir": row["parent_dir"],
         "filename": row["filename"],
@@ -715,6 +747,307 @@ def override_decision(
         raise ApiError(409, "busy", str(error)) from error
 
 
+def _bulk_selections(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
+    raw_selections = payload.get("selections")
+    if not isinstance(raw_selections, list) or not raw_selections:
+        raise ApiError(
+            400,
+            "invalid_selections",
+            "selections must be a non-empty list of reviewed decision bindings",
+        )
+    if len(raw_selections) > MAX_BULK_DECISIONS:
+        raise ApiError(
+            400,
+            "invalid_selections",
+            f"selections may contain at most {MAX_BULK_DECISIONS} items",
+        )
+    selections: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for item in raw_selections:
+        if not isinstance(item, Mapping):
+            raise ApiError(
+                400,
+                "invalid_selections",
+                "every selection must be an object",
+            )
+        decision_id = item.get("decision_id")
+        if (
+            isinstance(decision_id, bool)
+            or not isinstance(decision_id, int)
+            or decision_id < 1
+        ):
+            raise ApiError(
+                400,
+                "invalid_selections",
+                "every selection decision_id must be a positive integer",
+            )
+        if decision_id in seen:
+            raise ApiError(
+                400,
+                "invalid_selections",
+                "selections must not contain duplicate decision ids",
+            )
+        content_generation = item.get("content_generation")
+        if (
+            isinstance(content_generation, bool)
+            or not isinstance(content_generation, int)
+            or content_generation < 1
+        ):
+            raise ApiError(
+                400,
+                "invalid_selections",
+                "every selection must include the reviewed content_generation",
+            )
+        source_generation = item.get("source_content_generation")
+        if source_generation is not None and (
+            isinstance(source_generation, bool)
+            or not isinstance(source_generation, int)
+            or source_generation < 1
+        ):
+            raise ApiError(
+                400,
+                "invalid_selections",
+                "source_content_generation must be a positive integer or null",
+            )
+        identity_digest = item.get("source_content_identity_sha256")
+        if identity_digest is not None and (
+            not isinstance(identity_digest, str)
+            or _SELECTION_DIGEST_RE.fullmatch(identity_digest) is None
+        ):
+            raise ApiError(
+                400,
+                "invalid_selections",
+                "source_content_identity_sha256 must be a lowercase SHA-256 hex digest or null",
+            )
+        decision_updated_at = item.get("decision_updated_at")
+        if not isinstance(decision_updated_at, str) or not decision_updated_at:
+            raise ApiError(
+                400,
+                "invalid_selections",
+                "every selection must include decision_updated_at",
+            )
+        seen.add(decision_id)
+        selections.append(
+            {
+                "decision_id": decision_id,
+                "content_generation": content_generation,
+                "source_content_generation": source_generation,
+                "source_content_identity_sha256": identity_digest,
+                "decision_updated_at": decision_updated_at,
+            }
+        )
+    return selections
+
+
+def _selection_mismatch_reason(
+    selection: Mapping[str, Any], row: sqlite3.Row
+) -> str:
+    current = _queue_selection_binding(row)
+    for field in (
+        "content_generation",
+        "source_content_generation",
+        "source_content_identity_sha256",
+        "decision_updated_at",
+    ):
+        if selection.get(field) != current[field]:
+            return field
+    return ""
+
+
+def bulk_override_decisions(
+    connection: sqlite3.Connection,
+    payload: Mapping[str, Any],
+    *,
+    rules_path: Path | None = None,
+    policy: guardrails.GuardrailPolicy | None = None,
+) -> dict[str, Any]:
+    """Apply one operator verdict to reviewed pending decisions, all-or-nothing.
+
+    Each selection carries the content generation, decision content binding,
+    and decision timestamp the operator reviewed.  Any replacement, rescan, or
+    concurrent decision change since selection is refused with ``409`` before
+    any write.  Every ID is validated before any write.  Quarantine targets are
+    re-checked against the shared guardrail contract for every selected decision
+    before a single pending operator decision is written.  This endpoint never
+    moves, quarantines, or deletes a file; execution remains a separate CLI
+    step.
+    """
+
+    if not isinstance(payload, Mapping):
+        raise ApiError(400, "invalid_body", "JSON body must be an object")
+    selections = _bulk_selections(payload)
+    selection_by_id = {
+        int(selection["decision_id"]): selection for selection in selections
+    }
+    decision_ids = [int(selection["decision_id"]) for selection in selections]
+
+    verdict = payload.get("verdict")
+    if not isinstance(verdict, str) or verdict not in VERDICT_VALUES:
+        raise ApiError(
+            400, "invalid_verdict", "verdict must be keep, quarantine, or review"
+        )
+    category = payload.get("category")
+    if category is not None and category not in CATEGORY_VALUES:
+        raise ApiError(400, "invalid_category", "category is not recognized")
+    save_rule = payload.get("save_rule", False)
+    if not isinstance(save_rule, bool):
+        raise ApiError(400, "invalid_body", "save_rule must be a boolean")
+    custom_prefix: str | None = None
+    if payload.get("path_prefix") is not None:
+        raw_prefix = payload.get("path_prefix")
+        if not isinstance(raw_prefix, str):
+            raise ApiError(400, "invalid_body", "path_prefix must be text")
+        candidate = _clean_text(raw_prefix, limit=1000)
+        if not candidate or len(candidate) > 1000 or "\x00" in candidate:
+            raise ApiError(400, "invalid_body", "path_prefix is not usable")
+        custom_prefix = candidate
+
+    operator_reason = _clean_text(payload.get("reason"))
+
+    try:
+        with schema.writer_lock(connection):
+            placeholders = ",".join("?" for _ in decision_ids)
+            rows = connection.execute(
+                "SELECT d.decision_id, d.file_id, d.verdict, d.status, d.category, "
+                "       d.reason, d.updated_at AS decision_updated_at, "
+                "       d.source_content_generation, d.source_content_identity, "
+                "       f.drive_serial, f.rel_path, f.abs_path, "
+                "       f.filename, f.size_bytes, f.mtime_utc, f.ctime_utc, "
+                "       f.inode_id, f.nlink, f.full_hash, f.content_generation, "
+                "       f.status AS file_status "
+                "FROM triage_decisions d JOIN files f ON f.file_id = d.file_id "
+                f"WHERE d.decision_id IN ({placeholders})",
+                decision_ids,
+            ).fetchall()
+            by_id = {int(row["decision_id"]): row for row in rows}
+            missing = [value for value in decision_ids if value not in by_id]
+            if missing:
+                raise ApiError(
+                    404,
+                    "not_found",
+                    "one or more decisions do not exist",
+                    extra={"missing_ids": missing},
+                )
+
+            for decision_id in decision_ids:
+                row = by_id[decision_id]
+                if row["status"] == "applied" or row["file_status"] == "quarantined":
+                    raise ApiError(
+                        409,
+                        "already_applied",
+                        f"decision {decision_id} has already been executed",
+                        extra={"decision_id": decision_id},
+                    )
+                if row["status"] != "pending":
+                    raise ApiError(
+                        409,
+                        "not_pending",
+                        f"decision {decision_id} is not pending",
+                        extra={"decision_id": decision_id},
+                    )
+                if _selection_mismatch_reason(
+                    selection_by_id[decision_id], row
+                ):
+                    raise ApiError(
+                        409,
+                        "stale_selection",
+                        f"decision {decision_id} changed since it was selected; "
+                        "refresh the queue and re-review it",
+                        extra={"decision_id": decision_id},
+                    )
+                if verdict == "quarantine":
+                    guard_result = guardrails.check_guarded_path(
+                        str(row["abs_path"]),
+                        policy=policy,
+                        allow_missing=True,
+                    )
+                    if not guard_result.safe:
+                        raise ApiError(
+                            409,
+                            "blocked_by_guardrail",
+                            f"decision {decision_id}: {guard_result.reason}",
+                            extra={"decision_id": decision_id},
+                        )
+
+            rule_prefixes: list[tuple[int, str]] = []
+            if save_rule:
+                for decision_id in decision_ids:
+                    row = by_id[decision_id]
+                    if custom_prefix is not None:
+                        prefix = custom_prefix
+                    else:
+                        prefix = str(Path(str(row["abs_path"])).parent)
+                    if not prefix or len(prefix) > 1000 or "\x00" in prefix:
+                        raise ApiError(
+                            400, "invalid_body", "path_prefix is not usable"
+                        )
+                    rule_prefixes.append((decision_id, prefix))
+
+            now_iso = schema.utc_now_iso()
+            updates: list[tuple[Any, ...]] = []
+            for decision_id in decision_ids:
+                row = by_id[decision_id]
+                reason_text = operator_reason or (
+                    f"operator changed {row['verdict']} to {verdict}"
+                )
+                reason = guardrails.redact_text(
+                    f"operator: {reason_text}"
+                )[:MAX_REASON_CHARS]
+                confidence = 1.0 if verdict in ("keep", "quarantine") else 0.0
+                effective_category = (
+                    category if category is not None else row["category"]
+                )
+                source_generation, source_identity = (
+                    content_identity.decision_binding(row)
+                )
+                updates.append(
+                    (
+                        verdict,
+                        confidence,
+                        effective_category,
+                        reason,
+                        source_generation,
+                        source_identity,
+                        now_iso,
+                        decision_id,
+                    )
+                )
+
+            with connection:
+                connection.executemany(
+                    "UPDATE triage_decisions SET verdict = ?, confidence = ?, "
+                    "category = ?, reason = ?, decision_source = 'operator', "
+                    "target_type = COALESCE(target_type, 'file'), "
+                    "status = 'pending', source_content_generation = ?, "
+                    "source_content_identity = ?, updated_at = ? "
+                    "WHERE decision_id = ?",
+                    updates,
+                )
+
+            rules: list[dict[str, Any]] = []
+            if save_rule and rules_path is not None:
+                for decision_id, prefix in rule_prefixes:
+                    rules.append(
+                        _record_operator_rule(
+                            rules_path,
+                            prefix=prefix,
+                            verdict=verdict,
+                            decision_id=decision_id,
+                        )
+                    )
+            return {
+                "count": len(decision_ids),
+                "decisions": [
+                    _load_decision_item(connection, decision_id)
+                    for decision_id in decision_ids
+                ],
+                "rule_saved": bool(rules),
+                "rules": rules,
+            }
+    except schema.WriterLockBusy as error:
+        raise ApiError(409, "busy", str(error)) from error
+
+
 # --------------------------------------------------------------------------- #
 # Quarantine inspection / rollback
 # --------------------------------------------------------------------------- #
@@ -1006,6 +1339,49 @@ class TriageRequestHandler(BaseHTTPRequestHandler):
             with open_database(self.server.db_path) as connection:
                 self._send_json(200, query_queue(connection, query))
             return
+        if path == "/api/preview":
+            min_confidence = _parse_float(
+                _first(query, "min_confidence"), "min_confidence"
+            )
+            if min_confidence is None:
+                min_confidence = executor.DEFAULT_MIN_CONFIDENCE
+            try:
+                min_confidence = guardrails.validate_quarantine_min_confidence(
+                    min_confidence, label="min_confidence"
+                )
+            except ValueError as error:
+                raise ApiError(400, "invalid_filter", str(error)) from error
+            limit_text = _first(query, "limit")
+            limit = (
+                _parse_int(
+                    limit_text,
+                    "limit",
+                    default=0,
+                    minimum=0,
+                    maximum=1_000_000,
+                )
+                if limit_text not in (None, "")
+                else None
+            )
+            group_by = (_first(query, "group_by") or "all").strip()
+            if group_by != "all" and group_by not in preview.GROUP_DIMENSIONS:
+                raise ApiError(400, "invalid_filter", "group_by is not recognized")
+            connection = schema.connect_readonly_database(self.server.db_path)
+            try:
+                try:
+                    payload_preview = preview.build_cleanup_preview(
+                        connection,
+                        min_confidence=min_confidence,
+                        policy=self.server.policy,
+                        limit=limit,
+                        group_by=group_by,
+                    )
+                except ValueError as error:
+                    raise ApiError(400, "invalid_filter", str(error)) from error
+            finally:
+                connection.close()
+            self._send_json(200, payload_preview)
+            return
         if path == "/api/quarantine/batches":
             with open_database(self.server.db_path) as connection:
                 self._send_json(200, list_quarantine_batches(connection))
@@ -1019,6 +1395,17 @@ class TriageRequestHandler(BaseHTTPRequestHandler):
         raise ApiError(404, "not_found", "unknown endpoint")
 
     def _route_post(self, path: str, payload: Mapping[str, Any]) -> None:
+        if path == BULK_OVERRIDE_PATH:
+            with open_database(self.server.db_path) as connection:
+                response = bulk_override_decisions(
+                    connection,
+                    payload,
+                    rules_path=self.server.rules_path,
+                    policy=self.server.policy,
+                )
+            self._send_json(200, response)
+            return
+
         match = _DECISION_OVERRIDE_RE.fullmatch(path)
         if match:
             with open_database(self.server.db_path) as connection:

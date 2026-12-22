@@ -25,8 +25,9 @@ import logging
 import os
 import sqlite3
 import stat
+import time
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +44,12 @@ VolumeResolver = Callable[[str], "VolumeIdentity"]
 
 _INTERNAL_DIRECTORY_NAMES = frozenset({"_quarantine", ".runtime"})
 _DATABASE_ARTIFACT_SUFFIXES = ("", "-wal", "-shm", "-journal")
+DEFAULT_CHECKPOINT_BATCH_SIZE = 500
+_MISSING_BATCH_SIZE = 500
+
+
+class ScanResumeError(ValueError):
+    """Raised when a resumable scan checkpoint no longer matches mounted drives."""
 
 
 def _is_memory_database(path: str) -> bool:
@@ -77,6 +84,7 @@ class ScanSettings:
     count_hardlinks_once: bool = True
     database_path: str | None = None
     policy: guardrails.GuardrailPolicy | None = None
+    checkpoint_batch_size: int = DEFAULT_CHECKPOINT_BATCH_SIZE
 
 
 def settings_from_config(config: dict[str, Any]) -> ScanSettings:
@@ -89,6 +97,15 @@ def settings_from_config(config: dict[str, Any]) -> ScanSettings:
         for letter in scan.get("exclude_drive_letters", [])
         if str(letter).strip()
     )
+    batch_size = scan.get("checkpoint_batch_size", DEFAULT_CHECKPOINT_BATCH_SIZE)
+    if (
+        isinstance(batch_size, bool)
+        or not isinstance(batch_size, int)
+        or batch_size < 1
+    ):
+        raise guardrails.ConfigError(
+            "scan.checkpoint_batch_size must be a positive integer"
+        )
     database = artifacts.get("database")
     return ScanSettings(
         roots=tuple(str(root) for root in scan.get("roots", [])),
@@ -97,6 +114,7 @@ def settings_from_config(config: dict[str, Any]) -> ScanSettings:
         count_hardlinks_once=scan.get("count_hardlinks_once", True) is not False,
         database_path=str(database) if database else None,
         policy=guardrails.policy_from_config(config),
+        checkpoint_batch_size=batch_size,
     )
 
 
@@ -224,6 +242,13 @@ def _inode_id(stat_result: os.stat_result) -> str | None:
     return f"{int(device)}:{int(inode)}"
 
 
+def _normalized_serial(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text.casefold() if text else None
+
+
 # --------------------------------------------------------------------------- #
 # Scan statistics
 # --------------------------------------------------------------------------- #
@@ -269,9 +294,85 @@ class ScanStats:
         }
 
 
+@dataclass(frozen=True)
+class ScanProgress:
+    """Throttle-friendly progress snapshot emitted after committed checkpoints."""
+
+    run_id: int
+    status: str
+    phase: str
+    resumed: bool
+    files_scanned: int
+    bytes_scanned: int
+    inserted: int
+    updated: int
+    unchanged: int
+    missing_marked: int
+    skipped_protected: int
+    skipped_reparse: int
+    skipped_roots: int
+    hardlink_paths: int
+    hardlink_bytes: int
+    errors: int
+    roots_total: int
+    roots_processed: int
+    directories_processed: int
+    pending_directories: int
+    elapsed_seconds: float
+    eta_seconds: float | None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "run_id": self.run_id,
+            "status": self.status,
+            "phase": self.phase,
+            "resumed": self.resumed,
+            "files_scanned": self.files_scanned,
+            "bytes_scanned": self.bytes_scanned,
+            "inserted": self.inserted,
+            "updated": self.updated,
+            "unchanged": self.unchanged,
+            "missing_marked": self.missing_marked,
+            "skipped_protected": self.skipped_protected,
+            "skipped_reparse": self.skipped_reparse,
+            "skipped_roots": self.skipped_roots,
+            "hardlink_paths": self.hardlink_paths,
+            "hardlink_bytes": self.hardlink_bytes,
+            "errors": self.errors,
+            "roots_total": self.roots_total,
+            "roots_processed": self.roots_processed,
+            "directories_processed": self.directories_processed,
+            "pending_directories": self.pending_directories,
+            "elapsed_seconds": self.elapsed_seconds,
+            "eta_seconds": self.eta_seconds,
+        }
+
+
+ProgressCallback = Callable[[ScanProgress], None]
+
+
 # --------------------------------------------------------------------------- #
 # Scanner
 # --------------------------------------------------------------------------- #
+
+
+@dataclass
+class _RunState:
+    run_id: int
+    roots: tuple[str, ...]
+    root_entries: tuple[dict[str, Any], ...]
+    volumes: dict[str, VolumeIdentity]
+    stats: ScanStats
+    next_root_index: int = 0
+    scanned_roots: list[str] = field(default_factory=list)
+    active_root_index: int | None = None
+    active_dir: str | None = None
+    active_cursor: str | None = None
+    phase: str = "scanning"
+    status: str = "running"
+    pending_directories: int = 0
+    directories_processed: int = 0
+    reconcile_last_file_id: int = 0
 
 
 @dataclass
@@ -326,6 +427,7 @@ class InventoryScanner:
         count_hardlinks_once: bool | None = None,
         volume_resolver: VolumeResolver | None = None,
         policy: guardrails.GuardrailPolicy | None = None,
+        checkpoint_batch_size: int | None = None,
     ) -> None:
         self.connection = connection
         self.settings = settings or ScanSettings()
@@ -346,6 +448,14 @@ class InventoryScanner:
             if count_hardlinks_once is None
             else bool(count_hardlinks_once)
         )
+        batch_size = (
+            self.settings.checkpoint_batch_size
+            if checkpoint_batch_size is None
+            else checkpoint_batch_size
+        )
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+            raise ValueError("checkpoint_batch_size must be a positive integer")
+        self.checkpoint_batch_size = int(batch_size)
         self.volume_resolver: VolumeResolver = volume_resolver or resolve_volume
         self._database_artifacts = self._resolve_database_artifacts()
 
@@ -381,47 +491,60 @@ class InventoryScanner:
 
     # -- public API -------------------------------------------------------- #
 
-    def scan(self, roots: Iterable[str | os.PathLike[str]]) -> ScanStats:
+    def scan(
+        self,
+        roots: Iterable[str | os.PathLike[str]],
+        *,
+        resume: bool = True,
+        resume_run_id: int | None = None,
+        progress_callback: ProgressCallback | None = None,
+    ) -> ScanStats:
         """Inventory ``roots`` and return aggregate counters.
 
-        All database writes for files happen in one transaction.  A failed scan is
-        recorded with ``status = 'failed'`` before the exception is re-raised.
+        Traversal is checkpointed to SQLite in bounded batches.  By default an
+        interrupted or failed run with matching roots resumes from its last
+        committed checkpoint; pass ``resume=False`` to abandon it and start a new
+        run, or ``resume_run_id`` to select a specific checkpoint.  Missing-file
+        reconciliation runs only after a complete traversal pass.
         """
 
         root_list = _dedupe_roots(os.fspath(root) for root in roots)
         if not root_list:
             raise ValueError("at least one scan root is required")
+        if resume_run_id is not None and not resume:
+            raise ValueError("cannot combine resume=False with resume_run_id")
 
-        stats = ScanStats(roots=root_list)
-        volumes = {root: self.volume_resolver(root) for root in root_list}
-        stats.run_id = self._start_run(root_list, volumes)
-        seen_paths: set[str] = set()
-        seen_inodes: dict[str, str] = {}
+        resumed = False
+        state: _RunState | None = None
+        if resume_run_id is not None:
+            state = self._load_resume_state(resume_run_id, root_list)
+            resumed = True
+        elif resume:
+            state = self._find_resumable_state(root_list)
+            if state is not None:
+                resumed = True
+        if state is None:
+            self._supersede_incomplete(root_list)
+            state = self._start_run(root_list)
 
+        started = time.monotonic()
+        self._emit_progress(state, progress_callback, started, resumed)
         try:
-            with self.connection:
-                scanned_roots: list[str] = []
-                for root in root_list:
-                    if self._scan_root(
-                        root, volumes[root], stats, seen_paths, seen_inodes
-                    ):
-                        scanned_roots.append(root)
-                if stats.errors == 0 and scanned_roots:
-                    self._mark_missing(tuple(scanned_roots), seen_paths, stats)
-                elif stats.errors:
-                    logger.warning(
-                        "skipping missing-file reconciliation: %d filesystem error(s)",
-                        stats.errors,
-                    )
+            if state.phase == "scanning":
+                self._traverse(state, progress_callback, started, resumed)
+            if state.phase == "reconciling":
+                self._reconcile_missing(state, progress_callback, started, resumed)
+            self._finalize_run(state, progress_callback, started, resumed)
         except BaseException:
             self.connection.rollback()
-            stats.status = "failed"
-            self._finish_run(stats)
-            logger.exception("scan run %s failed", stats.run_id)
+            state.status = "failed"
+            state.stats.status = "failed"
+            self._mark_run_failed(state.run_id)
+            logger.exception("scan run %s failed", state.run_id)
             raise
 
+        stats = state.stats
         stats.status = "completed"
-        self._finish_run(stats)
         logger.info(
             "scan run %s complete: files=%d bytes=%d inserted=%d updated=%d "
             "unchanged=%d missing=%d skipped=%d errors=%d",
@@ -437,44 +560,425 @@ class InventoryScanner:
         )
         return stats
 
-    # -- scan-run bookkeeping --------------------------------------------- #
+    # -- scan-run checkpoint bookkeeping ---------------------------------- #
 
-    def _start_run(
-        self, roots: tuple[str, ...], volumes: dict[str, VolumeIdentity]
-    ) -> int:
-        roots_payload = [
-            {
-                "path": root,
-                "volume_root": volumes[root].root,
-                "drive_serial": volumes[root].serial,
-                "drive_label": volumes[root].label,
-            }
-            for root in roots
-        ]
+    @staticmethod
+    def _root_entry(root: str, volume: VolumeIdentity) -> dict[str, Any]:
+        return {
+            "path": root,
+            "volume_root": volume.root,
+            "drive_serial": volume.serial,
+            "drive_label": volume.label,
+        }
+
+    @staticmethod
+    def _normalized_root_paths(roots: Iterable[str]) -> tuple[str, ...]:
+        return tuple(
+            os.path.normcase(os.path.abspath(os.fspath(root))) for root in roots
+        )
+
+    @classmethod
+    def _entries_match_roots(
+        cls, root_entries: list[dict[str, Any]], root_list: tuple[str, ...]
+    ) -> bool:
+        try:
+            persisted = cls._normalized_root_paths(
+                str(entry["path"]) for entry in root_entries
+            )
+        except (KeyError, TypeError, ValueError):
+            return False
+        return persisted == cls._normalized_root_paths(root_list)
+
+    def _start_run(self, root_list: tuple[str, ...]) -> _RunState:
+        volumes = {root: self.volume_resolver(root) for root in root_list}
+        root_entries = tuple(
+            self._root_entry(root, volumes[root]) for root in root_list
+        )
+        now = utc_now_iso()
         with self.connection:
             cursor = self.connection.execute(
                 "INSERT INTO scan_runs (started_at, roots_json, status) "
                 "VALUES (?, ?, 'running')",
-                (utc_now_iso(), json.dumps(roots_payload, sort_keys=True)),
+                (now, json.dumps(list(root_entries), sort_keys=True)),
             )
-        run_id = cursor.lastrowid
-        if run_id is None:
-            raise RuntimeError("SQLite did not return a scan run id")
-        return int(run_id)
+            run_id = cursor.lastrowid
+            if run_id is None:
+                raise RuntimeError("SQLite did not return a scan run id")
+            run_id = int(run_id)
+            self.connection.execute(
+                "INSERT INTO scan_checkpoints "
+                "(run_id, status, phase, created_at, updated_at) "
+                "VALUES (?, 'running', 'scanning', ?, ?)",
+                (run_id, now, now),
+            )
+        stats = ScanStats(run_id=run_id, roots=root_list, status="running")
+        return _RunState(
+            run_id=run_id,
+            roots=root_list,
+            root_entries=root_entries,
+            volumes=volumes,
+            stats=stats,
+        )
 
-    def _finish_run(self, stats: ScanStats) -> None:
+    def _validated_resume_volumes(
+        self,
+        roots: tuple[str, ...],
+        root_entries: tuple[dict[str, Any], ...],
+    ) -> dict[str, VolumeIdentity]:
+        """Re-resolve every mounted drive before trusting checkpoint metadata.
+
+        A stored volume serial is only an identity claim from the interrupted
+        run.  If an external drive was swapped under the same letter while the
+        scan was stopped, resuming with the stored serial would mix two physical
+        volumes in one inventory and corrupt missing-file reconciliation.
+        """
+
+        volumes: dict[str, VolumeIdentity] = {}
+        for root, entry in zip(roots, root_entries):
+            current = self.volume_resolver(root)
+            stored_serial = _normalized_serial(entry.get("drive_serial"))
+            current_serial = _normalized_serial(current.serial)
+            if stored_serial is None or current_serial is None:
+                raise ScanResumeError(
+                    "cannot resume scan run: mounted volume serial is unavailable "
+                    f"for root {guardrails.redact_text(root)!r}; start a fresh scan "
+                    "with resume=False after verifying the drive"
+                )
+            if stored_serial != current_serial:
+                raise ScanResumeError(
+                    "cannot resume scan run: mounted volume identity changed for "
+                    f"root {guardrails.redact_text(root)!r}; start a fresh scan "
+                    "with resume=False after verifying the drive"
+                )
+            volumes[root] = current
+        return volumes
+
+    def _state_from_rows(
+        self,
+        run_row: sqlite3.Row,
+        checkpoint_row: sqlite3.Row,
+        *,
+        volumes: dict[str, VolumeIdentity],
+    ) -> _RunState:
+        root_entries_value = json.loads(run_row["roots_json"] or "[]")
+        if not isinstance(root_entries_value, list):
+            raise ValueError("scan run roots metadata is invalid")
+        root_entries = tuple(
+            entry for entry in root_entries_value if isinstance(entry, dict)
+        )
+        roots = tuple(str(entry["path"]) for entry in root_entries)
+        try:
+            scanned_roots_value = json.loads(
+                checkpoint_row["scanned_roots_json"] or "[]"
+            )
+        except json.JSONDecodeError:
+            scanned_roots_value = []
+        scanned_roots = [
+            str(root) for root in scanned_roots_value if isinstance(root, str)
+        ] if isinstance(scanned_roots_value, list) else []
+        active_root = checkpoint_row["active_root_index"]
+        stats = ScanStats(
+            run_id=int(run_row["run_id"]),
+            roots=roots,
+            status="running",
+            files_scanned=int(checkpoint_row["files_scanned"] or 0),
+            bytes_scanned=int(checkpoint_row["bytes_scanned"] or 0),
+            inserted=int(checkpoint_row["inserted"] or 0),
+            updated=int(checkpoint_row["updated"] or 0),
+            unchanged=int(checkpoint_row["unchanged"] or 0),
+            missing_marked=int(checkpoint_row["missing_marked"] or 0),
+            skipped_protected=int(checkpoint_row["skipped_protected"] or 0),
+            skipped_reparse=int(checkpoint_row["skipped_reparse"] or 0),
+            skipped_roots=int(checkpoint_row["skipped_roots"] or 0),
+            hardlink_paths=int(checkpoint_row["hardlink_paths"] or 0),
+            hardlink_bytes=int(checkpoint_row["hardlink_bytes"] or 0),
+            errors=int(checkpoint_row["errors"] or 0),
+        )
+        return _RunState(
+            run_id=int(run_row["run_id"]),
+            roots=roots,
+            root_entries=root_entries,
+            volumes=volumes,
+            stats=stats,
+            next_root_index=int(checkpoint_row["next_root_index"] or 0),
+            scanned_roots=scanned_roots,
+            active_root_index=int(active_root) if active_root is not None else None,
+            active_dir=checkpoint_row["active_dir"],
+            active_cursor=checkpoint_row["active_cursor"],
+            phase=str(checkpoint_row["phase"] or "scanning"),
+            status="running",
+            pending_directories=int(checkpoint_row["pending_directories"] or 0),
+            directories_processed=int(checkpoint_row["directories_processed"] or 0),
+            reconcile_last_file_id=int(checkpoint_row["reconcile_last_file_id"] or 0),
+        )
+
+    def _load_resume_state(
+        self, run_id: int, root_list: tuple[str, ...]
+    ) -> _RunState:
+        run_row = self.connection.execute(
+            "SELECT * FROM scan_runs WHERE run_id = ?", (int(run_id),)
+        ).fetchone()
+        checkpoint = self.connection.execute(
+            "SELECT * FROM scan_checkpoints WHERE run_id = ?", (int(run_id),)
+        ).fetchone()
+        if run_row is None or checkpoint is None:
+            raise ValueError(f"scan run {run_id} has no resumable checkpoint")
+        if (
+            checkpoint["status"] in ("completed", "aborted")
+            or checkpoint["phase"] == "completed"
+        ):
+            raise ValueError(f"scan run {run_id} is not resumable")
+        try:
+            entries = json.loads(run_row["roots_json"] or "[]")
+        except json.JSONDecodeError as error:
+            raise ValueError(f"scan run {run_id} has invalid roots metadata") from error
+        if not isinstance(entries, list) or not self._entries_match_roots(
+            [entry for entry in entries if isinstance(entry, dict)], root_list
+        ):
+            raise ValueError(
+                f"scan run {run_id} roots do not match the requested roots"
+            )
+        root_entries = tuple(
+            entry for entry in entries if isinstance(entry, dict)
+        )
+        roots = tuple(str(entry["path"]) for entry in root_entries)
+        volumes = self._validated_resume_volumes(roots, root_entries)
+        state = self._state_from_rows(run_row, checkpoint, volumes=volumes)
+        now = utc_now_iso()
         with self.connection:
             self.connection.execute(
-                "UPDATE scan_runs SET finished_at = ?, files_scanned = ?, "
-                "bytes_scanned = ?, status = ? WHERE run_id = ?",
-                (
-                    utc_now_iso(),
-                    stats.files_scanned,
-                    stats.bytes_scanned,
-                    stats.status,
-                    stats.run_id,
-                ),
+                "UPDATE scan_checkpoints SET status = 'running', updated_at = ?, "
+                "finished_at = NULL WHERE run_id = ?",
+                (now, int(run_id)),
             )
+            self.connection.execute(
+                "UPDATE scan_runs SET status = 'running', finished_at = NULL "
+                "WHERE run_id = ?",
+                (int(run_id),),
+            )
+        return state
+
+    def _find_resumable_state(
+        self, root_list: tuple[str, ...]
+    ) -> _RunState | None:
+        rows = self.connection.execute(
+            "SELECT r.run_id, r.roots_json FROM scan_runs r "
+            "JOIN scan_checkpoints c ON c.run_id = r.run_id "
+            "WHERE c.status IN ('running', 'failed') AND c.phase <> 'completed' "
+            "ORDER BY r.run_id DESC"
+        ).fetchall()
+        for row in rows:
+            try:
+                entries = json.loads(row["roots_json"] or "[]")
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(entries, list):
+                continue
+            if self._entries_match_roots(
+                [entry for entry in entries if isinstance(entry, dict)], root_list
+            ):
+                return self._load_resume_state(int(row["run_id"]), root_list)
+        return None
+
+    def _supersede_incomplete(self, root_list: tuple[str, ...]) -> None:
+        rows = self.connection.execute(
+            "SELECT r.run_id, r.roots_json FROM scan_runs r "
+            "JOIN scan_checkpoints c ON c.run_id = r.run_id "
+            "WHERE c.status IN ('running', 'failed') AND c.phase <> 'completed'"
+        ).fetchall()
+        matched: list[int] = []
+        for row in rows:
+            try:
+                entries = json.loads(row["roots_json"] or "[]")
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(entries, list):
+                continue
+            if self._entries_match_roots(
+                [entry for entry in entries if isinstance(entry, dict)], root_list
+            ):
+                matched.append(int(row["run_id"]))
+        if not matched:
+            return
+        now = utc_now_iso()
+        with self.connection:
+            for run_id in matched:
+                self.connection.execute(
+                    "DELETE FROM scan_queue WHERE run_id = ?", (run_id,)
+                )
+                self.connection.execute(
+                    "DELETE FROM scan_seen_paths WHERE run_id = ?", (run_id,)
+                )
+                self.connection.execute(
+                    "DELETE FROM scan_seen_inodes WHERE run_id = ?", (run_id,)
+                )
+                self.connection.execute(
+                    "UPDATE scan_checkpoints SET status = 'aborted', "
+                    "active_root_index = NULL, active_dir = NULL, active_cursor = NULL, "
+                    "pending_directories = 0, updated_at = ?, finished_at = ? "
+                    "WHERE run_id = ?",
+                    (now, now, run_id),
+                )
+                self.connection.execute(
+                    "UPDATE scan_runs SET status = 'aborted', finished_at = ? "
+                    "WHERE run_id = ? AND status <> 'completed'",
+                    (now, run_id),
+                )
+
+    def _persist_state(
+        self, state: _RunState, *, finished_at: str | None = None
+    ) -> None:
+        stats = state.stats
+        assignments = (
+            "next_root_index = ?, scanned_roots_json = ?, active_root_index = ?, "
+            "active_dir = ?, active_cursor = ?, phase = ?, status = ?, "
+            "pending_directories = ?, directories_processed = ?, "
+            "reconcile_last_file_id = ?, files_scanned = ?, bytes_scanned = ?, "
+            "inserted = ?, updated = ?, unchanged = ?, missing_marked = ?, "
+            "skipped_protected = ?, skipped_reparse = ?, skipped_roots = ?, "
+            "hardlink_paths = ?, hardlink_bytes = ?, errors = ?, updated_at = ?"
+        )
+        params: list[Any] = [
+            state.next_root_index,
+            json.dumps(state.scanned_roots),
+            state.active_root_index,
+            state.active_dir,
+            state.active_cursor,
+            state.phase,
+            state.status,
+            state.pending_directories,
+            state.directories_processed,
+            state.reconcile_last_file_id,
+            stats.files_scanned,
+            stats.bytes_scanned,
+            stats.inserted,
+            stats.updated,
+            stats.unchanged,
+            stats.missing_marked,
+            stats.skipped_protected,
+            stats.skipped_reparse,
+            stats.skipped_roots,
+            stats.hardlink_paths,
+            stats.hardlink_bytes,
+            stats.errors,
+            utc_now_iso(),
+        ]
+        if finished_at is not None:
+            assignments += ", finished_at = ?"
+            params.append(finished_at)
+        params.append(state.run_id)
+        self.connection.execute(
+            f"UPDATE scan_checkpoints SET {assignments} WHERE run_id = ?",
+            tuple(params),
+        )
+        self.connection.execute(
+            "UPDATE scan_runs SET files_scanned = ?, bytes_scanned = ? "
+            "WHERE run_id = ?",
+            (stats.files_scanned, stats.bytes_scanned, state.run_id),
+        )
+
+    def _mark_run_failed(self, run_id: int) -> None:
+        now = utc_now_iso()
+        with self.connection:
+            self.connection.execute(
+                "UPDATE scan_checkpoints SET status = 'failed', updated_at = ?, "
+                "finished_at = ? WHERE run_id = ? AND status <> 'completed'",
+                (now, now, int(run_id)),
+            )
+            self.connection.execute(
+                "UPDATE scan_runs SET status = 'failed', finished_at = ?, "
+                "files_scanned = COALESCE((SELECT files_scanned FROM scan_checkpoints "
+                "WHERE run_id = ?), files_scanned), "
+                "bytes_scanned = COALESCE((SELECT bytes_scanned FROM scan_checkpoints "
+                "WHERE run_id = ?), bytes_scanned) "
+                "WHERE run_id = ? AND status <> 'completed'",
+                (now, int(run_id), int(run_id), int(run_id)),
+            )
+
+    def _emit_progress(
+        self,
+        state: _RunState,
+        callback: ProgressCallback | None,
+        started: float,
+        resumed: bool,
+    ) -> None:
+        if callback is None:
+            return
+        elapsed = max(0.0, time.monotonic() - started)
+        roots_remaining = max(0, len(state.roots) - state.next_root_index)
+        active_pending = 1 if state.active_dir is not None else 0
+        pending_total = state.pending_directories + active_pending + roots_remaining
+        if state.phase == "completed":
+            pending_total = 0
+        eta: float | None
+        if pending_total == 0:
+            eta = 0.0
+        elif state.directories_processed > 0 and elapsed > 0:
+            rate = state.directories_processed / elapsed
+            eta = pending_total / rate if rate > 0 else None
+        else:
+            eta = None
+        stats = state.stats
+        callback(
+            ScanProgress(
+                run_id=state.run_id,
+                status=state.status,
+                phase=state.phase,
+                resumed=resumed,
+                files_scanned=stats.files_scanned,
+                bytes_scanned=stats.bytes_scanned,
+                inserted=stats.inserted,
+                updated=stats.updated,
+                unchanged=stats.unchanged,
+                missing_marked=stats.missing_marked,
+                skipped_protected=stats.skipped_protected,
+                skipped_reparse=stats.skipped_reparse,
+                skipped_roots=stats.skipped_roots,
+                hardlink_paths=stats.hardlink_paths,
+                hardlink_bytes=stats.hardlink_bytes,
+                errors=stats.errors,
+                roots_total=len(state.roots),
+                roots_processed=min(state.next_root_index, len(state.roots)),
+                directories_processed=state.directories_processed,
+                pending_directories=pending_total,
+                elapsed_seconds=elapsed,
+                eta_seconds=eta,
+            )
+        )
+
+    def _finalize_run(
+        self,
+        state: _RunState,
+        progress_callback: ProgressCallback | None,
+        started: float,
+        resumed: bool,
+    ) -> None:
+        now = utc_now_iso()
+        stats = state.stats
+        with self.connection:
+            self.connection.execute(
+                "DELETE FROM scan_queue WHERE run_id = ?", (state.run_id,)
+            )
+            self.connection.execute(
+                "DELETE FROM scan_seen_paths WHERE run_id = ?", (state.run_id,)
+            )
+            self.connection.execute(
+                "DELETE FROM scan_seen_inodes WHERE run_id = ?", (state.run_id,)
+            )
+            state.active_root_index = None
+            state.active_dir = None
+            state.active_cursor = None
+            state.pending_directories = 0
+            state.phase = "completed"
+            state.status = "completed"
+            stats.status = "completed"
+            self.connection.execute(
+                "UPDATE scan_runs SET finished_at = ?, files_scanned = ?, "
+                "bytes_scanned = ?, status = 'completed' WHERE run_id = ?",
+                (now, stats.files_scanned, stats.bytes_scanned, state.run_id),
+            )
+            self._persist_state(state, finished_at=now)
+        self._emit_progress(state, progress_callback, started, resumed)
 
     # -- traversal --------------------------------------------------------- #
 
@@ -500,15 +1004,10 @@ class InventoryScanner:
             return "reparse"
         return "protected"
 
-    def _scan_root(
-        self,
-        root: str,
-        volume: VolumeIdentity,
-        stats: ScanStats,
-        seen_paths: set[str],
-        seen_inodes: dict[str, str],
+    def _root_is_scan_eligible(
+        self, root: str, volume: VolumeIdentity, stats: ScanStats
     ) -> bool:
-        """Walk one root; return True only when traversal was actually started."""
+        """Validate one root before its directory is queued for traversal."""
 
         letter = drive_letter(root)
         if letter and letter in self.exclude_drive_letters:
@@ -549,102 +1048,301 @@ class InventoryScanner:
                 guardrails.redact_text(str(root)),
             )
             return False
-
-        pending: list[str] = [os.path.abspath(root)]
-        while pending:
-            current = pending.pop()
-            current_result = self._check_guarded(current, anchor)
-            if (
-                not current_result.safe
-                or current_result.info is None
-                or not stat.S_ISDIR(current_result.info.st_mode)
-            ):
-                if self._skip_bucket(current_result.reason) == "reparse":
-                    stats.skipped_reparse += 1
-                else:
-                    stats.skipped_protected += 1
-                logger.debug(
-                    "skipping unsafe directory during scan: %s",
-                    guardrails.redact_text(str(current_result.reason)),
-                )
-                continue
-            try:
-                with os.scandir(current) as iterator:
-                    entries = sorted(iterator, key=lambda item: os.path.normcase(item.name))
-            except OSError:
-                stats.errors += 1
-                logger.warning(
-                    "cannot read directory: %s",
-                    guardrails.redact_text(str(current)),
-                )
-                continue
-
-            child_directories: list[str] = []
-            for entry in entries:
-                path = entry.path
-                if (
-                    entry.name.casefold() in _INTERNAL_DIRECTORY_NAMES
-                    or self._is_database_artifact(path)
-                ):
-                    logger.debug(
-                        "skipping internal scanner path %s",
-                        guardrails.redact_text(str(path)),
-                    )
-                    continue
-                result = self._check_guarded(path, anchor)
-                if not result.safe:
-                    if self._skip_bucket(result.reason) == "reparse":
-                        stats.skipped_reparse += 1
-                    else:
-                        stats.skipped_protected += 1
-                    logger.debug(
-                        "skipping guarded entry %s: %s",
-                        guardrails.redact_text(str(path)),
-                        guardrails.redact_text(str(result.reason)),
-                    )
-                    continue
-                if result.info is None:
-                    continue
-                if stat.S_ISDIR(result.info.st_mode):
-                    child_directories.append(path)
-                    continue
-                if not stat.S_ISREG(result.info.st_mode):
-                    continue
-
-                try:
-                    # ``DirEntry.stat`` on Windows reports ``st_nlink`` as 0, so use
-                    # ``os.stat`` for accurate hardlink counts and file ids.
-                    stat_result = os.stat(path, follow_symlinks=False)
-                except OSError:
-                    stats.errors += 1
-                    logger.warning(
-                        "cannot stat entry: %s",
-                        guardrails.redact_text(str(path)),
-                    )
-                    continue
-
-                self._record_file(
-                    path, stat_result, volume, stats, seen_paths, seen_inodes
-                )
-
-            pending.extend(reversed(child_directories))
         return True
+
+    def _enqueue_directory(
+        self, state: _RunState, root_index: int, path: str
+    ) -> None:
+        absolute = os.path.abspath(path)
+        cursor = self.connection.execute(
+            "INSERT OR IGNORE INTO scan_queue "
+            "(run_id, root_index, path_key, path, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                state.run_id,
+                int(root_index),
+                os.path.normcase(absolute),
+                absolute,
+                utc_now_iso(),
+            ),
+        )
+        if (cursor.rowcount or 0) > 0:
+            state.pending_directories += 1
+
+    def _advance_root(
+        self,
+        state: _RunState,
+        progress_callback: ProgressCallback | None,
+        started: float,
+        resumed: bool,
+    ) -> None:
+        index = state.next_root_index
+        root = state.roots[index]
+        volume = state.volumes[root]
+        with self.connection:
+            state.next_root_index = index + 1
+            if self._root_is_scan_eligible(root, volume, state.stats):
+                state.scanned_roots.append(root)
+                self._enqueue_directory(state, index, os.path.abspath(root))
+            self._persist_state(state)
+        self._emit_progress(state, progress_callback, started, resumed)
+
+    def _activate_next_directory(self, state: _RunState) -> bool:
+        row = self.connection.execute(
+            "SELECT queue_id, root_index, path FROM scan_queue "
+            "WHERE run_id = ? ORDER BY path_key, queue_id LIMIT 1",
+            (state.run_id,),
+        ).fetchone()
+        if row is None:
+            return False
+        with self.connection:
+            self.connection.execute(
+                "DELETE FROM scan_queue WHERE queue_id = ?",
+                (int(row["queue_id"]),),
+            )
+            state.active_root_index = int(row["root_index"])
+            state.active_dir = str(row["path"])
+            state.active_cursor = None
+            state.pending_directories = max(0, state.pending_directories - 1)
+            self._persist_state(state)
+        return True
+
+    @staticmethod
+    def _clear_active(state: _RunState) -> None:
+        state.active_root_index = None
+        state.active_dir = None
+        state.active_cursor = None
+        state.directories_processed += 1
+
+    def _traverse(
+        self,
+        state: _RunState,
+        progress_callback: ProgressCallback | None,
+        started: float,
+        resumed: bool,
+    ) -> None:
+        while True:
+            if state.active_dir is not None:
+                self._process_active_directory(
+                    state, progress_callback, started, resumed
+                )
+                continue
+            if self._activate_next_directory(state):
+                continue
+            if state.next_root_index < len(state.roots):
+                self._advance_root(state, progress_callback, started, resumed)
+                continue
+            break
+        with self.connection:
+            state.phase = "reconciling"
+            self._persist_state(state)
+        self._emit_progress(state, progress_callback, started, resumed)
+
+    def _process_active_directory(
+        self,
+        state: _RunState,
+        progress_callback: ProgressCallback | None,
+        started: float,
+        resumed: bool,
+    ) -> None:
+        directory = state.active_dir
+        if directory is None:
+            return
+        if (
+            state.active_root_index is None
+            or state.active_root_index >= len(state.roots)
+        ):
+            with self.connection:
+                self._clear_active(state)
+                self._persist_state(state)
+            self._emit_progress(state, progress_callback, started, resumed)
+            return
+
+        root_index = state.active_root_index
+        root = state.roots[root_index]
+        volume = state.volumes[root]
+        anchor = volume.root or _drive_root(root)
+        stats = state.stats
+        current_result = self._check_guarded(directory, anchor)
+        if (
+            not current_result.safe
+            or current_result.info is None
+            or not stat.S_ISDIR(current_result.info.st_mode)
+        ):
+            if self._skip_bucket(current_result.reason) == "reparse":
+                stats.skipped_reparse += 1
+            else:
+                stats.skipped_protected += 1
+            logger.debug(
+                "skipping unsafe directory during scan: %s",
+                guardrails.redact_text(str(current_result.reason)),
+            )
+            with self.connection:
+                self._clear_active(state)
+                self._persist_state(state)
+            self._emit_progress(state, progress_callback, started, resumed)
+            return
+
+        # Stream directory entries in checkpoint-sized chunks.  Sorting all of
+        # os.scandir would materialize an arbitrarily large directory in memory;
+        # scan_seen_paths is the durable resume frontier, so reloading a directory
+        # simply skips entries whose committed chunk was already processed.
+        try:
+            with os.scandir(directory) as iterator:
+                chunk: list[os.DirEntry[str]] = []
+                for entry in iterator:
+                    path_key = os.path.normcase(os.path.abspath(entry.path))
+                    already_seen = self.connection.execute(
+                        "SELECT 1 FROM scan_seen_paths "
+                        "WHERE run_id = ? AND path_key = ? LIMIT 1",
+                        (state.run_id, path_key),
+                    ).fetchone()
+                    if already_seen is not None:
+                        continue
+                    chunk.append(entry)
+                    if len(chunk) >= self.checkpoint_batch_size:
+                        self._process_directory_chunk(
+                            state,
+                            chunk,
+                            anchor,
+                            root_index,
+                            volume,
+                            progress_callback,
+                            started,
+                            resumed,
+                        )
+                        chunk = []
+                if chunk:
+                    self._process_directory_chunk(
+                        state,
+                        chunk,
+                        anchor,
+                        root_index,
+                        volume,
+                        progress_callback,
+                        started,
+                        resumed,
+                    )
+        except OSError:
+            stats.errors += 1
+            logger.warning(
+                "cannot read directory: %s",
+                guardrails.redact_text(str(directory)),
+            )
+            with self.connection:
+                self._clear_active(state)
+                self._persist_state(state)
+            self._emit_progress(state, progress_callback, started, resumed)
+            return
+
+        with self.connection:
+            self._clear_active(state)
+            self._persist_state(state)
+        self._emit_progress(state, progress_callback, started, resumed)
+
+    def _process_directory_chunk(
+        self,
+        state: _RunState,
+        chunk: list[os.DirEntry[str]],
+        anchor: str,
+        root_index: int,
+        volume: VolumeIdentity,
+        progress_callback: ProgressCallback | None,
+        started: float,
+        resumed: bool,
+    ) -> None:
+        with self.connection:
+            for entry in chunk:
+                path = os.path.abspath(entry.path)
+                path_key = os.path.normcase(path)
+                cursor = self.connection.execute(
+                    "INSERT OR IGNORE INTO scan_seen_paths "
+                    "(run_id, path_key, abs_path) VALUES (?, ?, ?)",
+                    (state.run_id, path_key, path),
+                )
+                if (cursor.rowcount or 0) == 0:
+                    continue
+                self._process_entry(state, entry, anchor, root_index, volume)
+            state.active_cursor = chunk[-1].name
+            self._persist_state(state)
+        self._emit_progress(state, progress_callback, started, resumed)
+
+    def _process_entry(
+        self,
+        state: _RunState,
+        entry: os.DirEntry[str],
+        anchor: str,
+        root_index: int,
+        volume: VolumeIdentity,
+    ) -> None:
+        stats = state.stats
+        path = entry.path
+        if (
+            entry.name.casefold() in _INTERNAL_DIRECTORY_NAMES
+            or self._is_database_artifact(path)
+        ):
+            logger.debug(
+                "skipping internal scanner path %s",
+                guardrails.redact_text(str(path)),
+            )
+            return
+        result = self._check_guarded(path, anchor)
+        if not result.safe:
+            if self._skip_bucket(result.reason) == "reparse":
+                stats.skipped_reparse += 1
+            else:
+                stats.skipped_protected += 1
+            logger.debug(
+                "skipping guarded entry %s: %s",
+                guardrails.redact_text(str(path)),
+                guardrails.redact_text(str(result.reason)),
+            )
+            return
+        if result.info is None:
+            return
+        if stat.S_ISDIR(result.info.st_mode):
+            self._enqueue_directory(state, root_index, path)
+            return
+        if not stat.S_ISREG(result.info.st_mode):
+            return
+
+        try:
+            # ``DirEntry.stat`` on Windows reports ``st_nlink`` as 0, so use
+            # ``os.stat`` for accurate hardlink counts and file ids.
+            stat_result = os.stat(path, follow_symlinks=False)
+        except OSError:
+            stats.errors += 1
+            logger.warning(
+                "cannot stat entry: %s",
+                guardrails.redact_text(str(path)),
+            )
+            return
+
+        self._record_file(path, stat_result, volume, state)
 
     def _record_file(
         self,
         path: str,
         stat_result: os.stat_result,
         volume: VolumeIdentity,
-        stats: ScanStats,
-        seen_paths: set[str],
-        seen_inodes: dict[str, str],
+        state: _RunState,
     ) -> None:
+        stats = state.stats
+        run_id = state.run_id
         size_bytes = int(stat_result.st_size)
         inode_id = _inode_id(stat_result)
         filename = os.path.basename(path)
 
         stats.files_scanned += 1
-        if inode_id is not None and inode_id in seen_inodes:
+        hardlink_seen = False
+        if inode_id is not None:
+            cursor = self.connection.execute(
+                "INSERT OR IGNORE INTO scan_seen_inodes "
+                "(run_id, inode_id, first_path) VALUES (?, ?, ?)",
+                (run_id, inode_id, os.path.abspath(path)),
+            )
+            hardlink_seen = (cursor.rowcount or 0) == 0
+        if hardlink_seen:
             stats.hardlink_paths += 1
             if self.count_hardlinks_once:
                 stats.hardlink_bytes += size_bytes
@@ -652,8 +1350,6 @@ class InventoryScanner:
                 stats.bytes_scanned += size_bytes
         else:
             stats.bytes_scanned += size_bytes
-            if inode_id is not None:
-                seen_inodes[inode_id] = path
 
         record = _FileRecord(
             drive_serial=volume.serial,
@@ -669,17 +1365,21 @@ class InventoryScanner:
             inode_id=inode_id,
             nlink=max(1, int(getattr(stat_result, "st_nlink", 1) or 1)),
         )
-        seen_paths.add(record.abs_path)
+        self.connection.execute(
+            "INSERT OR IGNORE INTO scan_seen_paths "
+            "(run_id, path_key, abs_path) VALUES (?, ?, ?)",
+            (run_id, os.path.normcase(record.abs_path), record.abs_path),
+        )
 
         existing = self._find_existing(record)
         try:
             if existing is None:
-                self._insert_file(record, stats.run_id)
+                self._insert_file(record, run_id)
                 stats.inserted += 1
             elif self._matches(existing, record):
                 stats.unchanged += 1
             else:
-                self._update_file(existing, record, stats.run_id)
+                self._update_file(existing, record, run_id)
                 stats.updated += 1
         except sqlite3.IntegrityError:
             stats.errors += 1
@@ -797,43 +1497,73 @@ class InventoryScanner:
             now_iso=utc_now_iso(),
         )
 
-    def _mark_missing(
-        self, roots: tuple[str, ...], seen_paths: set[str], stats: ScanStats
+    def _reconcile_missing(
+        self,
+        state: _RunState,
+        progress_callback: ProgressCallback | None,
+        started: float,
+        resumed: bool,
     ) -> None:
-        root_norms = [os.path.normcase(os.path.abspath(root)) for root in roots]
-        seen_norms = {os.path.normcase(path) for path in seen_paths}
-        rows = self.connection.execute(
-            "SELECT file_id, abs_path, content_generation "
-            "FROM files WHERE status = 'active'"
-        ).fetchall()
-        missing = [
-            (
-                int(row["file_id"]),
-                max(1, int(row["content_generation"] or 0) + 1),
+        stats = state.stats
+        if stats.errors:
+            logger.warning(
+                "skipping missing-file reconciliation: %d filesystem error(s)",
+                stats.errors,
             )
-            for row in rows
-            if os.path.normcase(row["abs_path"]) not in seen_norms
-            and any(
-                _is_within(os.path.normcase(row["abs_path"]), root_norm)
-                for root_norm in root_norms
-            )
+            return
+        if not state.scanned_roots:
+            return
+        root_norms = [
+            os.path.normcase(os.path.abspath(root)) for root in state.scanned_roots
         ]
-        if missing:
-            self.connection.executemany(
-                "UPDATE files SET status = 'missing', "
-                "content_generation = COALESCE(content_generation, 0) + 1 "
-                "WHERE file_id = ?",
-                [(file_id,) for file_id, _generation in missing],
-            )
+        last_id = max(0, int(state.reconcile_last_file_id or 0))
+        while True:
+            rows = self.connection.execute(
+                "SELECT file_id, abs_path, content_generation FROM files "
+                "WHERE status = 'active' AND file_id > ? "
+                "ORDER BY file_id LIMIT ?",
+                (last_id, _MISSING_BATCH_SIZE),
+            ).fetchall()
+            if not rows:
+                break
             now_iso = utc_now_iso()
-            for file_id, generation in missing:
-                content_identity.invalidate_stale_decisions(
-                    self.connection,
-                    file_id,
-                    generation,
-                    now_iso=now_iso,
-                )
-        stats.missing_marked = len(missing)
+            missing: list[tuple[int, int]] = []
+            for row in rows:
+                file_id = int(row["file_id"])
+                last_id = file_id
+                abs_norm = os.path.normcase(str(row["abs_path"]))
+                if not any(
+                    _is_within(abs_norm, root_norm) for root_norm in root_norms
+                ):
+                    continue
+                seen = self.connection.execute(
+                    "SELECT 1 FROM scan_seen_paths "
+                    "WHERE run_id = ? AND path_key = ? LIMIT 1",
+                    (state.run_id, abs_norm),
+                ).fetchone()
+                if seen is not None:
+                    continue
+                generation = max(1, int(row["content_generation"] or 0) + 1)
+                missing.append((file_id, generation))
+            with self.connection:
+                if missing:
+                    self.connection.executemany(
+                        "UPDATE files SET status = 'missing', "
+                        "content_generation = COALESCE(content_generation, 0) + 1 "
+                        "WHERE file_id = ?",
+                        [(file_id,) for file_id, _generation in missing],
+                    )
+                    for file_id, generation in missing:
+                        content_identity.invalidate_stale_decisions(
+                            self.connection,
+                            file_id,
+                            generation,
+                            now_iso=now_iso,
+                        )
+                    stats.missing_marked += len(missing)
+                state.reconcile_last_file_id = last_id
+                self._persist_state(state)
+            self._emit_progress(state, progress_callback, started, resumed)
 
 
 # --------------------------------------------------------------------------- #
@@ -847,6 +1577,9 @@ def scan_configured(
     roots: Iterable[str | os.PathLike[str]] | None = None,
     database_path: str | os.PathLike[str] | None = None,
     volume_resolver: VolumeResolver | None = None,
+    resume: bool = True,
+    resume_run_id: int | None = None,
+    progress_callback: ProgressCallback | None = None,
 ) -> ScanStats:
     """Run a scan using ``triage.config.json`` (or explicit arguments).
 
@@ -872,6 +1605,11 @@ def scan_configured(
         scanner = InventoryScanner(
             connection, settings=settings, volume_resolver=volume_resolver
         )
-        return scanner.scan(selected)
+        return scanner.scan(
+            selected,
+            resume=resume,
+            resume_run_id=resume_run_id,
+            progress_callback=progress_callback,
+        )
     finally:
         connection.close()

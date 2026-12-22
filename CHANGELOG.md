@@ -2,6 +2,39 @@
 
 All notable changes to this project are documented here.
 
+## [Unreleased]
+
+### Added
+
+- Bounded-memory resumable scan checkpointing: directory entries stream from `os.scandir`
+  in checkpoint-sized chunks, `scan_seen_paths` tracks the durable frontier, resume
+  revalidates every mounted volume serial before mutating checkpoint state, and `scan`
+  reports throttled progress/ETA with `--resume-run` / `--fresh` controls.
+- Read-only grouped cleanup previews via `triage_preview.py`, the `preview` CLI command,
+  `GET /api/preview`, and the console **Cleanup preview** panel, including deterministic
+  `preview_id` fingerprints enforced by `execute --apply --preview-id`.
+- Content-bound bulk pending overrides via `POST /api/decisions/bulk-override` and the
+  review console. `/api/queue` returns a `review_binding` per item, stale or missing
+  selections return `409 stale_selection` before any write, and legacy ID-only payloads
+  are refused.
+
+### Fixed
+
+- Scan resume fails closed when the mounted volume serial is missing or differs from the
+  checkpoint, preventing inventory mixing after a drive swap under the same root.
+- Bulk approval refuses selections after file replacement/rescan or concurrent decision
+  changes instead of authorizing replacement content.
+- Directory traversal no longer materializes or sorts an entire directory before
+  checkpointing begins.
+- Preview documentation uses matching `--limit` / `--min-confidence` values across
+  preview, dry-run, and bound apply examples because both participate in the fingerprint.
+
+### Changed
+
+- Synthetic-only suite expanded to 292 tests with drive-swap resume refusal, streaming
+  checkpoint, stale-selection, and preview-binding regressions; README, engineering notes,
+  acceptance guide, and limitations updated.
+
 ## [0.1.0] - 2026-12-22
 
 Initial public release.

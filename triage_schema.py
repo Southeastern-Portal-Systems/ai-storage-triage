@@ -13,9 +13,13 @@ provenance columns, nullable decision target provenance, and the durable
 monotonic ``files.content_generation`` bumped on every scan-detected change and a
 nullable decision binding snapshot (``source_content_generation`` and
 ``source_content_identity``); legacy decisions keep ``NULL`` bindings and remain
-fail-closed.  Hash columns are deliberately left ``NULL`` until computed: per the
-project contract, ``NULL`` means "not computed or unknown", while ``0`` means a
-verified zero-byte value.
+fail-closed.  Phase 7C.1 adds additive v4 scan-checkpoint tables:
+``scan_checkpoints`` (resumable cursor, phase, and counters),
+``scan_queue`` (pending traversal frontier), ``scan_seen_paths`` (missing-file
+reconciliation without an in-memory seen set), and ``scan_seen_inodes``
+(hardlink byte deduplication across committed batches).  Hash columns are
+deliberately left ``NULL`` until computed: per the project contract, ``NULL``
+means "not computed or unknown", while ``0`` means a verified zero-byte value.
 
 The connection helper enables WAL journaling and foreign-key enforcement on every
 connection.  DDL is additive and idempotent so the module can be called from tests,
@@ -33,7 +37,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import BinaryIO
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 MEMORY_DATABASE = ":memory:"
 
 FILE_STATUSES: tuple[str, ...] = ("active", "quarantined", "restored", "missing")
@@ -102,6 +106,72 @@ CREATE INDEX IF NOT EXISTS idx_files_parent_dir   ON files(parent_dir);
 CREATE INDEX IF NOT EXISTS idx_files_status       ON files(status);
 CREATE INDEX IF NOT EXISTS idx_files_inode        ON files(inode_id);
 CREATE INDEX IF NOT EXISTS idx_files_scan_run     ON files(scan_run_id);
+
+-- Phase 7C.1 additive checkpoint tables.  A resumable scan keeps its cursor and
+-- counters here, with pending traversal frontier and bounded-memory seen state in
+-- SQLite.  Completed runs delete their queue/seen rows but keep the summary row.
+CREATE TABLE IF NOT EXISTS scan_checkpoints (
+    run_id                INTEGER PRIMARY KEY
+        REFERENCES scan_runs(run_id) ON DELETE CASCADE,
+    status                TEXT    NOT NULL DEFAULT 'running'
+        CHECK (status IN ('running', 'completed', 'failed', 'aborted')),
+    phase                 TEXT    NOT NULL DEFAULT 'scanning'
+        CHECK (phase IN ('scanning', 'reconciling', 'completed')),
+    next_root_index       INTEGER NOT NULL DEFAULT 0 CHECK (next_root_index >= 0),
+    scanned_roots_json    TEXT    NOT NULL DEFAULT '[]',
+    active_root_index     INTEGER CHECK (active_root_index IS NULL OR active_root_index >= 0),
+    active_dir            TEXT,
+    active_cursor         TEXT,
+    pending_directories   INTEGER NOT NULL DEFAULT 0 CHECK (pending_directories >= 0),
+    directories_processed INTEGER NOT NULL DEFAULT 0 CHECK (directories_processed >= 0),
+    reconcile_last_file_id INTEGER NOT NULL DEFAULT 0
+        CHECK (reconcile_last_file_id >= 0),
+    files_scanned         INTEGER NOT NULL DEFAULT 0 CHECK (files_scanned >= 0),
+    bytes_scanned         INTEGER NOT NULL DEFAULT 0 CHECK (bytes_scanned >= 0),
+    inserted              INTEGER NOT NULL DEFAULT 0 CHECK (inserted >= 0),
+    updated               INTEGER NOT NULL DEFAULT 0 CHECK (updated >= 0),
+    unchanged             INTEGER NOT NULL DEFAULT 0 CHECK (unchanged >= 0),
+    missing_marked        INTEGER NOT NULL DEFAULT 0 CHECK (missing_marked >= 0),
+    skipped_protected     INTEGER NOT NULL DEFAULT 0 CHECK (skipped_protected >= 0),
+    skipped_reparse       INTEGER NOT NULL DEFAULT 0 CHECK (skipped_reparse >= 0),
+    skipped_roots         INTEGER NOT NULL DEFAULT 0 CHECK (skipped_roots >= 0),
+    hardlink_paths        INTEGER NOT NULL DEFAULT 0 CHECK (hardlink_paths >= 0),
+    hardlink_bytes        INTEGER NOT NULL DEFAULT 0 CHECK (hardlink_bytes >= 0),
+    errors                INTEGER NOT NULL DEFAULT 0 CHECK (errors >= 0),
+    created_at            TEXT    NOT NULL,
+    updated_at            TEXT    NOT NULL,
+    finished_at           TEXT
+);
+
+CREATE TABLE IF NOT EXISTS scan_queue (
+    queue_id    INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id      INTEGER NOT NULL
+        REFERENCES scan_runs(run_id) ON DELETE CASCADE,
+    root_index  INTEGER NOT NULL CHECK (root_index >= 0),
+    path_key    TEXT    NOT NULL,
+    path        TEXT    NOT NULL,
+    created_at  TEXT    NOT NULL,
+    UNIQUE (run_id, path_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_scan_queue_run
+    ON scan_queue(run_id, path_key);
+
+CREATE TABLE IF NOT EXISTS scan_seen_paths (
+    run_id    INTEGER NOT NULL
+        REFERENCES scan_runs(run_id) ON DELETE CASCADE,
+    path_key  TEXT    NOT NULL,
+    abs_path  TEXT    NOT NULL,
+    PRIMARY KEY (run_id, path_key)
+);
+
+CREATE TABLE IF NOT EXISTS scan_seen_inodes (
+    run_id     INTEGER NOT NULL
+        REFERENCES scan_runs(run_id) ON DELETE CASCADE,
+    inode_id   TEXT    NOT NULL,
+    first_path TEXT,
+    PRIMARY KEY (run_id, inode_id)
+);
 
 -- A volume serial survives drive-letter changes; rel_path is relative to the
 -- volume root, so (serial, rel_path) is the durable file identity for rescans.
@@ -376,6 +446,27 @@ def connect_database(
     return connection
 
 
+def connect_readonly_database(
+    db_path: str | Path, *, timeout: float = 30.0
+) -> sqlite3.Connection:
+    """Open an existing database in SQLite read-only mode.
+
+    Used by read-only preview commands so they cannot create a database, write
+    schema metadata, or change journal mode.  The caller closes the connection.
+    """
+
+    path = Path(db_path).expanduser().resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"database not found: {path}")
+    connection = sqlite3.connect(
+        f"{path.as_uri()}?mode=ro", uri=True, timeout=timeout
+    )
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA busy_timeout = 5000")
+    connection.execute("PRAGMA foreign_keys = ON")
+    return connection
+
+
 def _table_columns(connection: sqlite3.Connection, table: str) -> set[str]:
     return {
         str(row[1])
@@ -557,6 +648,10 @@ def verify_schema(connection: sqlite3.Connection) -> None:
         "llm_batches",
         "quarantine_actions",
         "quarantine_journal",
+        "scan_checkpoints",
+        "scan_queue",
+        "scan_seen_paths",
+        "scan_seen_inodes",
     } - tables
     if missing:
         raise SchemaError(f"database is missing required tables: {sorted(missing)}")

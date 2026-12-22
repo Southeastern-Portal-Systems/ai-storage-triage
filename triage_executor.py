@@ -557,6 +557,7 @@ def execute_quarantine(
     policy: guardrails.GuardrailPolicy | None = None,
     limit: int | None = None,
     now: datetime | None = None,
+    expected_preview_id: str | None = None,
 ) -> QuarantineResult:
     """Move high-confidence, pending quarantine decisions into ``_QUARANTINE``.
 
@@ -567,6 +568,12 @@ def execute_quarantine(
     cannot be lowered below the immutable 0.90 floor; calls below it raise
     :class:`ValueError` before any lock, database, or filesystem mutation.  Mutating
     calls acquire the database single-writer lock; dry runs stay read-only.
+
+    ``expected_preview_id`` optionally binds a mutating run to a read-only
+    preview fingerprint.  When supplied, the fingerprint is recomputed under the
+    writer lock before reconciliation or any filesystem mutation; any change
+    raises :class:`ValueError` and requires a fresh preview.  Per-item content
+    identity and freshness checks remain in force even without this binding.
     """
 
     dry_run = _require_bool(dry_run, "dry_run")
@@ -578,6 +585,13 @@ def execute_quarantine(
     validate_quarantine_root(drive_root, quarantine_root)
     if batch_id is not None:
         validate_batch_id(batch_id)
+    if expected_preview_id is not None:
+        if (
+            not isinstance(expected_preview_id, str)
+            or not expected_preview_id.strip()
+        ):
+            raise ValueError("expected_preview_id must be a non-empty string")
+        expected_preview_id = expected_preview_id.strip()
 
     guard = schema.writer_lock(connection) if not dry_run else nullcontext()
     with guard:
@@ -592,6 +606,7 @@ def execute_quarantine(
             policy=policy,
             limit=limit,
             now=now,
+            expected_preview_id=expected_preview_id,
         )
 
 def _execute_quarantine_locked(
@@ -606,6 +621,7 @@ def _execute_quarantine_locked(
     policy: guardrails.GuardrailPolicy | None,
     limit: int | None,
     now: datetime | None,
+    expected_preview_id: str | None = None,
 ) -> QuarantineResult:
     if connection.row_factory is None:
         connection.row_factory = sqlite3.Row
@@ -619,6 +635,24 @@ def _execute_quarantine_locked(
     explicit_root = explicit_qroot.parent if explicit_qroot is not None else None
     current = now or datetime.now(timezone.utc)
     now_iso = schema.to_utc_iso(current.timestamp()) or schema.utc_now_iso()
+    if not dry_run and expected_preview_id is not None:
+        import triage_preview as preview
+
+        current_preview_id = preview.preview_fingerprint(
+            connection,
+            min_confidence=min_confidence,
+            drive_root=drive_root,
+            quarantine_root=quarantine_root,
+            extra_deny=extra_deny,
+            policy=policy,
+            limit=limit,
+            now=now,
+        )
+        if current_preview_id != expected_preview_id:
+            raise preview.StalePreviewError(
+                "preview is stale: one or more previewed items changed since "
+                "preview; re-run preview and retry with the new --preview-id"
+            )
     if not dry_run:
         _reconcile_quarantine_journal_locked(
             connection,

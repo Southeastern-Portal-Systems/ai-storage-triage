@@ -7,14 +7,16 @@ approved items into a per-drive `_QUARANTINE\<batch_id>\` folder with a reversib
 journal, and provides a loopback-only web review console with operator overrides and
 one-click restores.
 
-**At a glance:** Python 3.11+ standard library only · 277 synthetic tests · local
+**At a glance:** Python 3.11+ standard library only · 292 synthetic tests · local
 loopback console · dry-run defaults · durable quarantine journal · MIT license
 
-**Status:** Initial public release (`v0.1.0`). The core pipeline, quarantine executor,
+**Status:** `v0.1.0` is the initial public release. `main` also includes Phase 7C.1
+bounded-memory resumable scan checkpointing and Phase 7C.2 read-only grouped cleanup
+previews with content-bound bulk approval. The core pipeline, quarantine executor,
 rollback/purge gates, and review console are complete with the mandatory safety-hardening
-work included. Optional scale and ergonomics improvements are listed in
-`docs/LIMITATIONS.md`. Live-drive onboarding is operator-run; automated tests never scan a
-real volume or call a live model endpoint.
+work included. The consolidated adversarial regression suite remains planned; see
+`docs/LIMITATIONS.md` for scope and residual risks. Live-drive onboarding is operator-run;
+automated tests never scan a real volume or call a live model endpoint.
 
 ![AI Storage Triage review console showing synthetic fixture data](docs/images/console.png)
 
@@ -24,7 +26,8 @@ used in tests, demos, or documentation.*
 ## What it does
 
 - **Read-only inventory** of explicit roots across drives, with a hard deny-list, reparse
-  point and cloud-placeholder refusal, and hardlink-aware byte accounting.
+  point and cloud-placeholder refusal, hardlink-aware byte accounting, and bounded-memory
+  streaming scan checkpoints that resume only against the original mounted volume.
 - **Deterministic first pass:** size grouping, partial/full SHA-256 duplicate detection,
   canonical archive priority, and ephemeral-cache rules.
 - **Optional semantic triage:** secret-safe folder/file dossiers, bounded batches, and a
@@ -33,7 +36,8 @@ used in tests, demos, or documentation.*
   verified cross-volume fallback, auditable quarantine actions, no-overwrite rollback, and
   an explicitly confirmed cooling-off purge.
 - **Local review console:** loopback-only API and static UI for queue filtering, duplicate
-  comparison, operator overrides, and quarantine batch management.
+  comparison, grouped read-only cleanup previews, content-bound bulk pending overrides,
+  operator overrides, and quarantine batch management.
 
 ## Engineering highlights
 
@@ -41,8 +45,13 @@ used in tests, demos, or documentation.*
   scanner, dossier builder, executor, and review API — not only the UI.
 - **Evidence before mutation:** mount-volume serials, content identity, stored hashes, and
   quarantine-root provenance are revalidated immediately before filesystem changes.
+  Preview snapshots and bulk selections are content-bound so changed files require fresh
+  review.
 - **Crash-aware execution:** durable SQLite journal intent is written before mutations,
   with reconciliation for interrupted work and replacement-preserving purge.
+- **Bounded resumable scanning:** directory entries stream from `os.scandir` in
+  checkpoint-sized chunks, and resume revalidates every mounted volume serial before
+  touching saved state.
 - **Fail-closed AI:** malformed JSON, unknown fields, invalid enums, and out-of-range
   confidences become `review` at `0.0`, never `quarantine`.
 - **Zero third-party dependencies:** runtime and tests use only the Python standard
@@ -60,7 +69,7 @@ py -m compileall -q .
 py -m unittest discover -s tests -q
 ```
 
-Expected tail: `Ran 277 tests in ...s` followed by `OK`. For the full operator checklist,
+Expected tail: `Ran 292 tests in ...s` followed by `OK`. For the full operator checklist,
 console API, live-drive onboarding, and rollback/purge procedure, see
 `docs/ACCEPTANCE.md`.
 
@@ -110,6 +119,10 @@ decisions, tradeoffs, and verification approach.
 - Approval decisions are bound to content-identity metadata, invalidated on rescan, and
   revalidated immediately before mutation. Mounted-volume serials must match before move,
   rollback, or purge, and the 0.90 quarantine confidence floor is immutable.
+- Scan checkpoints stream directory entries in bounded chunks and refuse to resume when a
+  root's mounted volume serial is missing or changed. Preview fingerprints and bulk
+  override selections bind reviewed content; stale previews and selections are refused
+  before any write.
 - No plaintext secrets in config. `.env` files are never read or logged. Dossiers, logs,
   API responses, and CLI errors are redacted. The review console binds only to
   `127.0.0.1`.
@@ -138,15 +151,20 @@ infisical run --path=/ai-storage-triage -- py triage_cli.py triage
 # 5. Review the queue and duplicate comparison cards in the local console
 py triage_server.py --db .runtime/triage.sqlite3
 
-# 6. Preview first; apply only after reviewing planned paths
-py triage_cli.py execute
+# 6. Preview first (read-only, zero writes); apply only after reviewing planned paths
+py triage_cli.py preview --group-by folder --limit 25
+py triage_cli.py execute --limit 25
 py triage_cli.py execute --apply --limit 25
+# optional snapshot binding: use the preview_id from preview/dry-run with the
+# same --limit and --min-confidence values (both are part of the fingerprint)
+py triage_cli.py execute --apply --preview-id <preview_id> --limit 25
 ```
 
 `scan.roots` is intentionally empty so no volume is scanned implicitly. Start with one
-backed-up, non-system volume and keep it quiescent during mutations. See
-`docs/ACCEPTANCE.md` for the full onboarding checklist, rollback flow, and cooling-off
-purge procedure.
+backed-up, non-system volume and keep it quiescent during mutations. An interrupted scan
+resumes from its last committed checkpoint for the same roots after verifying mounted
+volume identity; pass `--fresh` to discard it. See `docs/ACCEPTANCE.md` for the full
+onboarding checklist, rollback flow, and cooling-off purge procedure.
 
 ## Layout
 
@@ -155,11 +173,12 @@ AGENTS.md                        operational and safety rules
 triage_guardrails.py             deny-list, component gate, reparse/cloud detection, redaction
 triage_identity.py               content-identity snapshots and decision binding
 triage_schema.py                 idempotent SQLite DDL, migrations, writer lock, durability
-triage_scanner.py                read-only multi-drive inventory and incremental rescans
+triage_scanner.py                streaming read-only inventory, resumable checkpoints, incremental rescans
 triage_dedupe.py                 size/partial/full SHA-256 staging and duplicate_groups
 triage_rules.py                  canonical archive priority and ephemeral-cache rules
 triage_dossier.py                folder rollups, safe 512-byte snippets, bounded batches
 triage_llm.py                    OpenAI-compatible client, strict verdict schema, budgets
+triage_preview.py                read-only grouped cleanup previews and preview fingerprints
 triage_executor.py               execute facade, confidence gate, quarantine move planning
 triage_executor_fs.py            guarded move/copy/delete primitives and identity revalidation
 triage_executor_paths.py         quarantine-root and mounted-volume provenance validation
@@ -169,18 +188,18 @@ triage_executor_rollback.py      no-overwrite rollback engine
 triage_executor_purge.py         approval-gated purge engine
 triage_executor_verify.py        legacy hash and quarantine-provenance upgrade helpers
 triage_server.py                 loopback-only review API and static frontend host
-triage_cli.py                    scan, analyze, triage, execute, rollback, verify/reconcile, purge, batches
+triage_cli.py                    scan, analyze, triage, preview, execute, rollback, verify/reconcile, purge, batches
 frontend/                        index.html, app.js, style.css (safe DOM rendering only)
 config/triage.config.json        thresholds, drive priority, deny-list, Infisical references
 tests/helpers.py                 synthetic C_mock / D_mock / E_mock fixture builder
 tests/test_guardrails.py         guardrail, deny-list, reparse, and redaction tests
-tests/test_scanner.py            schema, inventory, rescan, and ancestor-gate tests
+tests/test_scanner.py            schema, inventory, checkpoint/resume, rescan, and ancestor-gate tests
 tests/test_dedupe.py             multi-stage hashing and duplicate-group tests
 tests/test_rules.py              canonical/ephemeral/ambiguity rule tests
 tests/test_dossier.py            rollup, redaction, and batching tests
 tests/test_llm.py                verdict schema, budget, retry, egress, and secret tests
-tests/test_executor.py           confidence, guardrail, journal, move, rollback, purge tests
-tests/test_server.py             loopback, XSS, override, rollback, and E2E fixture tests
+tests/test_executor.py           confidence, guardrail, journal, move, preview, rollback, purge tests
+tests/test_server.py             loopback, XSS, override, preview, bulk selection, rollback, and E2E tests
 docs/ENGINEERING.md              architecture, threat model, design decisions, verification
 docs/ACCEPTANCE.md               console API, acceptance checklist, live-drive onboarding
 docs/LIMITATIONS.md              scope boundaries, known security notes, planned improvements
@@ -198,6 +217,17 @@ walks only configured roots, prunes the hard deny-list and ancestor/leaf reparse
 counts hardlinked bytes once via `(st_dev, st_ino)`, identifies volumes by Windows serial
 number, and skips unchanged rows on rescan. `scan_configured()` refuses to run while
 `scan.roots` is empty.
+
+Scan traversal is checkpointed to SQLite in bounded batches (`scan.checkpoint_batch_size`,
+default 500 entries): each directory is streamed directly from `os.scandir` in bounded
+chunks (never sorted/materialized whole), while pending directories, seen paths, and inode
+state live in checkpoint tables instead of unbounded in-memory sets; unchanged files are
+still not rewritten. An interrupted or failed scan resumes from its last committed
+checkpoint on the next run for the same roots (or with `--resume-run`), but only after
+re-resolving every root and refusing if the mounted volume serial is missing or no longer
+matches the checkpoint's drive identity. Missing-file reconciliation runs only after a
+complete pass. `--fresh` supersedes an interrupted checkpoint, and `scan` prints throttled
+progress/ETA lines (files, bytes, skipped, errors) to stderr; `--no-progress` disables them.
 
 `triage_dedupe.py` hashes only size-collision candidates, then full-hashes only
 partial-hash collisions. `triage_rules.py` keeps canonical archive copies, quarantines
@@ -264,9 +294,20 @@ upgraded first. `purge_quarantine()` is the only deletion path: it requires `con
 **and** `dry_run=False`, an aged cooling-off period, verified stored hashes and provenance,
 and preserves replacement inventory when a same-path file has changed since quarantine.
 
+`triage_preview.py` adds a strictly read-only grouped dry-run view (`preview` CLI command,
+`GET /api/preview`, and the console **Cleanup preview** panel). It groups by folder,
+category, decision source, and duplicate group, showing move/stay/stale/already-applied/
+blocked counts, bytes, and items while reusing the executor's dry-run guards (zero files
+moved, zero database/journal writes). The returned `preview_id` can be passed to
+`execute --apply --preview-id`; if any previewed item changed, execution refuses before
+mutation and asks for a re-preview, in addition to the per-item freshness, identity, and
+guardrail checks.
+
 ```powershell
-py triage_cli.py execute                       # dry run, zero moves
+py triage_cli.py preview --group-by folder --limit 25   # read-only, zero writes
+py triage_cli.py execute                                # dry run, zero moves
 py triage_cli.py execute --apply --limit 25
+py triage_cli.py execute --apply --preview-id <preview_id> --limit 25
 py triage_cli.py rollback --batch <id> --apply
 py triage_cli.py purge-quarantine --batch <id> --older-than-days 30 --confirm --apply
 ```
@@ -286,10 +327,18 @@ py triage_server.py --db .runtime/triage.sqlite3 --port 8765
 
 The UI shows inventory/duplicate/quarantine totals, a filtered decision queue (verdict,
 drive, category, confidence range, filename/path search), side-by-side duplicate
-comparison cards with the kept copy and reason, and quarantine batches with dry-run or
-confirmed restores. Operator overrides (`keep` / `quarantine` / `review`) are written with
-`decision_source='operator'`; a request to quarantine a protected or reparse path is
-refused by the same guardrails the executor uses, and applied decisions are immutable.
+comparison cards with the kept copy and reason, a read-only grouped cleanup preview, and
+quarantine batches with dry-run or confirmed restores. Operator overrides
+(`keep` / `quarantine` / `review`) are written with `decision_source='operator'`; a request
+to quarantine a protected or reparse path is refused by the same guardrails the executor
+uses, and applied decisions are immutable. Pending queue items can be selected for an
+all-or-nothing bulk override (`POST /api/decisions/bulk-override`). Each selection carries
+the reviewed `content_generation`, decision binding digest, and decision timestamp from the
+queue item; replacement/rescan or concurrent decision changes return `409 stale_selection`
+instead of approving replacement content. The server validates every pending selection and
+re-checks every quarantine target before writing anything, and never moves files. Optional
+bulk `save_rule` logging appends non-executing operator choices to `operator_rules.jsonl`;
+it never edits config or policy.
 
 `frontend/app.js` uses `createElement` and `textContent` only. Filenames and LLM reasons can
 contain HTML/script characters without becoming markup. Rollback endpoints default to a
@@ -307,12 +356,13 @@ py -m unittest tests.test_executor tests.test_server -q
 git diff --check
 ```
 
-The full synthetic suite is 277 tests across guardrails, redaction, scanner/schema,
-dedupe/rules, dossier batching, LLM schema/budgets/egress, executor journaling and
-recovery, rollback, purge, and the loopback console. It uses temporary trees, injected
-LLM transports, and ephemeral loopback-only server bindings. It never scans a live volume
-or makes a live network request. See `docs/ENGINEERING.md` for the verification strategy
-and `docs/LIMITATIONS.md` for residual risks and scope boundaries.
+The full synthetic suite is 292 tests across guardrails, redaction, scanner/schema,
+streaming checkpoint/resume, dedupe/rules, dossier batching, LLM schema/budgets/egress,
+executor journaling and previews, rollback, purge, bulk pending selection binding, and the
+loopback console. It uses temporary trees, injected LLM transports, and ephemeral
+loopback-only server bindings. It never scans a live volume or makes a live network
+request. See `docs/ENGINEERING.md` for the verification strategy and `docs/LIMITATIONS.md`
+for residual risks and scope boundaries.
 
 ## Configuration
 
@@ -320,8 +370,9 @@ and `docs/LIMITATIONS.md` for residual risks and scope boundaries.
 Infisical (`secrets.provider = "infisical"`, `api_key_secret_ref`); the base URL is read
 from the environment variable named by `llm.base_url_env`. `llm.max_retries`,
 `llm.backoff_seconds`, and `llm.max_consecutive_failures` tune retry/circuit behaviour.
-`scan.roots` is empty so no live volume is scanned by default. `load_config()` rejects
-plaintext secret fields.
+`scan.roots` is empty so no live volume is scanned by default, and
+`scan.checkpoint_batch_size` (default 500) bounds how many directory entries are committed
+per scan checkpoint. `load_config()` rejects plaintext secret fields.
 
 ## License
 

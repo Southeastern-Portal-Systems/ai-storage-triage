@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,7 @@ from typing import Any
 import triage_dedupe as dedupe
 import triage_executor as executor
 import triage_guardrails as guardrails
+import triage_preview as preview
 import triage_rules as rules
 import triage_scanner as scanner
 import triage_schema as schema
@@ -96,6 +98,43 @@ def _print(payload: Any) -> None:
     print(json.dumps(payload, indent=2, ensure_ascii=True))
 
 
+class _ScanProgressPrinter:
+    """Throttled one-line scan progress/ETA reporter for stderr."""
+
+    def __init__(self, stream: Any, *, min_interval: float = 1.0) -> None:
+        self.stream = stream
+        self.min_interval = min_interval
+        self._last_emit: float | None = None
+
+    def __call__(self, progress: scanner.ScanProgress) -> None:
+        now = time.monotonic()
+        is_final = progress.status == "completed"
+        if (
+            not is_final
+            and self._last_emit is not None
+            and now - self._last_emit < self.min_interval
+        ):
+            return
+        self._last_emit = now
+        skipped = (
+            progress.skipped_protected
+            + progress.skipped_reparse
+            + progress.skipped_roots
+        )
+        eta = (
+            "unknown"
+            if progress.eta_seconds is None
+            else f"{progress.eta_seconds:.1f}s"
+        )
+        print(
+            f"scan progress: status={progress.status} files={progress.files_scanned} "
+            f"bytes={progress.bytes_scanned} skipped={skipped} "
+            f"errors={progress.errors} elapsed={progress.elapsed_seconds:.1f}s "
+            f"eta={eta}",
+            file=self.stream,
+        )
+
+
 def _infisical_hint() -> None:
     print(
         "hint: LLM commands require Infisical-injected environment variables; "
@@ -119,6 +158,23 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="*",
         default=None,
         help="explicit roots to scan (default: config scan.roots; empty refuses to run)",
+    )
+    scan_mode = scan.add_mutually_exclusive_group()
+    scan_mode.add_argument(
+        "--resume-run",
+        type=int,
+        default=None,
+        help="resume a specific interrupted scan run from its last checkpoint",
+    )
+    scan_mode.add_argument(
+        "--fresh",
+        action="store_true",
+        help="ignore interrupted checkpoints for these roots and start a new run",
+    )
+    scan.add_argument(
+        "--no-progress",
+        action="store_true",
+        help="disable progress/ETA lines on stderr",
     )
 
     subparsers.add_parser(
@@ -154,6 +210,46 @@ def build_parser() -> argparse.ArgumentParser:
         help="must equal <drive-root>/_QUARANTINE (requires --drive-root)",
     )
     execute.add_argument("--limit", type=int, default=None, help="maximum items")
+    execute.add_argument(
+        "--preview-id",
+        default=None,
+        help=(
+            "require this preview fingerprint before --apply mutates anything; "
+            "if previewed items changed, re-run preview and retry"
+        ),
+    )
+
+    preview_parser = subparsers.add_parser(
+        "preview",
+        parents=[common],
+        help="read-only grouped dry-run cleanup preview (zero writes)",
+    )
+    preview_parser.add_argument(
+        "--min-confidence",
+        type=float,
+        default=None,
+        help=(
+            "confidence gate (default: llm.quarantine_min_confidence; "
+            "cannot be below 0.90)"
+        ),
+    )
+    preview_parser.add_argument(
+        "--drive-root",
+        default=None,
+        help="base for relative-path preservation (tests use a synthetic drive)",
+    )
+    preview_parser.add_argument(
+        "--quarantine-root",
+        default=None,
+        help="must equal <drive-root>/_QUARANTINE (requires --drive-root)",
+    )
+    preview_parser.add_argument("--limit", type=int, default=None, help="maximum items")
+    preview_parser.add_argument(
+        "--group-by",
+        choices=("all",) + preview.GROUP_DIMENSIONS,
+        default="all",
+        help="grouping view to include (default: all)",
+    )
 
     rollback = subparsers.add_parser(
         "rollback", parents=[common], help="restore quarantined files"
@@ -220,10 +316,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _run_scan(args: argparse.Namespace, config: dict[str, Any]) -> int:
+    progress = None if args.no_progress else _ScanProgressPrinter(sys.stderr)
     stats = scanner.scan_configured(
         args.config,
         roots=args.roots if args.roots else None,
         database_path=_resolve_db(args, config),
+        resume=not bool(args.fresh),
+        resume_run_id=args.resume_run,
+        progress_callback=progress,
     )
     _print(stats.as_dict())
     return 0
@@ -285,7 +385,7 @@ def _run_triage(args: argparse.Namespace, config: dict[str, Any]) -> int:
     return 0
 
 
-def _run_execute(args: argparse.Namespace, config: dict[str, Any]) -> int:
+def _resolve_min_confidence(args: argparse.Namespace, config: dict[str, Any]) -> float:
     minimum = args.min_confidence
     if minimum is None:
         llm_config = config.get("llm")
@@ -294,12 +394,20 @@ def _run_execute(args: argparse.Namespace, config: dict[str, Any]) -> int:
             if isinstance(llm_config, dict)
             else executor.DEFAULT_MIN_CONFIDENCE
         )
-    minimum = guardrails.validate_quarantine_min_confidence(
+    return guardrails.validate_quarantine_min_confidence(
         minimum, label="min_confidence"
     )
+
+
+def _run_execute(args: argparse.Namespace, config: dict[str, Any]) -> int:
+    minimum = _resolve_min_confidence(args, config)
     if args.batch_id is not None:
         executor.validate_batch_id(args.batch_id)
     executor.validate_quarantine_root(args.drive_root, args.quarantine_root)
+    if args.preview_id is not None and not isinstance(args.preview_id, str):
+        raise ValueError("preview id must be text")
+    if args.preview_id is not None and bool(args.dry_run):
+        raise ValueError("--preview-id is only used with --apply")
     policy = guardrails.policy_from_config(config)
     connection = schema.connect_database(_resolve_db(args, config))
     try:
@@ -312,10 +420,54 @@ def _run_execute(args: argparse.Namespace, config: dict[str, Any]) -> int:
             quarantine_root=args.quarantine_root,
             policy=policy,
             limit=args.limit,
+            expected_preview_id=args.preview_id,
+        )
+        payload = result.as_dict()
+        if result.dry_run:
+            grouped = preview.build_cleanup_preview(
+                connection,
+                min_confidence=minimum,
+                drive_root=args.drive_root,
+                quarantine_root=args.quarantine_root,
+                policy=policy,
+                limit=args.limit,
+                dry_result=result,
+            )
+            payload["preview_id"] = grouped["preview_id"]
+            payload["buckets"] = grouped["buckets"]
+            payload["groups"] = grouped["groups"]
+    finally:
+        connection.close()
+    _print(payload)
+    if not result.dry_run and (result.blocked or result.failed):
+        print(
+            "one or more execute items were blocked or failed; re-preview and "
+            "review before retrying",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+def _run_preview(args: argparse.Namespace, config: dict[str, Any]) -> int:
+    minimum = _resolve_min_confidence(args, config)
+    executor.validate_quarantine_root(args.drive_root, args.quarantine_root)
+    policy = guardrails.policy_from_config(config)
+    connection = schema.connect_readonly_database(_resolve_db(args, config))
+    try:
+        schema.verify_schema(connection)
+        payload = preview.build_cleanup_preview(
+            connection,
+            min_confidence=minimum,
+            drive_root=args.drive_root,
+            quarantine_root=args.quarantine_root,
+            policy=policy,
+            limit=args.limit,
+            group_by=args.group_by,
         )
     finally:
         connection.close()
-    _print(result.as_dict())
+    _print(payload)
     return 0
 
 
@@ -475,6 +627,7 @@ _HANDLERS = {
     "scan": _run_scan,
     "analyze": _run_analyze,
     "triage": _run_triage,
+    "preview": _run_preview,
     "execute": _run_execute,
     "rollback": _run_rollback,
     "purge-quarantine": _run_purge,

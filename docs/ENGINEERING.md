@@ -47,14 +47,15 @@ loopback-only review surface. Windows 10/11 and Python 3.11+ are the supported r
 | Guardrails | `triage_guardrails.py` | Path normalization, immutable deny-list, component-wise gates, reparse/cloud detection, secret-path classification, redaction. |
 | Identity | `triage_identity.py` | Content-identity snapshots and binding of decisions to file state. |
 | Schema/store | `triage_schema.py` | Local SQLite schema (WAL, foreign keys), migrations, durability, single-writer lock. |
-| Inventory | `triage_scanner.py` | Read-only root scan, protected-root pruning, volume identity, hardlink-aware byte counts, incremental rescans. |
+| Inventory | `triage_scanner.py` | Read-only streaming root scan, checkpointed resume with mounted-volume validation, protected-root pruning, volume identity, hardlink-aware byte counts, incremental rescans. |
 | Dedupe | `triage_dedupe.py` | Size grouping, partial SHA-256 stage, full SHA-256 stage, duplicate groups. |
 | Rules | `triage_rules.py` | Canonical archive priority, ephemeral-cache rules, ambiguity handling. |
 | Dossier | `triage_dossier.py` | Folder rollups, bounded redacted snippets, dossiers, token-bounded batches. |
 | LLM triage | `triage_llm.py` | OpenAI-compatible client, strict verdict validation, budgets, retries, circuit breaker, secret hygiene. |
 | Execution | `triage_executor*.py` | Confidence gate, live guardrail/identity revalidation, durable journal, quarantine move/copy fallback, rollback, purge, reconciliation. |
-| Review console | `triage_server.py`, `frontend/` | Loopback-only API/UI, filters, duplicate comparison, operator overrides, preview-by-default rollback, batch management. |
-| CLI | `triage_cli.py` | Operator entry points for `scan`, `analyze`, `triage`, `execute`, `rollback`, `batches`, `verify-quarantine-hashes`, `verify-quarantine-roots`, `reconcile`, and `purge-quarantine`. |
+| Preview | `triage_preview.py` | Strictly read-only grouped cleanup previews, bucket/group summaries, and deterministic `preview_id` fingerprints. |
+| Review console | `triage_server.py`, `frontend/` | Loopback-only API/UI, filters, duplicate comparison, grouped previews, content-bound bulk pending overrides, operator overrides, preview-by-default rollback, batch management. |
+| CLI | `triage_cli.py` | Operator entry points for `scan`, `analyze`, `triage`, `preview`, `execute`, `rollback`, `batches`, `verify-quarantine-hashes`, `verify-quarantine-roots`, `reconcile`, and `purge-quarantine`. |
 
 ## Threat model and controls
 
@@ -63,6 +64,8 @@ loopback-only review surface. Windows 10/11 and Python 3.11+ are the supported r
 | Forged or mistaken LLM verdict targets a protected path | Immutable hard deny-list and shared guardrail gate at every boundary; protected decisions become `blocked_by_guardrail`. | `triage_guardrails.py`, `triage_executor*.py`, `triage_server.py` |
 | Junction, symlink, mount point, or ancestor reparse escapes the scan root | Reparse points are reported but never followed; component-wise gate blocks leaf/ancestor reparse and cloud placeholders. | `triage_guardrails.py`, `triage_scanner.py`, executor |
 | File content changes or original path is replaced after approval | Decisions are bound to content identity; volume serials, identity, and guardrails are revalidated immediately before mutation. | `triage_identity.py`, executor modules |
+| Interrupted scan resumes after a different drive is mounted under the same root | Resume re-resolves every root and fails closed if the mounted volume serial is missing or changed before any checkpoint mutation; entries stream in checkpoint-sized chunks. | `triage_scanner.py`, `triage_schema.py` |
+| Previewed apply or bulk approval authorizes replacement content | Preview fingerprints bind row state and dry-run outcomes; bulk selections carry the reviewed content generation, decision binding digest, and decision timestamp. Stale previews and selections are refused before any write. | `triage_preview.py`, `triage_server.py`, `frontend/app.js`, executor |
 | Crash or power loss with a partially completed move | Durable journal intent is committed before filesystem changes; reconciliation recovers or flags ambiguous states. | `triage_schema.py`, `triage_executor_journal*.py` |
 | Cross-volume copy is truncated or corrupted | Copy to a sibling, verify size and SHA-256, rename into place, and only then remove the source. | `triage_executor_fs.py`, `triage_executor_verify.py` |
 | Accidental destructive operation | Dry-run default, confidence floor, explicit `--apply`, no-overwrite rollback, and confirmation plus cooling-off/provenance checks for purge. | `triage_cli.py`, executor modules |
@@ -93,6 +96,18 @@ Only size collisions are opened for partial hashing; only partial-hash collision
 full SHA-256 hashing. This avoids unnecessary disk reads on large volumes. Deterministic
 rules resolve obvious canonical/ephemeral cases before any LLM tokens are spent, and
 ambiguous or stale rows remain `unassigned` rather than being guessed.
+
+### Bounded-memory scanning and reviewable approvals
+
+Large scans cannot keep the whole traversal in memory or trust a drive letter across an
+interruption. The scanner streams each directory directly from `os.scandir` in
+checkpoint-sized chunks, commits pending directories and seen paths as a durable frontier,
+and only resumes after re-resolving every root and matching the checkpoint's mounted volume
+serial. Review has the same evidence-first property: cleanup previews are strictly
+read-only and return a deterministic `preview_id` binding the previewed rows and dry-run
+outcomes, while bulk pending overrides carry each reviewed item's content generation,
+decision binding digest, and timestamp. If a file or decision changes after review, the
+stale preview or selection is refused before any mutation or write.
 
 ### LLM as a constrained advisor
 
@@ -132,17 +147,20 @@ The synthetic suite covers:
 
 - Guardrails, deny-list precedence, reparse-point detection, cloud placeholders, secret
   paths, and redaction.
-- SQLite WAL/foreign keys, protected-root pruning, incremental rescans, hardlink byte
-  accounting, zero-byte hash semantics, and schema migrations.
+- SQLite WAL/foreign keys, protected-root pruning, bounded streaming checkpoints,
+  drive-swap resume refusal, incremental rescans, hardlink byte accounting, zero-byte
+  hash semantics, and schema migrations.
 - Size/partial/full duplicate staging, drive priority, canonical paths, ephemeral caches,
   and ambiguity handling.
 - Folder dossiers, bounded/redacted snippets, token-bounded batches, and `.env` refusal.
 - LLM request validation, fail-closed verdicts, budgets, retries/backoff, circuit breaker,
   egress limits, and credential exclusion from logs/SQLite.
 - Executor dry-run defaults, confidence gates, guardrail re-checks, durable journals,
-  cross-volume verification, rollback, replacement-preserving purge, and recovery.
+  grouped previews, stale-preview refusal, cross-volume verification, rollback,
+  replacement-preserving purge, and recovery.
 - Loopback binding, Host/Origin/CSRF rules, CSP, text-only rendering, queue/filter math,
-  operator overrides, rollback previews/restores, and an end-to-end fixture workflow.
+  operator overrides, content-bound bulk pending selections and stale-selection refusal,
+  rollback previews/restores, and an end-to-end fixture workflow.
 
 Each slice ends with focused tests, the full synthetic suite, `git diff --check`, and a
 review of unintended file changes. Major milestones receive an independent read-only

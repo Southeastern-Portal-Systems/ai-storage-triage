@@ -1695,6 +1695,14 @@ def validate_config(config: Mapping[str, Any]) -> None:
         raise ConfigError("scan.roots must be a JSON array")
     if scan.get("follow_reparse_points") is not False:
         raise ConfigError("scan.follow_reparse_points must be false")
+    if "checkpoint_batch_size" in scan:
+        batch_size = scan.get("checkpoint_batch_size")
+        if (
+            isinstance(batch_size, bool)
+            or not isinstance(batch_size, int)
+            or batch_size < 1
+        ):
+            raise ConfigError("scan.checkpoint_batch_size must be a positive integer")
     _validate_config_path_array(scan, "scan.extra_deny")
 
     quarantine = config.get("quarantine")

@@ -28,6 +28,7 @@ import triage_executor as executor
 import triage_executor_journal as journal
 import triage_guardrails as guardrails
 import triage_identity as identity
+import triage_preview as preview
 import triage_scanner as scanner
 import triage_schema as schema
 from tests.helpers import (
@@ -1908,8 +1909,305 @@ class ExecutorTestCase(unittest.TestCase):
 
         self.assertEqual(code, 0)
         self.assertIn('"dry_run": true', stdout.getvalue())
+        payload = json.loads(stdout.getvalue())
+        self.assertIn("preview_id", payload)
+        self.assertEqual(payload["buckets"]["move"]["count"], 1)
+        self.assertIn("folder", payload["groups"])
         self.assertTrue(path.exists())
         self.assertEqual(self.actions(), [])
+
+    def test_grouped_preview_reports_buckets_groups_and_zero_writes(self) -> None:
+        duplicate_payload = b"duplicate preview payload"
+        duplicate_hash = self.digest(duplicate_payload)
+        move_path = self.write("Archive/move.iso", duplicate_payload)
+        stay_path = self.write("Projects/keep.txt", duplicate_payload)
+        stale_path = self.write("Archive/stale.iso", b"stale original")
+        blocked_path = self.write("Projects/Old/tool.bin", b"folder member")
+        applied_path = self.write("Archive/applied.iso", b"applied payload")
+        group_id = self.add_group(
+            duplicate_hash,
+            size_bytes=len(duplicate_payload),
+            file_count=2,
+        )
+        move_file = self.add_decision(
+            move_path,
+            confidence=0.95,
+            source="llm",
+            group_id=group_id,
+            category="stale_installer_or_download",
+            full_hash=duplicate_hash,
+        )
+        stay_file = self.add_decision(
+            stay_path,
+            verdict="keep",
+            confidence=1.0,
+            source="rule",
+            group_id=group_id,
+            category="active_project",
+            full_hash=duplicate_hash,
+        )
+        stale_file = self.add_decision(
+            stale_path,
+            confidence=0.95,
+            source="rule",
+            category="regenerable_build_artifact",
+        )
+        stale_path.write_bytes(b"changed payload after analysis")
+        blocked_file = self.add_decision(
+            blocked_path,
+            confidence=0.99,
+            source="llm",
+            target_type="folder",
+            category="stale_installer_or_download",
+        )
+        applied_file = self.add_decision(
+            applied_path,
+            confidence=0.95,
+            source="llm",
+            status="applied",
+            category="personal_archive",
+        )
+        tables = (
+            "files",
+            "triage_decisions",
+            "quarantine_actions",
+            "quarantine_journal",
+        )
+        before_counts = {
+            table: int(
+                self.connection.execute(
+                    f"SELECT COUNT(*) AS n FROM {table}"
+                ).fetchone()["n"]
+            )
+            for table in tables
+        }
+        before_changes = self.connection.total_changes
+        lock_path = schema.writer_lock_path(self.connection)
+
+        payload = preview.build_cleanup_preview(
+            self.connection, drive_root=self.drive, now=NOW
+        )
+
+        self.assertTrue(payload["dry_run"])
+        self.assertEqual(len(payload["preview_id"]), 64)
+        self.assertEqual(payload["buckets"]["move"]["count"], 1)
+        self.assertEqual(payload["buckets"]["move"]["bytes"], len(duplicate_payload))
+        self.assertEqual(payload["buckets"]["stay"]["count"], 1)
+        self.assertEqual(payload["buckets"]["stale"]["count"], 1)
+        self.assertEqual(payload["buckets"]["already_applied"]["count"], 1)
+        self.assertEqual(payload["buckets"]["blocked"]["count"], 1)
+        self.assertEqual(payload["total"]["decisions"], 5)
+
+        by_file = {item["file_id"]: item for item in payload["items"]}
+        self.assertEqual(by_file[move_file]["bucket"], "move")
+        self.assertEqual(by_file[stay_file]["bucket"], "stay")
+        self.assertEqual(by_file[stale_file]["bucket"], "stale")
+        self.assertIn(
+            "source changed since analysis", by_file[stale_file]["reason"]
+        )
+        self.assertEqual(by_file[blocked_file]["bucket"], "blocked")
+        self.assertEqual(by_file[applied_file]["bucket"], "already_applied")
+
+        folders = {group["key"]: group for group in payload["groups"]["folder"]}
+        archive_key = str(move_path.parent)
+        self.assertEqual(folders[archive_key]["counts"]["move"], 1)
+        self.assertEqual(folders[archive_key]["counts"]["stale"], 1)
+        self.assertEqual(folders[archive_key]["counts"]["already_applied"], 1)
+        categories = {
+            group["key"]: group for group in payload["groups"]["category"]
+        }
+        self.assertEqual(categories["active_project"]["counts"]["stay"], 1)
+        sources = {
+            group["key"]: group
+            for group in payload["groups"]["decision_source"]
+        }
+        self.assertEqual(sources["llm"]["counts"]["move"], 1)
+        groups = {
+            group["key"]: group
+            for group in payload["groups"]["duplicate_group"]
+        }
+        group_entry = groups[f"group:{group_id}"]
+        self.assertEqual(group_entry["counts"]["move"], 1)
+        self.assertEqual(group_entry["counts"]["stay"], 1)
+        self.assertIn("ungrouped", groups)
+
+        self.assertEqual(self.connection.total_changes, before_changes)
+        for table in tables:
+            after = int(
+                self.connection.execute(
+                    f"SELECT COUNT(*) AS n FROM {table}"
+                ).fetchone()["n"]
+            )
+            self.assertEqual(after, before_counts[table])
+        self.assertFalse(lock_path.exists())
+        self.assertFalse((self.drive / "_QUARANTINE").exists())
+        self.assertTrue(move_path.exists())
+        self.assertEqual(stale_path.read_bytes(), b"changed payload after analysis")
+
+        narrow = preview.build_cleanup_preview(
+            self.connection,
+            drive_root=self.drive,
+            now=NOW,
+            group_by="folder",
+        )
+        self.assertEqual(narrow["preview_id"], payload["preview_id"])
+        self.assertEqual(list(narrow["groups"]), ["folder"])
+        with self.assertRaises(ValueError):
+            preview.build_cleanup_preview(
+                self.connection, drive_root=self.drive, group_by="bad"
+            )
+
+    def test_preview_bound_apply_refuses_stale_snapshot_and_allows_matching(
+        self,
+    ) -> None:
+        changed_path = self.write("Archive/preview-bound.bin", b"approved payload")
+        changed_file = self.add_decision(changed_path, confidence=0.95)
+        decision_id = int(
+            self.connection.execute(
+                "SELECT decision_id FROM triage_decisions WHERE file_id = ?",
+                (changed_file,),
+            ).fetchone()["decision_id"]
+        )
+        first = preview.build_cleanup_preview(
+            self.connection, drive_root=self.drive, now=NOW
+        )
+        self.assertEqual(first["buckets"]["move"]["count"], 1)
+
+        with self.connection:
+            self.connection.execute(
+                "UPDATE triage_decisions SET verdict = 'keep', confidence = 1.0, "
+                "updated_at = ? WHERE decision_id = ?",
+                (schema.utc_now_iso(), decision_id),
+            )
+        with self.assertRaises(preview.StalePreviewError) as raised:
+            executor.execute_quarantine(
+                self.connection,
+                dry_run=False,
+                drive_root=self.drive,
+                batch_id="batch-preview-stale",
+                now=NOW,
+                expected_preview_id=first["preview_id"],
+            )
+        self.assertIn("re-run preview", str(raised.exception))
+        self.assertTrue(changed_path.exists())
+        self.assertEqual(self.actions(), [])
+        self.assertEqual(self.journals(), [])
+
+        refreshed = preview.build_cleanup_preview(
+            self.connection, drive_root=self.drive, now=NOW
+        )
+        self.assertNotEqual(refreshed["preview_id"], first["preview_id"])
+        self.assertEqual(refreshed["buckets"]["stay"]["count"], 1)
+        unchanged_apply = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-preview-unchanged",
+            now=NOW,
+            expected_preview_id=refreshed["preview_id"],
+        )
+        self.assertEqual(unchanged_apply.moved, 0)
+        self.assertEqual(self.actions(), [])
+
+        ok_path = self.write("Archive/preview-ok.bin", b"fresh preview payload")
+        self.add_decision(ok_path, confidence=0.95)
+        matched = preview.build_cleanup_preview(
+            self.connection, drive_root=self.drive, now=NOW
+        )
+        moved = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-preview-matched",
+            now=NOW,
+            expected_preview_id=matched["preview_id"],
+        )
+        self.assertEqual(moved.moved, 1)
+        self.assertFalse(ok_path.exists())
+        self.assertEqual(len(self.actions("batch-preview-matched")), 1)
+
+        disk_path = self.write("Archive/preview-disk.bin", b"disk preview payload")
+        self.add_decision(disk_path, confidence=0.95)
+        disk_preview = preview.build_cleanup_preview(
+            self.connection, drive_root=self.drive, now=NOW
+        )
+        disk_path.write_bytes(b"disk content changed after preview")
+        with self.assertRaises(preview.StalePreviewError):
+            executor.execute_quarantine(
+                self.connection,
+                dry_run=False,
+                drive_root=self.drive,
+                batch_id="batch-preview-disk-stale",
+                now=NOW,
+                expected_preview_id=disk_preview["preview_id"],
+            )
+        self.assertEqual(disk_path.read_bytes(), b"disk content changed after preview")
+        self.assertEqual(self.actions("batch-preview-disk-stale"), [])
+
+    def test_cli_preview_is_read_only_and_rejects_stale_preview_id(self) -> None:
+        missing_db = self.root / "preview-never-created.sqlite3"
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code = cli.main(["preview", "--db", str(missing_db)])
+        self.assertEqual(code, 1)
+        self.assertFalse(missing_db.exists())
+        self.assertTrue(stderr.getvalue().strip())
+
+        path = self.write("Archive/cli-preview.bin", b"cli preview payload")
+        self.add_decision(path, confidence=0.95)
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            code = cli.main(
+                [
+                    "preview",
+                    "--db",
+                    str(self.db_path),
+                    "--drive-root",
+                    str(self.drive),
+                    "--group-by",
+                    "folder",
+                ]
+            )
+        self.assertEqual(code, 0)
+        payload = json.loads(stdout.getvalue())
+        self.assertTrue(payload["dry_run"])
+        self.assertEqual(payload["buckets"]["move"]["count"], 1)
+        self.assertEqual(list(payload["groups"]), ["folder"])
+        preview_id = payload["preview_id"]
+        self.assertEqual(len(preview_id), 64)
+        self.assertFalse((self.drive / "_QUARANTINE").exists())
+        self.assertEqual(self.actions(), [])
+        self.assertEqual(self.journals(), [])
+
+        path.write_bytes(b"cli content changed after preview")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code = cli.main(
+                [
+                    "execute",
+                    "--db",
+                    str(self.db_path),
+                    "--drive-root",
+                    str(self.drive),
+                    "--batch-id",
+                    "batch-cli-preview",
+                    "--apply",
+                    "--preview-id",
+                    preview_id,
+                ]
+            )
+        self.assertEqual(code, 1)
+        self.assertIn("preview is stale", stderr.getvalue())
+        self.assertEqual(self.actions(), [])
+        self.assertEqual(self.journals(), [])
+        self.assertEqual(path.read_bytes(), b"cli content changed after preview")
+
+        with self.assertRaises(ValueError):
+            executor.execute_quarantine(
+                self.connection,
+                dry_run=True,
+                expected_preview_id=123,  # type: ignore[arg-type]
+            )
 
     def test_schema_exposes_quarantine_actions_and_constraints(self) -> None:
         schema.verify_schema(self.connection)

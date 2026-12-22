@@ -32,7 +32,7 @@ placeholders.
 - Path containment, reparse-point, cloud-placeholder, or volume-identity validation
   failures.
 - Loopback server issues: DNS rebinding, `Host`/`Origin` checks, CSP/XSS/rendering,
-  CSRF, approval bypass, or unintended network exposure.
+  CSRF, approval bypass, stale preview/selection binding, or unintended network exposure.
 - Secret leakage into logs, dossiers, SQLite rows, API responses, CLI output, or error
   messages.
 - LLM response validation, prompt/data egress, budget, or retry/circuit-breaker issues.

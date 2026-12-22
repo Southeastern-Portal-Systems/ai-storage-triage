@@ -36,7 +36,8 @@
     ],
     "stale_days": 365,
     "follow_reparse_points": false,
-    "count_hardlinks_once": true
+    "count_hardlinks_once": true,
+    "checkpoint_batch_size": 500
   },
   "drive_priority": [
     {
