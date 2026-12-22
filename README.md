@@ -8,9 +8,9 @@ loopback-only web review console with operator overrides and one-click restores.
 
 **Status:** Phase 6 complete, with mandatory Phase 7A/7B quarantine, guardrail, and pre-live
 safety hardening complete. Optional Phase 7C.1 bounded-memory resumable scan checkpointing
-is complete; grouped cleanup previews/bulk approval (7C.2) and the consolidated adversarial
-regression suite (7C.4) remain future work. Live-drive onboarding is operator-run; automated
-tests never scan a real volume or call a live model endpoint.
+and Phase 7C.2 grouped cleanup previews/bulk approval are complete; the consolidated
+adversarial regression suite (7C.4) remains future work. Live-drive onboarding is
+operator-run; automated tests never scan a real volume or call a live model endpoint.
 
 Operator acceptance and live-drive onboarding: `docs/ACCEPTANCE.md`.
 
@@ -60,9 +60,12 @@ infisical run --path=/ai-storage-triage -- py triage_cli.py triage
 # 5. Review the queue and duplicate comparison cards in the local console
 py triage_server.py --db .runtime/triage.sqlite3
 
-# 6. Preview first; apply only after reviewing planned paths
+# 6. Preview first (read-only, zero writes); apply only after reviewing paths
+py triage_cli.py preview --group-by folder
 py triage_cli.py execute
 py triage_cli.py execute --apply --limit 25
+# optional snapshot binding: pass the preview_id from preview/dry-run
+py triage_cli.py execute --apply --preview-id <preview_id> --limit 25
 ```
 
 `scan.roots` is intentionally empty so no volume is scanned implicitly. Start with one
@@ -90,6 +93,7 @@ triage_executor_journal_*.py     journal records, purge scoping, reconciliation 
 triage_executor_rollback.py      no-overwrite rollback engine
 triage_executor_purge.py         approval-gated purge engine
 triage_executor_verify.py        legacy hash and quarantine-provenance upgrade helpers
+triage_preview.py                read-only grouped cleanup previews and preview fingerprints
 triage_server.py                 loopback-only review API and static frontend host
 triage_cli.py                    scan, analyze, triage, execute, rollback, purge, batches
 frontend/                        index.html, app.js, style.css (safe DOM rendering only)
@@ -189,6 +193,14 @@ upgraded first. `purge_quarantine()` is the only deletion path: it requires `con
 **and** `dry_run=False`, an aged cooling-off period, verified stored hashes and provenance,
 and preserves replacement inventory when a same-path file has changed since quarantine.
 
+`triage_preview.py` adds a strictly read-only grouped dry-run view (`preview` CLI command,
+`GET /api/preview`, and the console **Cleanup preview** panel). It groups by folder,
+category, decision source, and duplicate group, showing move/stay/stale/already-applied/
+blocked counts, bytes, and items while reusing the executor's dry-run guards (zero files
+moved, zero database/journal writes). The returned `preview_id` can be passed to
+`execute --apply --preview-id`; if any previewed item changed, execution refuses before
+mutation and asks for a re-preview, in addition to the per-item 7A.5/7A.14/7A.15 checks.
+
 ```powershell
 py triage_cli.py execute                       # dry run, zero moves
 py triage_cli.py execute --apply --limit 25
@@ -211,10 +223,15 @@ py triage_server.py --db .runtime/triage.sqlite3 --port 8765
 
 The UI shows inventory/duplicate/quarantine totals, a filtered decision queue (verdict,
 drive, category, confidence range, filename/path search), side-by-side duplicate
-comparison cards with the kept copy and reason, and quarantine batches with dry-run or
-confirmed restores. Operator overrides (`keep` / `quarantine` / `review`) are written with
-`decision_source='operator'`; a request to quarantine a protected or reparse path is
-refused by the same guardrails the executor uses, and applied decisions are immutable.
+comparison cards with the kept copy and reason, a read-only grouped cleanup preview, and
+quarantine batches with dry-run or confirmed restores. Operator overrides
+(`keep` / `quarantine` / `review`) are written with `decision_source='operator'`; a request
+to quarantine a protected or reparse path is refused by the same guardrails the executor
+uses, and applied decisions are immutable. Pending queue items can be selected for an
+all-or-nothing bulk override (`POST /api/decisions/bulk-override`), which validates every
+pending ID and re-checks every quarantine target before writing any decision and never
+moves files. Optional bulk `save_rule` logging appends non-executing operator choices to
+`operator_rules.jsonl`; it never edits config or policy.
 
 `frontend/app.js` uses `createElement` and `textContent` only. Filenames and LLM reasons can
 contain HTML/script characters without becoming markup. Rollback endpoints default to a
@@ -232,7 +249,7 @@ py -m unittest tests.test_executor tests.test_server -q
 git diff --check
 ```
 
-The full synthetic suite is 283 tests and uses temporary trees, injected LLM transports,
+The full synthetic suite is 289 tests and uses temporary trees, injected LLM transports,
 and ephemeral loopback-only server bindings. It never scans a live volume or makes a live
 network request.
 

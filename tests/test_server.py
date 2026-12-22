@@ -762,6 +762,327 @@ class ServerTestCase(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertEqual(payload["error"], "invalid_verdict")
 
+    def test_preview_endpoint_groups_buckets_and_is_read_only(self) -> None:
+        move_id, move_path = self.add_file(
+            "move.bin", parent="Archive", content=b"move payload" * 4
+        )
+        stay_id, _stay_path = self.add_file(
+            "keep.bin", parent="Archive", content=b"keep payload"
+        )
+        stale_id, stale_path = self.add_file(
+            "stale.bin", parent="Archive", content=b"stale original"
+        )
+        applied_id, _applied_path = self.add_file(
+            "applied.bin", parent="Other", content=b"applied payload"
+        )
+        self.add_decision(
+            move_id,
+            verdict="quarantine",
+            confidence=0.95,
+            category="stale_installer_or_download",
+        )
+        self.add_decision(
+            stay_id,
+            verdict="keep",
+            confidence=1.0,
+            source="rule",
+            category="active_project",
+        )
+        self.add_decision(
+            stale_id,
+            verdict="quarantine",
+            confidence=0.95,
+            source="rule",
+            category="regenerable_build_artifact",
+        )
+        self.add_decision(
+            applied_id,
+            verdict="quarantine",
+            confidence=0.95,
+            status="applied",
+            category="personal_archive",
+        )
+        stale_path.write_bytes(b"stale content replaced after analysis")
+        tables = (
+            "files",
+            "triage_decisions",
+            "quarantine_actions",
+            "quarantine_journal",
+        )
+        before = {
+            table: int(
+                self.connection.execute(
+                    f"SELECT COUNT(*) AS n FROM {table}"
+                ).fetchone()["n"]
+            )
+            for table in tables
+        }
+        self.start_server()
+
+        status, _headers, payload = self.json_call("GET", "/api/preview")
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["dry_run"])
+        self.assertEqual(len(payload["preview_id"]), 64)
+        self.assertEqual(payload["buckets"]["move"]["count"], 1)
+        self.assertEqual(payload["buckets"]["stay"]["count"], 1)
+        self.assertEqual(payload["buckets"]["stale"]["count"], 1)
+        self.assertEqual(payload["buckets"]["already_applied"]["count"], 1)
+        self.assertEqual(payload["total"]["decisions"], 4)
+        self.assertEqual(
+            set(payload["groups"]),
+            {"folder", "category", "decision_source", "duplicate_group"},
+        )
+        archive_key = str(move_path.parent)
+        folders = {group["key"]: group for group in payload["groups"]["folder"]}
+        self.assertEqual(folders[archive_key]["counts"]["move"], 1)
+        self.assertEqual(folders[archive_key]["counts"]["stay"], 1)
+        self.assertEqual(folders[archive_key]["counts"]["stale"], 1)
+        for table in tables:
+            after = int(
+                self.connection.execute(
+                    f"SELECT COUNT(*) AS n FROM {table}"
+                ).fetchone()["n"]
+            )
+            self.assertEqual(after, before[table])
+        self.assertFalse((self.drive / "_QUARANTINE").exists())
+        self.assertTrue(move_path.exists())
+        self.assertEqual(
+            stale_path.read_bytes(), b"stale content replaced after analysis"
+        )
+
+        status, _headers, grouped = self.json_call(
+            "GET", "/api/preview?group_by=category"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(list(grouped["groups"]), ["category"])
+
+        for query in (
+            "min_confidence=0.5",
+            "group_by=not-a-dimension",
+        ):
+            with self.subTest(query=query):
+                status, _headers, error = self.json_call(
+                    "GET", f"/api/preview?{query}"
+                )
+                self.assertEqual(status, 400)
+                self.assertEqual(error["error"], "invalid_filter")
+
+    def test_bulk_override_is_all_or_nothing_and_validates_pending_ids(
+        self,
+    ) -> None:
+        good1_file, good1_path = self.add_file(
+            "bulk-good-1.txt", content=b"first payload"
+        )
+        good2_file, good2_path = self.add_file(
+            "bulk-good-2.txt", content=b"second payload"
+        )
+        protected_file = self.add_file_row(r"C:\Windows\win.ini")
+        good1 = self.add_decision(good1_file, verdict="review", confidence=0.2)
+        good2 = self.add_decision(good2_file, verdict="review", confidence=0.3)
+        protected = self.add_decision(
+            protected_file, verdict="review", confidence=0.1
+        )
+        self.start_server()
+        rules_file = self.root / "operator_rules.jsonl"
+
+        status, _headers, payload = self.json_call(
+            "POST",
+            "/api/decisions/bulk-override",
+            {
+                "decision_ids": [good1, protected, good2],
+                "verdict": "quarantine",
+                "save_rule": True,
+            },
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(payload["error"], "blocked_by_guardrail")
+        self.assertEqual(payload["decision_id"], protected)
+        for decision_id in (good1, protected, good2):
+            row = self.connection.execute(
+                "SELECT verdict, decision_source, status FROM triage_decisions "
+                "WHERE decision_id = ?",
+                (decision_id,),
+            ).fetchone()
+            self.assertEqual(row["verdict"], "review")
+            self.assertEqual(row["decision_source"], "llm")
+            self.assertEqual(row["status"], "pending")
+        self.assertFalse(rules_file.exists())
+        self.assertEqual(
+            int(
+                self.connection.execute(
+                    "SELECT COUNT(*) AS n FROM quarantine_actions"
+                ).fetchone()["n"]
+            ),
+            0,
+        )
+        self.assertTrue(good1_path.exists())
+        self.assertTrue(good2_path.exists())
+
+        dismissed_file, _ = self.add_file("dismissed.txt", content=b"dismissed")
+        dismissed = self.add_decision(
+            dismissed_file, verdict="review", status="dismissed"
+        )
+        applied_file, _ = self.add_file("applied-bulk.txt", content=b"applied")
+        applied = self.add_decision(applied_file, verdict="quarantine", status="applied")
+
+        status, _headers, payload = self.json_call(
+            "POST",
+            "/api/decisions/bulk-override",
+            {"decision_ids": [good1, dismissed], "verdict": "keep"},
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(payload["error"], "not_pending")
+        self.assertEqual(payload["decision_id"], dismissed)
+
+        status, _headers, payload = self.json_call(
+            "POST",
+            "/api/decisions/bulk-override",
+            {"decision_ids": [good1, applied], "verdict": "keep"},
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(payload["error"], "already_applied")
+        self.assertEqual(payload["decision_id"], applied)
+
+        status, _headers, payload = self.json_call(
+            "POST",
+            "/api/decisions/bulk-override",
+            {"decision_ids": [good1, 999_999], "verdict": "keep"},
+        )
+        self.assertEqual(status, 404)
+        self.assertEqual(payload["error"], "not_found")
+        self.assertEqual(payload["missing_ids"], [999_999])
+        unchanged = self.connection.execute(
+            "SELECT verdict, decision_source FROM triage_decisions "
+            "WHERE decision_id = ?",
+            (good1,),
+        ).fetchone()
+        self.assertEqual(unchanged["verdict"], "review")
+        self.assertEqual(unchanged["decision_source"], "llm")
+
+        for bad_ids in ([], [good1, good1], [True], ["1"]):
+            with self.subTest(bad_ids=bad_ids):
+                status, _headers, error = self.json_call(
+                    "POST",
+                    "/api/decisions/bulk-override",
+                    {"decision_ids": bad_ids, "verdict": "keep"},
+                )
+                self.assertEqual(status, 400)
+                self.assertEqual(error["error"], "invalid_decision_ids")
+
+        status, _headers, payload = self.json_call(
+            "POST",
+            "/api/decisions/bulk-override",
+            {
+                "decision_ids": [good1, good2],
+                "verdict": "quarantine",
+                "reason": "bulk verified stale downloads",
+                "save_rule": True,
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["count"], 2)
+        self.assertTrue(payload["rule_saved"])
+        self.assertEqual(len(payload["decisions"]), 2)
+        for decision in payload["decisions"]:
+            self.assertEqual(decision["verdict"], "quarantine")
+            self.assertEqual(decision["confidence"], 1.0)
+            self.assertEqual(decision["decision_source"], "operator")
+            self.assertEqual(decision["decision_status"], "pending")
+            self.assertIn("bulk verified", decision["reason"])
+        rows = self.connection.execute(
+            "SELECT d.decision_id, d.source_content_generation, "
+            "       f.content_generation, d.source_content_identity "
+            "FROM triage_decisions d JOIN files f ON f.file_id = d.file_id "
+            "WHERE d.decision_id IN (?, ?)",
+            (good1, good2),
+        ).fetchall()
+        for row in rows:
+            self.assertEqual(
+                row["source_content_generation"], row["content_generation"]
+            )
+            self.assertIsNotNone(row["source_content_identity"])
+        records = [
+            json.loads(line)
+            for line in rules_file.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        self.assertEqual(
+            {record["source_decision_id"] for record in records}, {good1, good2}
+        )
+        self.assertTrue(all(record["verdict"] == "quarantine" for record in records))
+        self.assertTrue(good1_path.exists())
+        self.assertTrue(good2_path.exists())
+        self.assertEqual(
+            int(
+                self.connection.execute(
+                    "SELECT COUNT(*) AS n FROM quarantine_actions"
+                ).fetchone()["n"]
+            ),
+            0,
+        )
+
+    def test_bulk_override_rechecks_policy_and_writer_lock(self) -> None:
+        good_file, good_path = self.add_file(
+            "policy-good.txt", content=b"policy good"
+        )
+        custom_file, custom_path = self.add_file(
+            "kept.txt", parent="CustomKeep", content=b"policy custom"
+        )
+        good_decision = self.add_decision(good_file, verdict="review")
+        custom_decision = self.add_decision(custom_file, verdict="review")
+        policy = guardrails.GuardrailPolicy(
+            extra_deny=(str(self.drive / "CustomKeep"),)
+        )
+        self.start_server(policy=policy)
+
+        status, _headers, payload = self.json_call(
+            "POST",
+            "/api/decisions/bulk-override",
+            {
+                "decision_ids": [good_decision, custom_decision],
+                "verdict": "quarantine",
+            },
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(payload["error"], "blocked_by_guardrail")
+        self.assertEqual(payload["decision_id"], custom_decision)
+        for decision_id in (good_decision, custom_decision):
+            row = self.connection.execute(
+                "SELECT verdict, decision_source FROM triage_decisions "
+                "WHERE decision_id = ?",
+                (decision_id,),
+            ).fetchone()
+            self.assertEqual(row["verdict"], "review")
+            self.assertEqual(row["decision_source"], "llm")
+        self.assertTrue(good_path.exists())
+        self.assertTrue(custom_path.exists())
+
+        with schema.writer_lock(self.connection):
+            status, _headers, payload = self.json_call(
+                "POST",
+                "/api/decisions/bulk-override",
+                {"decision_ids": [good_decision], "verdict": "keep"},
+            )
+            self.assertEqual(status, 409)
+            self.assertEqual(payload["error"], "busy")
+            unchanged = self.connection.execute(
+                "SELECT verdict, decision_source FROM triage_decisions "
+                "WHERE decision_id = ?",
+                (good_decision,),
+            ).fetchone()
+            self.assertEqual(unchanged["verdict"], "review")
+            self.assertEqual(unchanged["decision_source"], "llm")
+
+        status, _headers, payload = self.json_call(
+            "POST",
+            "/api/decisions/bulk-override",
+            {"decision_ids": [good_decision], "verdict": "keep"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["count"], 1)
+        self.assertEqual(payload["decisions"][0]["verdict"], "keep")
+        self.assertEqual(payload["decisions"][0]["decision_source"], "operator")
+
     def test_override_guard_uses_shared_contract_and_custom_policy(self) -> None:
         target = self.root / "OverrideTarget"
         target.mkdir(parents=True, exist_ok=True)

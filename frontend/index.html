@@ -83,6 +83,16 @@
         </div>
       </form>
 
+      <div id="bulk-bar" class="bulk-bar">
+        <span id="bulk-count" class="muted">No decisions selected</span>
+        <div class="bulk-bar__actions">
+          <button id="bulk-keep" class="button button--ghost button--small" type="button" disabled>Keep selected</button>
+          <button id="bulk-quarantine" class="button button--warn button--small" type="button" disabled>Queue selected for quarantine</button>
+          <button id="bulk-review" class="button button--ghost button--small" type="button" disabled>Send selected to review</button>
+          <button id="bulk-clear" class="button button--ghost button--small" type="button" disabled>Clear</button>
+        </div>
+      </div>
+
       <div id="queue" class="queue" aria-live="polite"></div>
 
       <nav class="pager" aria-label="Queue pages">
@@ -90,6 +100,30 @@
         <span id="page-label" class="muted">Page 1</span>
         <button id="page-next" class="button button--ghost" type="button">Next</button>
       </nav>
+    </section>
+
+    <section class="panel" aria-labelledby="preview-heading">
+      <div class="section-heading">
+        <div>
+          <h2 id="preview-heading">Cleanup preview</h2>
+          <p class="muted">Read-only dry run grouped by folder, category, source, or duplicate group. Previewing never moves or writes files.</p>
+        </div>
+        <div class="preview-controls">
+          <label class="field field--compact">
+            <span>Group by</span>
+            <select id="preview-group">
+              <option value="folder">Folder</option>
+              <option value="category">Category</option>
+              <option value="decision_source">Decision source</option>
+              <option value="duplicate_group">Duplicate group</option>
+            </select>
+          </label>
+          <button id="preview-refresh" class="button button--ghost" type="button">Refresh preview</button>
+        </div>
+      </div>
+      <p id="preview-meta" class="muted" role="status" aria-live="polite">Loading preview…</p>
+      <div id="preview-buckets" class="preview-buckets"></div>
+      <div id="preview-groups" class="preview-groups" aria-live="polite"></div>
     </section>
 
     <section class="panel" aria-labelledby="quarantine-heading">

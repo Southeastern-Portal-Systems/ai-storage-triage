@@ -446,6 +446,27 @@ def connect_database(
     return connection
 
 
+def connect_readonly_database(
+    db_path: str | Path, *, timeout: float = 30.0
+) -> sqlite3.Connection:
+    """Open an existing database in SQLite read-only mode.
+
+    Used by read-only preview commands so they cannot create a database, write
+    schema metadata, or change journal mode.  The caller closes the connection.
+    """
+
+    path = Path(db_path).expanduser().resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"database not found: {path}")
+    connection = sqlite3.connect(
+        f"{path.as_uri()}?mode=ro", uri=True, timeout=timeout
+    )
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA busy_timeout = 5000")
+    connection.execute("PRAGMA foreign_keys = ON")
+    return connection
+
+
 def _table_columns(connection: sqlite3.Connection, table: str) -> set[str]:
     return {
         str(row[1])

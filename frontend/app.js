@@ -28,6 +28,8 @@ const state = {
   drivesKey: "",
   categoriesKey: "",
   lastQueue: null,
+  selected: new Set(),
+  preview: null,
 };
 
 const els = {
@@ -51,6 +53,16 @@ const els = {
   pagePrev: document.getElementById("page-prev"),
   pageNext: document.getElementById("page-next"),
   pageLabel: document.getElementById("page-label"),
+  bulkCount: document.getElementById("bulk-count"),
+  bulkKeep: document.getElementById("bulk-keep"),
+  bulkQuarantine: document.getElementById("bulk-quarantine"),
+  bulkReview: document.getElementById("bulk-review"),
+  bulkClear: document.getElementById("bulk-clear"),
+  previewGroup: document.getElementById("preview-group"),
+  previewRefresh: document.getElementById("preview-refresh"),
+  previewMeta: document.getElementById("preview-meta"),
+  previewBuckets: document.getElementById("preview-buckets"),
+  previewGroups: document.getElementById("preview-groups"),
   batches: document.getElementById("batches"),
   batchesRefresh: document.getElementById("batches-refresh"),
   toast: document.getElementById("toast"),
@@ -493,7 +505,51 @@ async function overrideDecision(decisionId, verdict, filename) {
     body: { verdict, reason: "web console override" },
   });
   showToast(`Decision #${decisionId} set to ${verdict}.`, "ok");
-  await Promise.all([loadSummary(), loadQueue()]);
+  await Promise.all([loadSummary(), loadQueue(), loadPreview()]);
+}
+
+function updateBulkBar() {
+  const count = state.selected.size;
+  if (els.bulkCount) {
+    els.bulkCount.textContent =
+      count === 0 ? "No decisions selected" : `${count} pending decision(s) selected`;
+  }
+  const disabled = count === 0;
+  for (const button of [els.bulkKeep, els.bulkQuarantine, els.bulkReview, els.bulkClear]) {
+    if (button) {
+      button.disabled = disabled;
+    }
+  }
+}
+
+async function bulkOverride(verdict) {
+  const ids = Array.from(state.selected).sort((a, b) => a - b);
+  if (!ids.length) {
+    return;
+  }
+  if (verdict === "quarantine") {
+    const confirmed = window.confirm(
+      `Queue ${ids.length} selected pending decision(s) for quarantine?\n\n` +
+        "This only writes pending operator decisions; the separate CLI execute --apply " +
+        "still re-checks guardrails and preview freshness before moving anything.",
+    );
+    if (!confirmed) {
+      return;
+    }
+  }
+  const data = await api("/api/decisions/bulk-override", {
+    method: "POST",
+    body: {
+      decision_ids: ids,
+      verdict,
+      reason: "web console bulk override",
+    },
+  });
+  const count = Number(data && data.count ? data.count : ids.length);
+  state.selected.clear();
+  updateBulkBar();
+  showToast(`${count} decision(s) set to ${verdict}. No files were moved.`, "ok");
+  await Promise.all([loadSummary(), loadQueue(), loadPreview()]);
 }
 
 function renderQueueItem(item) {
@@ -540,6 +596,26 @@ function renderQueueItem(item) {
 
   const actions = element("div", "queue-item__actions");
   const locked = item.decision_status === "applied" || item.file_status === "quarantined";
+  if (!locked && item.decision_status === "pending") {
+    const selectLabel = element("label", "select-toggle");
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.checked = state.selected.has(item.decision_id);
+    checkbox.setAttribute(
+      "aria-label",
+      `Select decision ${item.decision_id} for a bulk operator choice`,
+    );
+    checkbox.addEventListener("change", () => {
+      if (checkbox.checked) {
+        state.selected.add(item.decision_id);
+      } else {
+        state.selected.delete(item.decision_id);
+      }
+      updateBulkBar();
+    });
+    append(selectLabel, checkbox, element("span", null, "Select"));
+    actions.appendChild(selectLabel);
+  }
   actions.appendChild(
     actionButton(
       "Keep",
@@ -600,6 +676,18 @@ function renderQueue(data) {
   state.page = data.page;
   state.total = data.total;
   state.totalPages = data.total_pages;
+  const pendingIds = new Set(
+    data.items
+      .filter(
+        (item) =>
+          item.decision_status === "pending" && item.file_status !== "quarantined",
+      )
+      .map((item) => item.decision_id),
+  );
+  state.selected = new Set(
+    Array.from(state.selected).filter((decisionId) => pendingIds.has(decisionId)),
+  );
+  updateBulkBar();
   clear(els.queue);
 
   els.queueCount.textContent = `${formatNumber(data.total)} matching`;
@@ -673,6 +761,132 @@ async function loadSummary() {
   const data = await api("/api/summary");
   renderSummary(data);
   return data;
+}
+
+/* ------------------------------------------------------------------ */
+/* Grouped cleanup preview                                             */
+/* ------------------------------------------------------------------ */
+
+const PREVIEW_BUCKETS = [
+  { key: "move", label: "Moves", badge: "quarantine" },
+  { key: "stay", label: "Stays", badge: "keep" },
+  { key: "stale", label: "Stale", badge: "review" },
+  { key: "already_applied", label: "Already applied", badge: "applied" },
+  { key: "blocked", label: "Blocked", badge: "unassigned" },
+];
+
+const PREVIEW_BUCKET_META = Object.fromEntries(
+  PREVIEW_BUCKETS.map((entry) => [entry.key, entry]),
+);
+
+function previewBucketCard(bucket, totals) {
+  const info = totals[bucket.key] || { count: 0, bytes: 0 };
+  const card = element("div", `preview-bucket preview-bucket--${bucket.key}`);
+  append(
+    card,
+    element("span", "preview-bucket__label", bucket.label),
+    element(
+      "strong",
+      "preview-bucket__count",
+      `${formatNumber(info.count)} · ${formatBytes(info.bytes)}`,
+    ),
+  );
+  return card;
+}
+
+function renderPreviewItem(item) {
+  const meta = PREVIEW_BUCKET_META[item.bucket] || {
+    label: item.bucket || "item",
+    badge: "neutral",
+  };
+  const row = element("div", "preview-item");
+  const head = element("div", "preview-item__head");
+  append(
+    head,
+    badge(meta.badge, meta.label),
+    element("span", "preview-item__size", formatBytes(item.size_bytes)),
+    element("span", "preview-item__source", item.decision_source || "source"),
+  );
+  append(
+    row,
+    head,
+    element("p", "preview-item__path", item.abs_path || "(no path)"),
+    element("p", "preview-item__reason", item.reason || "No reason recorded."),
+  );
+  return row;
+}
+
+function renderPreviewGroups() {
+  if (!els.previewGroups) {
+    return;
+  }
+  clear(els.previewGroups);
+  const data = state.preview;
+  if (!data) {
+    return;
+  }
+  const dimension = els.previewGroup ? els.previewGroup.value : "folder";
+  const entries = ((data.groups || {})[dimension] || []).slice();
+  if (!entries.length) {
+    els.previewGroups.appendChild(
+      element("p", "muted", "No decisions to group for this preview."),
+    );
+    return;
+  }
+  for (const entry of entries) {
+    const details = element("details", "preview-group");
+    details.open = true;
+    const counts = entry.counts || {};
+    const bytes = entry.bytes || {};
+    const summary = element(
+      "summary",
+      "preview-group__summary",
+      `${entry.label} · ${formatNumber(entry.items.length)} decision(s) · ` +
+        `move ${formatNumber(counts.move || 0)} (${formatBytes(bytes.move || 0)}) · ` +
+        `stay ${formatNumber(counts.stay || 0)} · stale ${formatNumber(counts.stale || 0)} · ` +
+        `applied ${formatNumber(counts.already_applied || 0)} · blocked ${formatNumber(
+          counts.blocked || 0,
+        )}`,
+    );
+    const list = element("div", "preview-group__items");
+    for (const item of entry.items) {
+      list.appendChild(renderPreviewItem(item));
+    }
+    append(details, summary, list);
+    els.previewGroups.appendChild(details);
+  }
+}
+
+function renderPreview(data) {
+  state.preview = data;
+  if (!els.previewBuckets || !els.previewMeta) {
+    return;
+  }
+  const totals = data.buckets || {};
+  const total = data.total || { decisions: 0, bytes: 0 };
+  const shortId = data.preview_id ? String(data.preview_id).slice(0, 12) : "unknown";
+  els.previewMeta.textContent =
+    `Dry run · zero writes · ${formatNumber(total.decisions)} decision(s) · ` +
+    `${formatBytes(total.bytes)} total · preview ${shortId}…`;
+  clear(els.previewBuckets);
+  for (const bucket of PREVIEW_BUCKETS) {
+    els.previewBuckets.appendChild(previewBucketCard(bucket, totals));
+  }
+  renderPreviewGroups();
+}
+
+async function loadPreview() {
+  try {
+    const data = await api("/api/preview");
+    renderPreview(data);
+    return data;
+  } catch (error) {
+    if (els.previewMeta) {
+      els.previewMeta.textContent =
+        `Preview unavailable: ${error && error.message ? error.message : "request failed"}`;
+    }
+    throw error;
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -940,6 +1154,39 @@ function wire() {
     refreshAll().catch((error) => showToast(error.message, "error"));
   });
 
+  els.bulkKeep.addEventListener(
+    "click",
+    guard(async () => {
+      await bulkOverride("keep");
+    }),
+  );
+  els.bulkQuarantine.addEventListener(
+    "click",
+    guard(async () => {
+      await bulkOverride("quarantine");
+    }),
+  );
+  els.bulkReview.addEventListener(
+    "click",
+    guard(async () => {
+      await bulkOverride("review");
+    }),
+  );
+  els.bulkClear.addEventListener("click", () => {
+    state.selected.clear();
+    renderQueue(state.lastQueue || { items: [], page: state.page, total: state.total, total_pages: state.totalPages });
+  });
+
+  els.previewGroup.addEventListener("change", () => {
+    renderPreviewGroups();
+  });
+  els.previewRefresh.addEventListener(
+    "click",
+    guard(async () => {
+      await loadPreview();
+    }),
+  );
+
   els.batchesRefresh.addEventListener("click", () => {
     loadBatches().catch((error) => showToast(error.message, "error"));
   });
@@ -947,7 +1194,12 @@ function wire() {
 
 async function refreshAll() {
   setStatus("busy", "Refreshing…");
-  const results = await Promise.allSettled([loadSummary(), loadQueue(), loadBatches()]);
+  const results = await Promise.allSettled([
+    loadSummary(),
+    loadQueue(),
+    loadPreview(),
+    loadBatches(),
+  ]);
   const failure = results.find((result) => result.status === "rejected");
   if (failure) {
     throw failure.reason;

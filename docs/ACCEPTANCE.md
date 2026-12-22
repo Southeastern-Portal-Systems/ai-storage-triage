@@ -18,6 +18,7 @@ Phase 7 hardening)
 |---|---|
 | Server binds strictly to `127.0.0.1` | `create_server()` rejects any other host; `TriageHTTPServer` address is asserted in `tests/test_server.py` |
 | Summary, filtered queue, override, batches, rollback APIs | `triage_server.py`; endpoint tests |
+| Read-only grouped preview and bulk pending override | `triage_preview.py`, `GET /api/preview`, `POST /api/decisions/bulk-override`; endpoint and CLI tests |
 | Filenames and LLM text render as plain text | registry test keeps `<img src=x onerror=...>.txt` and `<script>...` intact as JSON data; `frontend/app.js` contains no markup sinks and uses `textContent`/`createElement` |
 | Duplicate comparison cards | queue response carries every group copy, kept flag, size, drive, and reason; frontend renders one card per copy |
 | Filters by drive, category, confidence, verdict, search | query builder + `test_queue_filters_pagination_and_duplicate_comparison` |
@@ -51,6 +52,18 @@ Live-drive acceptance in Sections 6–7 is operator-run by design.
   move, so the API check is defense in depth, not the only gate.
 - **Applied decisions are immutable.** Once a decision has been executed or its
   file is already quarantined, the override endpoint returns `409`.
+- **Previews are read-only.** `GET /api/preview`, `preview`, and dry-run `execute`
+  perform zero database, filesystem, or journal writes. Preview groups move/stay/
+  stale/already-applied/blocked items by folder, category, decision source, and
+  duplicate group with counts and bytes.
+- **Bulk overrides never move files.** `POST /api/decisions/bulk-override` accepts
+  only pending decision IDs, validates every ID and guardrail-rechecks every
+  quarantine target before writing anything, and is all-or-nothing. It is audited
+  like single overrides and still requires a separate CLI `execute --apply`.
+- **Stale previews require re-preview.** `preview_id` fingerprints the previewed
+  rows and dry-run outcomes. Passing a stale ID to `execute --apply --preview-id`
+  refuses before any journal or filesystem mutation; per-item freshness and
+  content-identity checks still run on every apply.
 - **Dry-run rollback default.** `POST /api/.../rollback` with an empty body only
   previews. A real restore requires both `{"dry_run": false, "confirm": true}`.
 - **No purge in the UI.** Permanent deletion remains a CLI-only, approval-gated
@@ -83,7 +96,9 @@ All endpoints are relative to `http://127.0.0.1:<port>`.
 | `GET` | `/api/health` | Liveness plus bound host and database name | no |
 | `GET` | `/api/summary` | Active/scanned bytes, reclaimable bytes, quarantined bytes, verdict/category/status counts, latest scan | no |
 | `GET` | `/api/queue` | Paginated decisions joined with file metadata and duplicate-group copies | no |
+| `GET` | `/api/preview` | Read-only grouped cleanup preview (`dry_run` by definition) | no |
 | `POST` | `/api/decisions/<id>/override` | Operator verdict (`keep`, `quarantine`, `review`), optional rule log | yes |
+| `POST` | `/api/decisions/bulk-override` | All-or-nothing pending-decision bulk override; never moves files | yes |
 | `GET` | `/api/quarantine/batches` | Batch live counts/bytes and status totals | no |
 | `GET` | `/api/quarantine/batches/<id>` | Every action in one batch | no |
 | `POST` | `/api/quarantine/batches/<id>/rollback` | Preview (default) or restore a batch | yes, gated |
@@ -109,6 +124,40 @@ All endpoints are relative to `http://127.0.0.1:<port>`.
 with the target's parent path prefix, verdict, timestamp, and source decision id.
 It records operator intent; it does not silently rewrite config or replay past
 decisions.
+
+### Preview query parameters
+
+`/api/preview` accepts optional `min_confidence` (cannot be below `0.90`; default
+`0.90`), `limit`, and `group_by` (`folder`, `category`, `decision_source`,
+`duplicate_group`, or `all`). The response includes `preview_id`, bucket counts/bytes
+(`move`, `stay`, `stale`, `already_applied`, `blocked`), exact items, and group views.
+Nothing is moved or written.
+
+### Bulk override body
+
+```json
+{
+  "decision_ids": [12, 18, 22],
+  "verdict": "quarantine",
+  "reason": "operator verified these stale downloads",
+  "save_rule": false
+}
+```
+
+Every ID must exist, be `pending`, and not already be applied/quarantined. When the
+verdict is `quarantine`, every target is re-checked against the shared guardrail
+contract before any decision is written. Any failure returns an error and leaves all
+decision rows untouched. Optional `save_rule: true` appends one non-executing operator
+rule line per decision; it never edits config. Bulk approval never moves files; run
+`execute --preview-id <id>` / `execute --apply --limit <n>` separately.
+
+### Preview-to-apply binding
+
+`preview` and dry-run `execute` print a `preview_id`. Passing it to
+`execute --apply --preview-id <id>` makes the entire apply refuse before any journal
+or filesystem mutation if any previewed row or dry-run outcome changed; run `preview`
+again and review the new snapshot. Per-item freshness and content-identity checks
+(7A.5/7A.14/7A.15) still apply even without `--preview-id`.
 
 ### Rollback body
 
@@ -150,7 +199,15 @@ fails loudly if the database is from an incompatible install.
 4. **Duplicate comparison** — for a group decision, expand “Compare N copies” to
    see every copy, its drive/size, its verdict and reason, and a `canonical` badge
    on the kept copy. If no copy is kept, the card says so instead of guessing.
-5. **Quarantine batches** — live count/bytes and move timestamps. “Show
+5. **Cleanup preview** — a read-only dry run grouped by folder, category, decision
+   source, or duplicate group. Buckets show move/stay/stale/already-applied/blocked
+   counts and bytes; expanding a group lists exact paths and reasons. Previewing
+   writes nothing and moves nothing.
+6. **Bulk pending choices** — select pending decision checkboxes and use Keep
+   selected, Queue selected for quarantine, or Send selected to review. The server
+   validates all IDs and guardrail-checks every quarantine target before writing;
+   no files move from the console.
+7. **Quarantine batches** — live count/bytes and move timestamps. “Show
    quarantined files” lists each action. “Dry-run restore” previews; “Restore
    batch” asks for confirmation and never overwrites an existing original file.
    A single action can be restored from its row.
@@ -202,18 +259,26 @@ not the only copy of anything.
    Filter to `review`, inspect evidence, use duplicate comparison cards, and
    override only what you have verified. Overrides never move files.
 
-5. **Preview execution.** The default is a dry run:
+5. **Preview execution.** The default is a dry run; `preview` is the read-only
+   grouped view:
 
    ```powershell
+   py triage_cli.py preview --group-by folder
    py triage_cli.py execute
    ```
 
    Confirm every planned path is inside the intended drive and above the
-   confidence gate. Then apply, optionally with a small limit for the first pass:
+   confidence gate, and review stale/already-applied/blocked buckets. Then apply,
+   optionally binding to the preview snapshot and using a small limit for the first
+   pass:
 
    ```powershell
    py triage_cli.py execute --apply --limit 25
+   py triage_cli.py execute --apply --preview-id <preview_id> --limit 25
    ```
+
+   If `--preview-id` reports a stale preview, re-run `preview` (or dry-run
+   `execute`) and review the changed items before applying again.
 
 6. **Verify and roll back if needed.** In the console, open **Quarantine
    batches**, dry-run the restore, then restore the batch if anything looks
@@ -254,7 +319,7 @@ py -m unittest tests.test_server -v
 git diff --check
 ```
 
-Expected: the full discovery suite is green (277 tests at time of writing; the count may
+Expected: the full discovery suite is green (289 tests at time of writing; the count may
 grow). The suite covers the console contract, including:
 
 - loopback binding and rejection of `0.0.0.0` / `localhost` / LAN hosts;
@@ -263,6 +328,10 @@ grow). The suite covers the console contract, including:
 - static allow-list and traversal rejection;
 - safe round-trip of `<img src=x onerror=alert(1)>.txt` and script-like reasons;
 - summary math, queue pagination/filters, duplicate comparison payloads;
+- read-only grouped preview buckets/groups and zero-write assertions;
+- bulk pending-decision all-or-nothing validation, guardrail re-checks, audit
+  fields, optional rule logging, and no file movement;
+- stale preview fingerprint refusal and re-preview requirement;
 - operator override persistence and `operator_rules.jsonl` logging;
 - protected-path and already-applied override refusal;
 - quarantine batch listing, dry-run, approval gate, batch restore;
@@ -294,6 +363,8 @@ any; no whitespace errors.
 | Empty queue | no decisions for the selected filter | switch verdict to All or run `scan → analyze → triage` |
 | Summary shows zero bytes | scan roots empty or all files protected | confirm `--roots` and the deny-list |
 | Override returns `blocked_by_guardrail` | target is a protected/reparse/cloud path | leave it; the deny-list is immutable |
+| Bulk override returns `not_pending` / `already_applied` | one selected ID is no longer pending | refresh the queue; bulk choices only apply to pending IDs |
+| `--preview-id` reports a stale preview | a previewed row or file changed after preview | re-run `preview`, review the changed items, and retry with the new ID |
 
 ---
 
