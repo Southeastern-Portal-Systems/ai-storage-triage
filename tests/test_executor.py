@@ -4053,6 +4053,135 @@ class ExecutorTestCase(unittest.TestCase):
         self.assertEqual(self.actions(), [])
 
 
+    def test_decision_changed_after_selection_is_not_moved(self) -> None:
+        path = self.write("Archive/changed-decision.bin", b"payload")
+        file_id = self.add_decision(path)
+        original_evaluate = executor._evaluate_source
+        changed = {"done": False}
+
+        def evaluate_then_override(*args: object, **kwargs: object):
+            state, reason = original_evaluate(*args, **kwargs)
+            if not changed["done"]:
+                changed["done"] = True
+                with self.connection:
+                    self.connection.execute(
+                        "UPDATE triage_decisions SET verdict = 'keep', "
+                        "decision_source = 'operator', confidence = 1.0, "
+                        "reason = 'operator keep', updated_at = ? WHERE file_id = ?",
+                        (schema.utc_now_iso(), file_id),
+                    )
+            return state, reason
+
+        with mock.patch.object(
+            executor, "_evaluate_source", side_effect=evaluate_then_override
+        ):
+            result = executor.execute_quarantine(
+                self.connection,
+                dry_run=False,
+                drive_root=self.drive,
+                batch_id="batch-changed-decision",
+                now=NOW,
+            )
+
+        self.assertEqual(result.skipped, 1)
+        self.assertEqual(result.moved, 0)
+        self.assertTrue(path.exists())
+        self.assertEqual(self.actions("batch-changed-decision"), [])
+        row = self.decision(file_id)
+        self.assertEqual(row["verdict"], "keep")
+        self.assertEqual(row["decision_source"], "operator")
+        self.assertEqual(row["status"], "pending")
+
+    def test_executor_rejects_non_boolean_gates_before_mutation(self) -> None:
+        path = self.write("Archive/bool-gate.bin", b"payload")
+        file_id = self.add_decision(path)
+        with self.assertRaises(ValueError):
+            executor.execute_quarantine(
+                self.connection,
+                dry_run="false",  # type: ignore[arg-type]
+                drive_root=self.drive,
+                batch_id="batch-bool",
+            )
+        with self.assertRaises(ValueError):
+            executor.purge_quarantine(
+                self.connection,
+                confirm="false",  # type: ignore[arg-type]
+                dry_run=False,
+                batch_id="batch-bool",
+            )
+        with self.assertRaises(ValueError):
+            executor.purge_quarantine(
+                self.connection,
+                confirm=True,
+                dry_run="false",  # type: ignore[arg-type]
+                batch_id="batch-bool",
+            )
+        with self.assertRaises(ValueError):
+            executor.rollback_batch(
+                self.connection,
+                "batch-bool",
+                dry_run="false",  # type: ignore[arg-type]
+            )
+        with self.assertRaises(ValueError):
+            executor.verify_quarantine_hashes(
+                self.connection,
+                dry_run="false",  # type: ignore[arg-type]
+            )
+        self.assertTrue(path.exists())
+        self.assertEqual(self.actions(), [])
+        self.assertEqual(self.decision(file_id)["status"], "pending")
+
+    def test_directory_at_quarantine_source_blocks_without_missing_update(self) -> None:
+        original = self.write("Archive/dir-source.bin", b"payload")
+        file_id = self.add_decision(original)
+        moved = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-dir-source",
+            now=NOW,
+        )
+        self.assertEqual(moved.moved, 1)
+        source = Path(moved.items[0].quarantine_path)
+        source.unlink()
+        source.mkdir()
+
+        rollback = executor.rollback_batch(
+            self.connection,
+            "batch-dir-source",
+            dry_run=False,
+            now=NOW,
+        )
+        self.assertEqual(rollback.blocked, 1)
+        self.assertEqual(rollback.restored, 0)
+        self.assertTrue(source.is_dir())
+        self.assertFalse(original.exists())
+        action = self.actions("batch-dir-source")[0]
+        self.assertEqual(action["status"], "quarantined")
+
+        aged = schema.to_utc_iso((NOW - timedelta(days=31)).timestamp())
+        self.connection.execute(
+            "UPDATE quarantine_actions SET moved_at = ? WHERE batch_id = ?",
+            (aged, "batch-dir-source"),
+        )
+        self.connection.commit()
+        purged = executor.purge_quarantine(
+            self.connection,
+            batch_id="batch-dir-source",
+            older_than_days=30,
+            confirm=True,
+            dry_run=False,
+            now=NOW,
+        )
+        self.assertEqual(purged.blocked, 1)
+        self.assertEqual(purged.purged, 0)
+        self.assertTrue(source.is_dir())
+        self.assertEqual(
+            self.actions("batch-dir-source")[0]["status"], "quarantined"
+        )
+        self.assertEqual(self.file_status(file_id), "quarantined")
+
+
 class ExecutorDecompositionTests(unittest.TestCase):
     def test_facade_keeps_public_and_patchable_executor_api(self) -> None:
         expected = (

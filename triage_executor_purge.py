@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import stat
 from collections.abc import Iterable
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
@@ -24,6 +25,7 @@ from triage_executor_models import (
     DEFAULT_PURGE_AFTER_DAYS,
     QuarantineItem,
     QuarantineResult,
+    _require_bool,
     executor_facade,
 )
 from triage_executor_paths import _validated_action_provenance, validate_batch_id
@@ -48,6 +50,8 @@ def purge_quarantine(
     single-writer lock for the whole operation.
     """
 
+    confirm = _require_bool(confirm, "confirm")
+    dry_run = _require_bool(dry_run, "dry_run")
     if float(older_than_days) < 0:
         raise ValueError("older_than_days must be non-negative")
     if batch_id is not None:
@@ -76,6 +80,8 @@ def _purge_quarantine_locked(
     policy: guardrails.GuardrailPolicy | None,
     now: datetime | None,
 ) -> QuarantineResult:
+    confirm = _require_bool(confirm, "confirm")
+    dry_run = _require_bool(dry_run, "dry_run")
     if float(older_than_days) < 0:
         raise ValueError("older_than_days must be non-negative")
     validated_filter = (
@@ -114,7 +120,7 @@ def _purge_quarantine_locked(
     sql += " ORDER BY moved_at, action_id"
     rows = connection.execute(sql, params).fetchall()
 
-    approved = bool(confirm) and not dry_run
+    approved = confirm is True and dry_run is False
     items: list[QuarantineItem] = []
 
     for row in rows:
@@ -219,7 +225,9 @@ def _purge_quarantine_locked(
             )
             continue
 
-        if not os.path.isfile(source):
+        try:
+            source_info = os.lstat(source)
+        except FileNotFoundError:
             items.append(
                 QuarantineItem(
                     file_id=file_id,
@@ -238,6 +246,30 @@ def _purge_quarantine_locked(
                             "WHERE action_id = ?",
                             (action_id,),
                         )
+            continue
+        except OSError:
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=original,
+                    quarantine_path=source,
+                    size_bytes=size,
+                    status="blocked",
+                    reason="quarantined path is not readable",
+                )
+            )
+            continue
+        if not stat.S_ISREG(source_info.st_mode):
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=original,
+                    quarantine_path=source,
+                    size_bytes=size,
+                    status="blocked",
+                    reason="quarantined path is not a regular file",
+                )
+            )
             continue
 
         verify_state, verify_reason = executor_facade()._verify_stored_quarantine_source(

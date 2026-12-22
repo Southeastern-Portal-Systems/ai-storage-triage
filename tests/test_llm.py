@@ -748,6 +748,53 @@ class LlmTestCase(unittest.TestCase):
         self.assertEqual(rows[first]["verdict"], "keep")
         self.assertEqual(rows[second]["verdict"], "quarantine")
 
+    def test_batch_status_is_durable_across_connection_reopen(self) -> None:
+        first = self.add_file("one.txt")
+        second = self.add_file("two.txt")
+        batches = [self.batch(0, [first]), self.batch(1, [second])]
+        transport = RecordedTransport(
+            [chat_response(verdicts=[verdict(f"file:{first}")])]
+        )
+        first_run = self.run_batches(
+            batches, transport, max_requests_per_run=1
+        )
+        self.assertEqual(first_run.batches_completed, 1)
+        self.assertEqual(first_run.stopped_reason, "request_budget")
+
+        reopened = schema.connect_database(self.root / "triage.sqlite3")
+        self.addCleanup(reopened.close)
+        rows = reopened.execute(
+            "SELECT status FROM llm_batches ORDER BY batch_id"
+        ).fetchall()
+        statuses = {row["status"] for row in rows}
+        self.assertEqual(statuses, {"completed", "skipped_budget"})
+
+        second_transport = RecordedTransport(
+            [chat_response(verdicts=[verdict(f"file:{second}")])]
+        )
+        settings = self.settings(max_requests_per_run=1)
+        client = llm.TriageClient(
+            settings,
+            transport=second_transport,
+            sleep=lambda _delay: None,
+            clock=lambda: 0.0,
+        )
+        second_run = llm.triage_batches(
+            reopened, batches, settings=settings, client=client
+        )
+
+        self.assertIsNone(second_run.stopped_reason)
+        self.assertEqual(second_run.batches_completed, 1)
+        self.assertEqual(second_run.batches_skipped, 1)
+        self.assertEqual(len(second_transport.requests), 1)
+        request_payload = json.loads(
+            second_transport.requests[0].body.decode("utf-8")
+        )
+        user_content = json.loads(request_payload["messages"][1]["content"])
+        self.assertEqual(
+            user_content["dossiers"][0]["target_id"], f"file:{second}"
+        )
+
     def test_token_budget_halts_before_any_request(self) -> None:
         first = self.add_file("one.txt")
         transport = RecordedTransport([])

@@ -941,41 +941,42 @@ def _record_batch(
     error: str | None = None,
     now_iso: str,
 ) -> None:
-    connection.execute(
-        "INSERT INTO llm_batches ("
-        "prompt_hash, model, endpoint, item_count, estimated_tokens, "
-        "prompt_tokens, completion_tokens, total_tokens, latency_ms, attempts, "
-        "status, error, created_at, finished_at"
-        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-        "ON CONFLICT(prompt_hash, model) DO UPDATE SET "
-        "endpoint = excluded.endpoint, "
-        "item_count = excluded.item_count, "
-        "estimated_tokens = excluded.estimated_tokens, "
-        "prompt_tokens = excluded.prompt_tokens, "
-        "completion_tokens = excluded.completion_tokens, "
-        "total_tokens = excluded.total_tokens, "
-        "latency_ms = excluded.latency_ms, "
-        "attempts = excluded.attempts, "
-        "status = excluded.status, "
-        "error = excluded.error, "
-        "finished_at = excluded.finished_at",
-        (
-            prompt_hash,
-            model,
-            endpoint,
-            max(0, int(item_count)),
-            max(0, int(estimated_tokens)),
-            prompt_tokens,
-            completion_tokens,
-            total_tokens,
-            latency_ms,
-            max(0, int(attempts)),
-            status,
-            error,
-            now_iso,
-            None if status == "pending" else now_iso,
-        ),
-    )
+    with connection:
+        connection.execute(
+            "INSERT INTO llm_batches ("
+            "prompt_hash, model, endpoint, item_count, estimated_tokens, "
+            "prompt_tokens, completion_tokens, total_tokens, latency_ms, attempts, "
+            "status, error, created_at, finished_at"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(prompt_hash, model) DO UPDATE SET "
+            "endpoint = excluded.endpoint, "
+            "item_count = excluded.item_count, "
+            "estimated_tokens = excluded.estimated_tokens, "
+            "prompt_tokens = excluded.prompt_tokens, "
+            "completion_tokens = excluded.completion_tokens, "
+            "total_tokens = excluded.total_tokens, "
+            "latency_ms = excluded.latency_ms, "
+            "attempts = excluded.attempts, "
+            "status = excluded.status, "
+            "error = excluded.error, "
+            "finished_at = excluded.finished_at",
+            (
+                prompt_hash,
+                model,
+                endpoint,
+                max(0, int(item_count)),
+                max(0, int(estimated_tokens)),
+                prompt_tokens,
+                completion_tokens,
+                total_tokens,
+                latency_ms,
+                max(0, int(attempts)),
+                status,
+                error,
+                now_iso,
+                None if status == "pending" else now_iso,
+            ),
+        )
 
 
 def _batch_status(connection: sqlite3.Connection, prompt_hash: str, model: str) -> str | None:

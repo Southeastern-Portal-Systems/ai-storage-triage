@@ -91,6 +91,7 @@ from triage_executor_models import (
     _PARTIAL_PREFIX,
     _SHA256_RE,
     _clean_reason,
+    _require_bool,
     _utc_iso_for,
 )
 from triage_executor_paths import (
@@ -331,7 +332,8 @@ def _candidate_rows(
     )
     sql = (
         "SELECT d.decision_id, d.file_id, d.group_id, d.decision_source, "
-        "       d.target_type, d.category, d.confidence, d.reason, "
+        "       d.verdict, d.target_type, d.category, d.confidence, d.reason, "
+        "       d.updated_at AS decision_updated_at, "
         "       f.abs_path, f.size_bytes AS db_size, "
         "       f.mtime_utc, f.full_hash, f.drive_serial, f.status AS file_status "
         "FROM triage_decisions d "
@@ -347,6 +349,44 @@ def _candidate_rows(
         sql += " LIMIT ?"
         params.append(int(limit))
     return connection.execute(sql, params).fetchall()
+
+def _decision_changed_reason(
+    connection: sqlite3.Connection, row: sqlite3.Row
+) -> str:
+    """Return a reason when the selected decision changed before mutation."""
+
+    current = connection.execute(
+        "SELECT verdict, status, decision_source, target_type, category, "
+        "       confidence, reason, updated_at "
+        "FROM triage_decisions WHERE decision_id = ?",
+        (int(row["decision_id"]),),
+    ).fetchone()
+    if current is None:
+        return "decision no longer exists; re-run execute"
+    expected = (
+        str(row["verdict"]),
+        "pending",
+        str(row["decision_source"]),
+        row["target_type"],
+        row["category"],
+        float(row["confidence"]) if row["confidence"] is not None else None,
+        str(row["reason"] or ""),
+        str(row["decision_updated_at"]),
+    )
+    actual = (
+        str(current["verdict"]),
+        str(current["status"]),
+        str(current["decision_source"]),
+        current["target_type"],
+        current["category"],
+        float(current["confidence"]) if current["confidence"] is not None else None,
+        str(current["reason"] or ""),
+        str(current["updated_at"]),
+    )
+    if actual != expected:
+        return "decision changed after selection; refusing stale quarantine"
+    return ""
+
 
 def _evaluate_source(
     original: str,
@@ -401,6 +441,7 @@ def execute_quarantine(
     calls acquire the database single-writer lock; dry runs stay read-only.
     """
 
+    dry_run = _require_bool(dry_run, "dry_run")
     min_confidence = guardrails.validate_quarantine_min_confidence(
         min_confidence, label="min_confidence"
     )
@@ -738,6 +779,20 @@ def _execute_quarantine_locked(
             )
             if not dry_run:
                 _block_decision(connection, int(row["decision_id"]), now_iso)
+            continue
+
+        changed_reason = _decision_changed_reason(connection, row)
+        if changed_reason:
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=original,
+                    quarantine_path=destination,
+                    size_bytes=size,
+                    status="skipped",
+                    reason=changed_reason,
+                )
+            )
             continue
 
         if dry_run:

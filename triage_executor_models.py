@@ -197,6 +197,14 @@ def _utc_iso_for(now: datetime | None = None) -> str:
     return schema.to_utc_iso(current.timestamp()) or schema.utc_now_iso()
 
 
+def _require_bool(value: Any, name: str) -> bool:
+    """Validate a safety gate flag strictly; reject truthy strings/numbers."""
+
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be a boolean")
+    return value
+
+
 def executor_facade() -> Any:
     """Return the public ``triage_executor`` facade at call time.
 

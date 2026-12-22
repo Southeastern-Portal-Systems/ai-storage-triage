@@ -22,6 +22,7 @@ from triage_executor_journal import (
 from triage_executor_models import (
     QuarantineItem,
     QuarantineResult,
+    _require_bool,
     _utc_iso_for,
     executor_facade,
 )
@@ -58,6 +59,7 @@ def verify_quarantine_hashes(
     single-writer lock for the whole upgrade.
     """
 
+    dry_run = _require_bool(dry_run, "dry_run")
     if batch_id is not None:
         validate_batch_id(batch_id)
     guard = schema.writer_lock(connection) if not dry_run else nullcontext()
@@ -327,6 +329,7 @@ def verify_quarantine_provenance(
     overwritten.  Non-dry-run calls acquire the single-writer lock.
     """
 
+    dry_run = _require_bool(dry_run, "dry_run")
     if batch_id is not None:
         validate_batch_id(batch_id)
     explicit_qroot = validate_quarantine_root(drive_root, None)

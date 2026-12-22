@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import stat
 from collections.abc import Iterable, Sequence
 from contextlib import nullcontext
 from datetime import datetime, timezone
@@ -20,7 +21,12 @@ from triage_executor_journal import (
     _reconcile_quarantine_journal_locked,
     _stored_action_hash,
 )
-from triage_executor_models import QuarantineItem, QuarantineResult, executor_facade
+from triage_executor_models import (
+    QuarantineItem,
+    QuarantineResult,
+    _require_bool,
+    executor_facade,
+)
 from triage_executor_paths import _absolute, _validated_action_provenance, validate_batch_id
 
 def _rollback_rows(
@@ -156,7 +162,9 @@ def _rollback_rows(
             )
             continue
 
-        if not os.path.isfile(source):
+        try:
+            source_info = os.lstat(source)
+        except FileNotFoundError:
             items.append(
                 QuarantineItem(
                     file_id=file_id,
@@ -175,6 +183,30 @@ def _rollback_rows(
                             "WHERE action_id = ?",
                             (action_id,),
                         )
+            continue
+        except OSError:
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=destination,
+                    quarantine_path=source,
+                    size_bytes=int(row["size_bytes"] or 0),
+                    status="blocked",
+                    reason="quarantined path is not readable",
+                )
+            )
+            continue
+        if not stat.S_ISREG(source_info.st_mode):
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=destination,
+                    quarantine_path=source,
+                    size_bytes=int(row["size_bytes"] or 0),
+                    status="blocked",
+                    reason="quarantined path is not a regular file",
+                )
+            )
             continue
 
         if os.path.lexists(destination):
@@ -396,6 +428,7 @@ def rollback_batch(
 ) -> QuarantineResult:
     """Restore every live quarantined action in ``batch_id`` to its original path."""
 
+    dry_run = _require_bool(dry_run, "dry_run")
     validated_batch = validate_batch_id(batch_id)
     if connection.row_factory is None:
         connection.row_factory = sqlite3.Row
@@ -453,6 +486,7 @@ def rollback_path(
 ) -> QuarantineResult:
     """Restore one file by its exact original path."""
 
+    dry_run = _require_bool(dry_run, "dry_run")
     absolute = _absolute(original_path)
     if connection.row_factory is None:
         connection.row_factory = sqlite3.Row

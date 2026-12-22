@@ -937,6 +937,38 @@ class ServerTestCase(unittest.TestCase):
         self.assertEqual(payload["result"]["counts"]["restored"], 1)
         self.assertEqual(original.read_bytes(), b"quarantined while locked")
 
+    def test_override_returns_busy_when_writer_lock_is_held(self) -> None:
+        file_id, _path = self.add_file("locked.txt", content=b"locked")
+        decision_id = self.add_decision(
+            file_id, verdict="review", confidence=0.4
+        )
+        self.start_server()
+
+        with schema.writer_lock(self.connection):
+            status, _headers, payload = self.json_call(
+                "POST",
+                f"/api/decisions/{decision_id}/override",
+                {"verdict": "keep"},
+            )
+            self.assertEqual(status, 409)
+            self.assertEqual(payload["error"], "busy")
+            row = self.connection.execute(
+                "SELECT verdict, decision_source FROM triage_decisions "
+                "WHERE decision_id = ?",
+                (decision_id,),
+            ).fetchone()
+            self.assertEqual(row["verdict"], "review")
+            self.assertEqual(row["decision_source"], "llm")
+
+        status, _headers, payload = self.json_call(
+            "POST",
+            f"/api/decisions/{decision_id}/override",
+            {"verdict": "keep"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["decision"]["verdict"], "keep")
+        self.assertEqual(payload["decision"]["decision_source"], "operator")
+
     def test_server_rollback_reconciles_prepared_move_before_restoring(self) -> None:
         payload = b"server reconcile payload"
         file_id, original = self.add_file(

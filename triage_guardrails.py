@@ -1793,6 +1793,11 @@ def load_config(path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
     """Load and validate config JSON without reading environment or ``.env`` files."""
 
     config_path = Path(path) if path is not None else Path("config/triage.config.json")
+    raw_path = os.fspath(config_path)
+    if is_secret_path(raw_path) or any(
+        part.casefold().startswith(".env") for part in config_path.parts
+    ):
+        raise ConfigError("refusing to load config from a secret-bearing path")
     with config_path.open("r", encoding="utf-8") as handle:
         config = json.load(handle)
     validate_config(config)

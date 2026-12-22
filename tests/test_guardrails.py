@@ -282,6 +282,20 @@ class ConfigTests(unittest.TestCase):
         self.assertTrue(self.config["deny_list"]["immutable"])
         guardrails.assert_no_plaintext_secrets(self.config)
 
+    def test_load_config_refuses_secret_paths_before_opening(self) -> None:
+        for path in (
+            ".env",
+            ".env.local",
+            "work/.env.production",
+            "work/.aws/credentials",
+        ):
+            with self.subTest(path=path):
+                with mock.patch.object(
+                    Path, "open", side_effect=AssertionError("must not open secret path")
+                ):
+                    with self.assertRaises(guardrails.ConfigError):
+                        guardrails.load_config(path)
+
     def test_config_rejects_plaintext_secrets_without_echoing_values(self) -> None:
         mutated = json.loads(json.dumps(self.config))
         mutated["llm"]["api_key"] = "sk-should-never-appear"
@@ -296,6 +310,7 @@ class ConfigTests(unittest.TestCase):
             ("scan", "follow_reparse_points", True),
             ("quarantine", "dry_run_default", False),
             ("deny_list", "immutable", False),
+            ("llm", "allow_remote_egress", "true"),
         )
         for section, key, value in mutations:
             with self.subTest(section=section, key=key):

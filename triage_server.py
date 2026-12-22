@@ -626,77 +626,85 @@ def override_decision(
     if not isinstance(save_rule, bool):
         raise ApiError(400, "invalid_body", "save_rule must be a boolean")
 
-    row = connection.execute(
-        "SELECT d.decision_id, d.verdict, d.status, d.category, d.reason, "
-        "       f.file_id, f.abs_path, f.filename, f.status AS file_status "
-        "FROM triage_decisions d JOIN files f ON f.file_id = d.file_id "
-        "WHERE d.decision_id = ?",
-        (int(decision_id),),
-    ).fetchone()
-    if row is None:
-        raise ApiError(404, "not_found", "decision does not exist")
-    if row["status"] == "applied" or row["file_status"] == "quarantined":
-        raise ApiError(409, "already_applied", "this decision has already been executed")
+    try:
+        with schema.writer_lock(connection):
+            row = connection.execute(
+                "SELECT d.decision_id, d.verdict, d.status, d.category, d.reason, "
+                "       f.file_id, f.abs_path, f.filename, f.status AS file_status "
+                "FROM triage_decisions d JOIN files f ON f.file_id = d.file_id "
+                "WHERE d.decision_id = ?",
+                (int(decision_id),),
+            ).fetchone()
+            if row is None:
+                raise ApiError(404, "not_found", "decision does not exist")
+            if row["status"] == "applied" or row["file_status"] == "quarantined":
+                raise ApiError(
+                    409, "already_applied", "this decision has already been executed"
+                )
 
-    abs_path = str(row["abs_path"])
-    if verdict == "quarantine":
-        guard_result = guardrails.check_guarded_path(
-            abs_path,
-            policy=policy,
-            allow_missing=True,
-        )
-        if not guard_result.safe:
-            raise ApiError(409, "blocked_by_guardrail", guard_result.reason)
+            abs_path = str(row["abs_path"])
+            if verdict == "quarantine":
+                guard_result = guardrails.check_guarded_path(
+                    abs_path,
+                    policy=policy,
+                    allow_missing=True,
+                )
+                if not guard_result.safe:
+                    raise ApiError(409, "blocked_by_guardrail", guard_result.reason)
 
-    rule_prefix: str | None = None
-    if save_rule:
-        prefix_value = payload.get("path_prefix")
-        if prefix_value is None:
-            rule_prefix = str(Path(abs_path).parent)
-        elif isinstance(prefix_value, str):
-            rule_prefix = _clean_text(prefix_value, limit=1000)
-        else:
-            raise ApiError(400, "invalid_body", "path_prefix must be text")
-        if not rule_prefix or len(rule_prefix) > 1000 or "\x00" in rule_prefix:
-            raise ApiError(400, "invalid_body", "path_prefix is not usable")
+            rule_prefix: str | None = None
+            if save_rule:
+                prefix_value = payload.get("path_prefix")
+                if prefix_value is None:
+                    rule_prefix = str(Path(abs_path).parent)
+                elif isinstance(prefix_value, str):
+                    rule_prefix = _clean_text(prefix_value, limit=1000)
+                else:
+                    raise ApiError(400, "invalid_body", "path_prefix must be text")
+                if not rule_prefix or len(rule_prefix) > 1000 or "\x00" in rule_prefix:
+                    raise ApiError(400, "invalid_body", "path_prefix is not usable")
 
-    operator_reason = _clean_text(payload.get("reason"))
-    if not operator_reason:
-        operator_reason = f"operator changed {row['verdict']} to {verdict}"
-    reason = guardrails.redact_text(f"operator: {operator_reason}")[:MAX_REASON_CHARS]
-    confidence = 1.0 if verdict in ("keep", "quarantine") else 0.0
-    effective_category = category if category is not None else row["category"]
-    now_iso = schema.utc_now_iso()
+            operator_reason = _clean_text(payload.get("reason"))
+            if not operator_reason:
+                operator_reason = f"operator changed {row['verdict']} to {verdict}"
+            reason = guardrails.redact_text(
+                f"operator: {operator_reason}"
+            )[:MAX_REASON_CHARS]
+            confidence = 1.0 if verdict in ("keep", "quarantine") else 0.0
+            effective_category = category if category is not None else row["category"]
+            now_iso = schema.utc_now_iso()
 
-    with connection:
-        connection.execute(
-            "UPDATE triage_decisions SET verdict = ?, confidence = ?, category = ?, "
-            "reason = ?, decision_source = 'operator', "
-            "target_type = COALESCE(target_type, 'file'), status = 'pending', "
-            "updated_at = ? WHERE decision_id = ?",
-            (
-                verdict,
-                confidence,
-                effective_category,
-                reason,
-                now_iso,
-                int(decision_id),
-            ),
-        )
+            with connection:
+                connection.execute(
+                    "UPDATE triage_decisions SET verdict = ?, confidence = ?, "
+                    "category = ?, reason = ?, decision_source = 'operator', "
+                    "target_type = COALESCE(target_type, 'file'), status = 'pending', "
+                    "updated_at = ? WHERE decision_id = ?",
+                    (
+                        verdict,
+                        confidence,
+                        effective_category,
+                        reason,
+                        now_iso,
+                        int(decision_id),
+                    ),
+                )
 
-    response: dict[str, Any] = {
-        "decision": _load_decision_item(connection, int(decision_id)),
-        "rule_saved": False,
-    }
-    if save_rule and rule_prefix is not None and rules_path is not None:
-        response["rule"] = _record_operator_rule(
-            rules_path,
-            prefix=rule_prefix,
-            verdict=verdict,
-            decision_id=int(decision_id),
-        )
-        response["rule_saved"] = True
-    return response
+            response: dict[str, Any] = {
+                "decision": _load_decision_item(connection, int(decision_id)),
+                "rule_saved": False,
+            }
+            if save_rule and rule_prefix is not None and rules_path is not None:
+                response["rule"] = _record_operator_rule(
+                    rules_path,
+                    prefix=rule_prefix,
+                    verdict=verdict,
+                    decision_id=int(decision_id),
+                )
+                response["rule_saved"] = True
+            return response
+    except schema.WriterLockBusy as error:
+        raise ApiError(409, "busy", str(error)) from error
 
 
 # --------------------------------------------------------------------------- #
