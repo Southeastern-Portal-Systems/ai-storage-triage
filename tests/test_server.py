@@ -8,6 +8,7 @@ response through an in-process transport, so it never contacts a model endpoint.
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
 import tempfile
@@ -181,13 +182,14 @@ class ServerTestCase(unittest.TestCase):
         size_bytes: int = 100,
         batch_id: str = "fixture-batch",
         status: str = "quarantined",
+        sha256: str | None = None,
     ) -> int:
         action_id = int(
             self.connection.execute(
                 "INSERT INTO quarantine_actions ("
                 "batch_id, file_id, original_path, quarantine_path, size_bytes, "
-                "decision_source, confidence, reason, status, moved_at) "
-                "VALUES (?, ?, ?, ?, ?, 'llm', 0.97, 'fixture', ?, ?)",
+                "decision_source, confidence, reason, status, moved_at, sha256) "
+                "VALUES (?, ?, ?, ?, ?, 'llm', 0.97, 'fixture', ?, ?, ?)",
                 (
                     batch_id,
                     file_id,
@@ -196,6 +198,7 @@ class ServerTestCase(unittest.TestCase):
                     size_bytes,
                     status,
                     schema.utc_now_iso(),
+                    sha256,
                 ),
             ).lastrowid
         )
@@ -605,6 +608,7 @@ class ServerTestCase(unittest.TestCase):
             quarantine_path=str(batch_source),
             size_bytes=len(b"quarantined batch"),
             batch_id="batch-server-policy",
+            sha256=hashlib.sha256(b"quarantined batch").hexdigest(),
         )
 
         action_source = (
@@ -629,6 +633,7 @@ class ServerTestCase(unittest.TestCase):
             quarantine_path=str(action_source),
             size_bytes=len(b"quarantined action"),
             batch_id="batch-server-action",
+            sha256=hashlib.sha256(b"quarantined action").hexdigest(),
         )
         policy = guardrails.GuardrailPolicy(
             extra_deny=(str(self.drive / "CustomKeep"),)
@@ -678,6 +683,7 @@ class ServerTestCase(unittest.TestCase):
             quarantine_path=str(junction / "aged.bin"),
             size_bytes=len(b"quarantined"),
             batch_id="batch-server-source-link",
+            sha256=hashlib.sha256(b"quarantined").hexdigest(),
         )
         self.start_server()
 
@@ -709,6 +715,7 @@ class ServerTestCase(unittest.TestCase):
             quarantine_path=str(source),
             size_bytes=len(b"quarantined while locked"),
             batch_id="batch-server-busy",
+            sha256=hashlib.sha256(b"quarantined while locked").hexdigest(),
         )
         self.start_server()
 

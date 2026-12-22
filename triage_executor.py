@@ -69,6 +69,7 @@ _WINDOWS_RESERVED_NAMES = frozenset(
 
 ITEM_STATUSES: tuple[str, ...] = (
     "planned",
+    "verified",
     "moved",
     "blocked",
     "skipped",
@@ -188,6 +189,10 @@ class QuarantineResult:
         return self._count("planned")
 
     @property
+    def verified(self) -> int:
+        return self._count("verified")
+
+    @property
     def blocked(self) -> int:
         return self._count("blocked")
 
@@ -218,6 +223,7 @@ class QuarantineResult:
             "approval_required": self.approval_required,
             "counts": {
                 "planned": self.planned,
+                "verified": self.verified,
                 "moved": self.moved,
                 "blocked": self.blocked,
                 "skipped": self.skipped,
@@ -661,6 +667,74 @@ def _verify_journal_file(
     return True, ""
 
 
+def _verify_stored_quarantine_source(
+    path: str,
+    *,
+    expected_size: Any,
+    stored_sha256: str,
+) -> tuple[str, str]:
+    """Verify a quarantined file against its stored size and SHA-256."""
+
+    try:
+        info = os.lstat(path)
+    except OSError as error:
+        return "blocked", guardrails.redact_text(
+            f"quarantined file could not be inspected: {error}"
+        )
+    if not stat.S_ISREG(info.st_mode):
+        return "blocked", "quarantined path is not a regular file"
+    verified, why = _verify_journal_file(
+        path,
+        info,
+        expected_size=expected_size,
+        expected_sha256=stored_sha256,
+    )
+    if not verified:
+        return "blocked", f"quarantined file failed verification: {why}"
+    return "ok", ""
+
+
+def _stored_action_hash(
+    row: sqlite3.Row, *, action_label: str = "quarantine action"
+) -> tuple[str | None, str]:
+    raw_sha = row["sha256"]
+    stored_sha = _journal_sha(raw_sha) if raw_sha is not None else None
+    if stored_sha is not None:
+        return stored_sha, ""
+    if raw_sha is None:
+        return (
+            None,
+            f"{action_label} has no stored SHA-256; run "
+            "'verify-quarantine-hashes --apply' first",
+        )
+    return None, f"{action_label} has an invalid stored SHA-256"
+
+
+def _reconcile_action_hash(
+    action: sqlite3.Row, row: sqlite3.Row
+) -> tuple[str | None, str, str]:
+    journal_sha = _journal_sha(row["expected_sha256"])
+    if journal_sha is None:
+        return None, "hash_unavailable", "journal expected SHA-256 is unavailable"
+    action_sha, reason = _stored_action_hash(
+        action, action_label="linked quarantine action"
+    )
+    if action_sha is None:
+        return None, "hash_unavailable", reason
+    if action_sha != journal_sha:
+        return None, "hash_mismatch", (
+            "journal expected SHA-256 does not match the quarantine action"
+        )
+    try:
+        if int(action["size_bytes"]) != int(row["size_bytes"]):
+            return None, "size_mismatch", (
+                "journal size does not match the quarantine action"
+            )
+    except (TypeError, ValueError):
+        return None, "size_unavailable", "quarantine action size is unavailable"
+    return action_sha, "", ""
+
+
 def _validated_journal_paths(row: sqlite3.Row) -> dict[str, Any]:
     batch_id = validate_batch_id(row["batch_id"])
     original_raw = guardrails.validate_path_form(
@@ -1064,6 +1138,15 @@ def _reconcile_rollback_entry(
             detail="linked quarantine action is no longer quarantined",
             now_iso=now_iso,
         )
+    _, hash_conflict, hash_detail = _reconcile_action_hash(action, row)
+    if hash_conflict:
+        return _mark_journal_needs_operator(
+            connection,
+            row,
+            conflict_state=hash_conflict,
+            detail=hash_detail,
+            now_iso=now_iso,
+        )
 
     source_state = _observe_journal_path(
         validated["quarantine"], extra_deny=extra_deny, policy=policy
@@ -1217,12 +1300,13 @@ def _reconcile_purge_entry(
             detail="linked quarantine action is no longer quarantined",
             now_iso=now_iso,
         )
-    if _journal_sha(row["expected_sha256"]) is None:
+    _, hash_conflict, hash_detail = _reconcile_action_hash(action, row)
+    if hash_conflict:
         return _mark_journal_needs_operator(
             connection,
             row,
-            conflict_state="hash_unavailable",
-            detail="purge journal expected SHA-256 is unavailable",
+            conflict_state=hash_conflict,
+            detail=hash_detail,
             now_iso=now_iso,
         )
 
@@ -1583,6 +1667,278 @@ def new_batch_id(
         suffix += 1
         candidate = validate_batch_id(f"{base}-{suffix:02d}")
     return candidate
+
+
+def verify_quarantine_hashes(
+    connection: sqlite3.Connection,
+    *,
+    batch_id: str | None = None,
+    dry_run: bool = True,
+    extra_deny: Iterable[str | os.PathLike[str]] | None = None,
+    policy: guardrails.GuardrailPolicy | None = None,
+) -> QuarantineResult:
+    """Verify quarantined files and baseline-hash legacy NULL rows.
+
+    Existing ``quarantine_actions`` rows created before SHA-256 capture may have
+    ``sha256 IS NULL``.  Rollback and purge refuse those rows.  This explicit
+    operator step hashes each live quarantined file only when its path passes
+    the guardrails and its size still matches the stored action size.  A
+    present hash is verified, never overwritten; missing, unreadable, mismatched,
+    or conflicting rows stay ``NULL`` and are reported as blocked/missing.
+    Non-dry-run calls acquire the single-writer lock for the whole upgrade.
+    """
+
+    if batch_id is not None:
+        validate_batch_id(batch_id)
+    guard = schema.writer_lock(connection) if not dry_run else nullcontext()
+    with guard:
+        return _verify_quarantine_hashes_locked(
+            connection,
+            batch_id=batch_id,
+            dry_run=dry_run,
+            extra_deny=extra_deny,
+            policy=policy,
+        )
+
+
+def _verify_quarantine_hashes_locked(
+    connection: sqlite3.Connection,
+    *,
+    batch_id: str | None,
+    dry_run: bool,
+    extra_deny: Iterable[str | os.PathLike[str]] | None,
+    policy: guardrails.GuardrailPolicy | None,
+) -> QuarantineResult:
+    if connection.row_factory is None:
+        connection.row_factory = sqlite3.Row
+    validated_filter = validate_batch_id(batch_id) if batch_id is not None else None
+    conflict_index = _journal_conflict_index(connection)
+    sql = "SELECT * FROM quarantine_actions WHERE status = 'quarantined'"
+    params: list[Any] = []
+    if validated_filter is not None:
+        sql += " AND batch_id = ?"
+        params.append(validated_filter)
+    sql += " ORDER BY action_id"
+    rows = connection.execute(sql, params).fetchall()
+    items: list[QuarantineItem] = []
+
+    for row in rows:
+        action_id = int(row["action_id"])
+        size = int(row["size_bytes"] or 0)
+        file_id = int(row["file_id"]) if row["file_id"] is not None else None
+        raw_source = row["quarantine_path"]
+        raw_original = row["original_path"]
+        try:
+            guardrails.validate_path_form(raw_original)
+            guardrails.validate_path_form(raw_source)
+            structure_root, _qroot, _batch_root = _quarantine_path_structure(
+                raw_source, row["batch_id"]
+            )
+        except (TypeError, ValueError) as error:
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=str(raw_original or ""),
+                    quarantine_path=str(raw_source or ""),
+                    size_bytes=size,
+                    status="blocked",
+                    reason=guardrails.redact_text(
+                        f"quarantine path failed containment check: {error}"
+                    ),
+                )
+            )
+            continue
+        source = _absolute(raw_source)
+        original = _absolute(raw_original)
+        if _has_journal_conflict(
+            conflict_index,
+            action_id=action_id,
+            file_id=file_id,
+            paths=(original, source),
+        ):
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=original,
+                    quarantine_path=source,
+                    size_bytes=size,
+                    status="blocked",
+                    reason=(
+                        "unresolved quarantine journal conflict blocks hash "
+                        "verification for this path"
+                    ),
+                )
+            )
+            continue
+        stored_sha, hash_error = _stored_action_hash(row)
+        if stored_sha is None and row["sha256"] is not None:
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=original,
+                    quarantine_path=source,
+                    size_bytes=size,
+                    status="blocked",
+                    reason=hash_error,
+                )
+            )
+            continue
+        source_result = guardrails.check_guarded_path(
+            source,
+            anchor=structure_root,
+            extra_deny=extra_deny,
+            policy=policy,
+            allow_missing=False,
+        )
+        if not source_result.safe:
+            if source_result.reason in ("path does not exist", "anchor path does not exist"):
+                if not _drive_available(source):
+                    items.append(
+                        QuarantineItem(
+                            file_id=file_id,
+                            original_path=original,
+                            quarantine_path=source,
+                            size_bytes=size,
+                            status="blocked",
+                            reason="drive offline or unavailable",
+                        )
+                    )
+                else:
+                    items.append(
+                        QuarantineItem(
+                            file_id=file_id,
+                            original_path=original,
+                            quarantine_path=source,
+                            size_bytes=size,
+                            status="missing",
+                            reason="quarantined file is no longer present",
+                        )
+                    )
+                continue
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=original,
+                    quarantine_path=source,
+                    size_bytes=size,
+                    status="blocked",
+                    reason=f"quarantined path blocked: {source_result.reason}",
+                )
+            )
+            continue
+        if source_result.info is None or not stat.S_ISREG(source_result.info.st_mode):
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=original,
+                    quarantine_path=source,
+                    size_bytes=size,
+                    status="blocked",
+                    reason="quarantined path is not a regular file",
+                )
+            )
+            continue
+        if int(source_result.info.st_size) != size:
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=original,
+                    quarantine_path=source,
+                    size_bytes=size,
+                    status="blocked",
+                    reason=(
+                        "quarantined file failed verification: size "
+                        f"{int(source_result.info.st_size)} != recorded {size}"
+                    ),
+                )
+            )
+            continue
+        try:
+            actual_sha = _sha256(source)
+        except (OSError, ValueError) as error:
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=original,
+                    quarantine_path=source,
+                    size_bytes=size,
+                    status="blocked",
+                    reason=guardrails.redact_text(
+                        f"quarantined file could not be hashed: {error}"
+                    ),
+                )
+            )
+            continue
+        if stored_sha is not None:
+            if actual_sha.lower() != stored_sha:
+                items.append(
+                    QuarantineItem(
+                        file_id=file_id,
+                        original_path=original,
+                        quarantine_path=source,
+                        size_bytes=size,
+                        status="blocked",
+                        reason="quarantined file failed verification: hash_mismatch",
+                    )
+                )
+                continue
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=original,
+                    quarantine_path=source,
+                    size_bytes=size,
+                    status="verified",
+                    reason="stored SHA-256 verified",
+                )
+            )
+            continue
+        if dry_run:
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=original,
+                    quarantine_path=source,
+                    size_bytes=size,
+                    status="planned",
+                    reason="dry run; baseline SHA-256 not stored",
+                )
+            )
+            continue
+        with schema.durable_write(connection):
+            with connection:
+                cursor = connection.execute(
+                    "UPDATE quarantine_actions SET sha256 = ? "
+                    "WHERE action_id = ? AND status = 'quarantined' "
+                    "AND sha256 IS NULL",
+                    (actual_sha, action_id),
+                )
+        if cursor.rowcount != 1:
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=original,
+                    quarantine_path=source,
+                    size_bytes=size,
+                    status="blocked",
+                    reason="baseline SHA-256 update conflicted; retry verification",
+                )
+            )
+            continue
+        items.append(
+            QuarantineItem(
+                file_id=file_id,
+                original_path=original,
+                quarantine_path=source,
+                size_bytes=size,
+                status="verified",
+                reason="baseline SHA-256 stored",
+            )
+        )
+
+    return QuarantineResult(
+        batch_id=validated_filter, dry_run=dry_run, items=tuple(items)
+    )
 
 
 def _block_decision(
@@ -2400,6 +2756,19 @@ def _rollback_rows(
                 )
             )
             continue
+        stored_sha, hash_error = _stored_action_hash(row)
+        if stored_sha is None:
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=destination,
+                    quarantine_path=source,
+                    size_bytes=size,
+                    status="blocked",
+                    reason=hash_error,
+                )
+            )
+            continue
 
         source_result = guardrails.check_guarded_path(
             source,
@@ -2494,6 +2863,22 @@ def _rollback_rows(
             )
             continue
 
+        verify_state, verify_reason = _verify_stored_quarantine_source(
+            source, expected_size=size, stored_sha256=stored_sha
+        )
+        if verify_state != "ok":
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=destination,
+                    quarantine_path=source,
+                    size_bytes=size,
+                    status=verify_state,
+                    reason=verify_reason,
+                )
+            )
+            continue
+
         if dry_run:
             items.append(
                 QuarantineItem(
@@ -2547,68 +2932,22 @@ def _rollback_rows(
             )
             continue
 
-        try:
-            source_info = os.lstat(source)
-        except OSError as error:
+        verify_state, verify_reason = _verify_stored_quarantine_source(
+            source, expected_size=size, stored_sha256=stored_sha
+        )
+        if verify_state != "ok":
             items.append(
                 QuarantineItem(
                     file_id=file_id,
                     original_path=destination,
                     quarantine_path=source,
                     size_bytes=size,
-                    status="failed",
-                    reason=guardrails.redact_text(str(error)),
+                    status=verify_state,
+                    reason=verify_reason,
                 )
             )
             continue
-        stored_sha = _journal_sha(row["sha256"]) if row["sha256"] else None
-        if row["sha256"] and stored_sha is None:
-            items.append(
-                QuarantineItem(
-                    file_id=file_id,
-                    original_path=destination,
-                    quarantine_path=source,
-                    size_bytes=size,
-                    status="blocked",
-                    reason="stored quarantine SHA-256 is invalid",
-                )
-            )
-            continue
-        if stored_sha is not None:
-            verified, why = _verify_journal_file(
-                source,
-                source_info,
-                expected_size=size,
-                expected_sha256=stored_sha,
-            )
-            if not verified:
-                items.append(
-                    QuarantineItem(
-                        file_id=file_id,
-                        original_path=destination,
-                        quarantine_path=source,
-                        size_bytes=size,
-                        status="blocked",
-                        reason=f"quarantined file failed verification: {why}",
-                    )
-                )
-                continue
-            expected_sha256 = stored_sha
-        else:
-            try:
-                expected_sha256 = _sha256(source)
-            except (OSError, ValueError) as error:
-                items.append(
-                    QuarantineItem(
-                        file_id=file_id,
-                        original_path=destination,
-                        quarantine_path=source,
-                        size_bytes=size,
-                        status="failed",
-                        reason=guardrails.redact_text(str(error)),
-                    )
-                )
-                continue
+        expected_sha256 = stored_sha
 
         temp_path = (
             _new_partial_path(destination)
@@ -2985,6 +3324,19 @@ def _purge_quarantine_locked(
                 )
             )
             continue
+        stored_sha, hash_error = _stored_action_hash(row)
+        if stored_sha is None:
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=original,
+                    quarantine_path=source,
+                    size_bytes=size,
+                    status="blocked",
+                    reason=hash_error,
+                )
+            )
+            continue
 
         source_result = guardrails.check_guarded_path(
             source,
@@ -3049,6 +3401,23 @@ def _purge_quarantine_locked(
                         )
             continue
 
+        verify_state, verify_reason = _verify_stored_quarantine_source(
+            source, expected_size=size, stored_sha256=stored_sha
+        )
+        if verify_state != "ok":
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=original,
+                    quarantine_path=source,
+                    size_bytes=size,
+                    status=verify_state,
+                    reason=verify_reason,
+                )
+            )
+            continue
+        expected_sha256 = stored_sha
+
         if not approved:
             items.append(
                 QuarantineItem(
@@ -3065,69 +3434,6 @@ def _purge_quarantine_locked(
                 )
             )
             continue
-
-        stored_sha = _journal_sha(row["sha256"]) if row["sha256"] else None
-        if row["sha256"] and stored_sha is None:
-            items.append(
-                QuarantineItem(
-                    file_id=file_id,
-                    original_path=original,
-                    quarantine_path=source,
-                    size_bytes=size,
-                    status="blocked",
-                    reason="stored quarantine SHA-256 is invalid",
-                )
-            )
-            continue
-        if stored_sha is not None:
-            try:
-                source_info = os.lstat(source)
-            except OSError as error:
-                items.append(
-                    QuarantineItem(
-                        file_id=file_id,
-                        original_path=original,
-                        quarantine_path=source,
-                        size_bytes=size,
-                        status="failed",
-                        reason=guardrails.redact_text(str(error)),
-                    )
-                )
-                continue
-            verified, why = _verify_journal_file(
-                source,
-                source_info,
-                expected_size=size,
-                expected_sha256=stored_sha,
-            )
-            if not verified:
-                items.append(
-                    QuarantineItem(
-                        file_id=file_id,
-                        original_path=original,
-                        quarantine_path=source,
-                        size_bytes=size,
-                        status="blocked",
-                        reason=f"quarantined file failed verification: {why}",
-                    )
-                )
-                continue
-            expected_sha256 = stored_sha
-        else:
-            try:
-                expected_sha256 = _sha256(source)
-            except (OSError, ValueError) as error:
-                items.append(
-                    QuarantineItem(
-                        file_id=file_id,
-                        original_path=original,
-                        quarantine_path=source,
-                        size_bytes=size,
-                        status="failed",
-                        reason=guardrails.redact_text(str(error)),
-                    )
-                )
-                continue
 
         relative_source = _relative_to_root(source, str(batch_root))
         batch_rel_path = str(

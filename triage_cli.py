@@ -8,6 +8,7 @@ Commands:
 * ``execute`` — move high-confidence quarantine decisions (dry run by default).
 * ``rollback`` — restore one batch or one original path.
 * ``purge-quarantine`` — approval-gated permanent deletion of aged quarantine files.
+* ``verify-quarantine-hashes`` — baseline-hash legacy quarantined rows under lock.
 * ``reconcile`` — classify interrupted quarantine journal intents.
 * ``batches`` — read-only quarantine batch summary.
 
@@ -177,6 +178,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="operator approval; permanent deletion also requires --apply",
     )
 
+    verify_hashes = subparsers.add_parser(
+        "verify-quarantine-hashes",
+        parents=[common],
+        help="verify quarantined files and baseline-hash legacy NULL rows",
+    )
+    _move_flags(verify_hashes)
+    verify_hashes.add_argument(
+        "--batch", default=None, help="limit to one batch id"
+    )
+
     subparsers.add_parser(
         "reconcile",
         parents=[common],
@@ -332,6 +343,33 @@ def _run_purge(args: argparse.Namespace, config: dict[str, Any]) -> int:
     return 0
 
 
+def _run_verify_quarantine_hashes(
+    args: argparse.Namespace, config: dict[str, Any]
+) -> int:
+    if args.batch is not None:
+        executor.validate_batch_id(args.batch)
+    policy = guardrails.policy_from_config(config)
+    connection = schema.connect_database(_resolve_db(args, config))
+    try:
+        result = executor.verify_quarantine_hashes(
+            connection,
+            batch_id=args.batch,
+            dry_run=bool(args.dry_run),
+            policy=policy,
+        )
+    finally:
+        connection.close()
+    _print(result.as_dict())
+    if result.blocked or result.failed or result.skipped:
+        print(
+            "one or more quarantined rows remain unverified or unreadable; "
+            "review the listed items before rollback or purge",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
 def _run_reconcile(args: argparse.Namespace, config: dict[str, Any]) -> int:
     policy = guardrails.policy_from_config(config)
     connection = schema.connect_database(_resolve_db(args, config))
@@ -368,6 +406,7 @@ _HANDLERS = {
     "execute": _run_execute,
     "rollback": _run_rollback,
     "purge-quarantine": _run_purge,
+    "verify-quarantine-hashes": _run_verify_quarantine_hashes,
     "reconcile": _run_reconcile,
     "batches": _run_batches,
 }

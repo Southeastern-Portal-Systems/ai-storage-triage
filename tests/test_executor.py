@@ -174,12 +174,13 @@ class ExecutorTestCase(unittest.TestCase):
         size_bytes: int = 0,
         moved_at: str | None = None,
         status: str = "quarantined",
+        sha256: str | None = None,
     ) -> int:
         cursor = self.connection.execute(
             "INSERT INTO quarantine_actions ("
             "batch_id, file_id, original_path, quarantine_path, size_bytes, "
-            "decision_source, confidence, reason, status, moved_at"
-            ") VALUES (?, NULL, ?, ?, ?, 'operator', 1.0, 'fixture', ?, ?)",
+            "decision_source, confidence, reason, status, moved_at, sha256"
+            ") VALUES (?, NULL, ?, ?, ?, 'operator', 1.0, 'fixture', ?, ?, ?)",
             (
                 batch_id,
                 original_path,
@@ -191,6 +192,7 @@ class ExecutorTestCase(unittest.TestCase):
                     schema.to_utc_iso(NOW.timestamp())
                     or schema.utc_now_iso()
                 ),
+                sha256,
             ),
         )
         self.connection.commit()
@@ -390,6 +392,7 @@ class ExecutorTestCase(unittest.TestCase):
             original_path=str(self.drive / "Archive" / "restore.txt") + ":stream",
             quarantine_path=str(source),
             size_bytes=len(b"quarantined"),
+            sha256=self.digest(b"quarantined"),
         )
         destination_result = executor.rollback_batch(
             self.connection, "batch-validator", dry_run=False, now=NOW
@@ -520,6 +523,7 @@ class ExecutorTestCase(unittest.TestCase):
             original_path=str(original),
             quarantine_path=str(junction / "restore.bin"),
             size_bytes=len(b"quarantined"),
+            sha256=self.digest(b"quarantined"),
         )
 
         result = executor.rollback_batch(
@@ -559,6 +563,7 @@ class ExecutorTestCase(unittest.TestCase):
             original_path=str(original),
             quarantine_path=str(source),
             size_bytes=len(b"quarantined"),
+            sha256=self.digest(b"quarantined"),
         )
 
         result = executor.rollback_batch(
@@ -589,6 +594,7 @@ class ExecutorTestCase(unittest.TestCase):
             original_path=str(original),
             quarantine_path=str(source),
             size_bytes=len(b"quarantined"),
+            sha256=self.digest(b"quarantined"),
         )
         policy = guardrails.GuardrailPolicy(
             extra_deny=(str(self.drive / "CustomKeep"),)
@@ -629,6 +635,7 @@ class ExecutorTestCase(unittest.TestCase):
             quarantine_path=str(junction / "aged.iso"),
             size_bytes=len(b"aged payload"),
             moved_at=aged,
+            sha256=self.digest(b"aged payload"),
         )
 
         result = executor.purge_quarantine(
@@ -663,6 +670,7 @@ class ExecutorTestCase(unittest.TestCase):
             quarantine_path=str(source),
             size_bytes=len(b"aged payload"),
             moved_at=aged,
+            sha256=self.digest(b"aged payload"),
         )
         policy = guardrails.GuardrailPolicy(
             extra_deny=(
@@ -697,6 +705,7 @@ class ExecutorTestCase(unittest.TestCase):
             original_path=str(original),
             quarantine_path=str(source),
             size_bytes=len(b"forged"),
+            sha256=self.digest(b"forged"),
         )
 
         result = executor.rollback_batch(
@@ -724,6 +733,8 @@ class ExecutorTestCase(unittest.TestCase):
             batch_id="batch-rb",
             original_path=str(self.drive / "Archive" / "unbatched.txt"),
             quarantine_path=str(unbatched),
+            size_bytes=len(b"unbatched"),
+            sha256=self.digest(b"unbatched"),
         )
 
         result = executor.rollback_batch(
@@ -751,6 +762,7 @@ class ExecutorTestCase(unittest.TestCase):
             quarantine_path=str(source),
             size_bytes=len(b"aged payload"),
             moved_at=aged,
+            sha256=self.digest(b"aged payload"),
         )
 
         with self.assertRaises(ValueError):
@@ -1672,6 +1684,7 @@ class ExecutorTestCase(unittest.TestCase):
             quarantine_path=str(source),
             size_bytes=len(b"quarantined preview"),
             moved_at=schema.to_utc_iso(NOW.timestamp()),
+            sha256=self.digest(b"quarantined preview"),
         )
 
         rollback_preview = executor.rollback_batch(
@@ -1744,6 +1757,7 @@ class ExecutorTestCase(unittest.TestCase):
             quarantine_path=str(source),
             size_bytes=len(b"quarantined locked content"),
             moved_at=schema.to_utc_iso(NOW.timestamp()),
+            sha256=self.digest(b"quarantined locked content"),
         )
 
         with schema.writer_lock(self.connection):
@@ -2648,6 +2662,522 @@ class ExecutorTestCase(unittest.TestCase):
         self.assertTrue(path.exists())
         self.assertEqual(self.actions(), [])
         self.assertEqual(self.decision(file_id)["status"], "pending")
+
+    def test_legacy_null_hash_requires_locked_upgrade_before_rollback_and_purge(
+        self,
+    ) -> None:
+        payload = b"legacy payload"
+        source = (
+            self.drive
+            / "_QUARANTINE"
+            / "batch-legacy-rb"
+            / "Archive"
+            / "legacy.bin"
+        )
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(payload)
+        original = self.drive / "Archive" / "legacy.bin"
+        rollback_action = self.add_action(
+            batch_id="batch-legacy-rb",
+            original_path=str(original),
+            quarantine_path=str(source),
+            size_bytes=len(payload),
+            moved_at=schema.to_utc_iso(NOW.timestamp()),
+        )
+        rollback_row = lambda: self.connection.execute(  # noqa: E731
+            "SELECT * FROM quarantine_actions WHERE action_id = ?",
+            (rollback_action,),
+        ).fetchone()
+        self.assertIsNone(rollback_row()["sha256"])
+
+        preview = executor.rollback_batch(
+            self.connection, "batch-legacy-rb", now=NOW
+        )
+        self.assertEqual(preview.blocked, 1)
+        self.assertEqual(preview.planned, 0)
+        blocked = executor.rollback_batch(
+            self.connection, "batch-legacy-rb", dry_run=False, now=NOW
+        )
+        self.assertEqual(blocked.blocked, 1)
+        self.assertEqual(blocked.restored, 0)
+        self.assertTrue(source.exists())
+        self.assertFalse(original.exists())
+        self.assertEqual(rollback_row()["status"], "quarantined")
+        self.assertEqual(self.journals(), [])
+
+        dry_verify = executor.verify_quarantine_hashes(
+            self.connection, batch_id="batch-legacy-rb"
+        )
+        self.assertEqual(dry_verify.planned, 1)
+        self.assertEqual(dry_verify.verified, 0)
+        self.assertIsNone(rollback_row()["sha256"])
+
+        with schema.writer_lock(self.connection):
+            with self.assertRaises(schema.WriterLockBusy):
+                executor.verify_quarantine_hashes(
+                    self.connection,
+                    batch_id="batch-legacy-rb",
+                    dry_run=False,
+                )
+        self.assertIsNone(rollback_row()["sha256"])
+
+        upgraded = executor.verify_quarantine_hashes(
+            self.connection, batch_id="batch-legacy-rb", dry_run=False
+        )
+        self.assertEqual(upgraded.verified, 1)
+        self.assertEqual(upgraded.blocked, 0)
+        self.assertEqual(rollback_row()["sha256"], self.digest(payload))
+        self.assertEqual(rollback_row()["status"], "quarantined")
+        self.assertEqual(self.journals(), [])
+
+        restored = executor.rollback_batch(
+            self.connection, "batch-legacy-rb", dry_run=False, now=NOW
+        )
+        self.assertEqual(restored.restored, 1)
+        self.assertEqual(original.read_bytes(), payload)
+        self.assertFalse(source.exists())
+        self.assertEqual(rollback_row()["status"], "restored")
+
+        purge_payload = b"legacy purge payload"
+        purge_source = (
+            self.drive
+            / "_QUARANTINE"
+            / "batch-legacy-purge"
+            / "Archive"
+            / "legacy.iso"
+        )
+        purge_source.parent.mkdir(parents=True, exist_ok=True)
+        purge_source.write_bytes(purge_payload)
+        aged = schema.to_utc_iso((NOW - timedelta(days=31)).timestamp())
+        purge_action = self.add_action(
+            batch_id="batch-legacy-purge",
+            original_path=str(self.drive / "Archive" / "legacy.iso"),
+            quarantine_path=str(purge_source),
+            size_bytes=len(purge_payload),
+            moved_at=aged,
+        )
+        blocked_purge_preview = executor.purge_quarantine(
+            self.connection,
+            batch_id="batch-legacy-purge",
+            older_than_days=30,
+            confirm=True,
+            dry_run=True,
+            now=NOW,
+        )
+        self.assertEqual(blocked_purge_preview.blocked, 1)
+        self.assertEqual(blocked_purge_preview.planned, 0)
+        blocked_purge = executor.purge_quarantine(
+            self.connection,
+            batch_id="batch-legacy-purge",
+            older_than_days=30,
+            confirm=True,
+            dry_run=False,
+            now=NOW,
+        )
+        self.assertEqual(blocked_purge.blocked, 1)
+        self.assertEqual(blocked_purge.purged, 0)
+        self.assertTrue(purge_source.exists())
+        self.assertEqual(
+            self.actions("batch-legacy-purge")[0]["status"], "quarantined"
+        )
+        self.assertEqual(
+            [row for row in self.journals() if row["operation"] == "purge"], []
+        )
+
+        upgraded_purge = executor.verify_quarantine_hashes(
+            self.connection, batch_id="batch-legacy-purge", dry_run=False
+        )
+        self.assertEqual(upgraded_purge.verified, 1)
+        purged = executor.purge_quarantine(
+            self.connection,
+            batch_id="batch-legacy-purge",
+            older_than_days=30,
+            confirm=True,
+            dry_run=False,
+            now=NOW,
+        )
+        self.assertEqual(purged.purged, 1)
+        self.assertFalse(purge_source.exists())
+        self.assertEqual(
+            self.actions("batch-legacy-purge")[0]["status"], "purged"
+        )
+        purge_journal = [
+            row for row in self.journals() if row["operation"] == "purge"
+        ]
+        self.assertEqual(len(purge_journal), 1)
+        self.assertEqual(purge_journal[0]["expected_sha256"], self.digest(purge_payload))
+        self.assertEqual(int(purge_journal[0]["action_id"]), purge_action)
+
+        missing_source = (
+            self.drive
+            / "_QUARANTINE"
+            / "batch-legacy-missing"
+            / "Archive"
+            / "missing.bin"
+        )
+        missing_action = self.add_action(
+            batch_id="batch-legacy-missing",
+            original_path=str(self.drive / "Archive" / "missing.bin"),
+            quarantine_path=str(missing_source),
+            size_bytes=5,
+        )
+        missing_result = executor.verify_quarantine_hashes(
+            self.connection, batch_id="batch-legacy-missing", dry_run=False
+        )
+        self.assertEqual(missing_result.skipped, 1)
+        missing_row = self.connection.execute(
+            "SELECT sha256, status FROM quarantine_actions WHERE action_id = ?",
+            (missing_action,),
+        ).fetchone()
+        self.assertIsNone(missing_row["sha256"])
+        self.assertEqual(missing_row["status"], "quarantined")
+
+        unreadable_payload = b"unreadable payload"
+        unreadable_source = (
+            self.drive
+            / "_QUARANTINE"
+            / "batch-legacy-unreadable"
+            / "Archive"
+            / "unreadable.bin"
+        )
+        unreadable_source.parent.mkdir(parents=True, exist_ok=True)
+        unreadable_source.write_bytes(unreadable_payload)
+        unreadable_action = self.add_action(
+            batch_id="batch-legacy-unreadable",
+            original_path=str(self.drive / "Archive" / "unreadable.bin"),
+            quarantine_path=str(unreadable_source),
+            size_bytes=len(unreadable_payload),
+        )
+        with mock.patch.object(
+            executor, "_sha256", side_effect=OSError("simulated unreadable")
+        ):
+            unreadable_result = executor.verify_quarantine_hashes(
+                self.connection, batch_id="batch-legacy-unreadable", dry_run=False
+            )
+        self.assertEqual(unreadable_result.blocked, 1)
+        unreadable_row = self.connection.execute(
+            "SELECT sha256 FROM quarantine_actions WHERE action_id = ?",
+            (unreadable_action,),
+        ).fetchone()
+        self.assertIsNone(unreadable_row["sha256"])
+        self.assertTrue(unreadable_source.exists())
+        recovered = executor.verify_quarantine_hashes(
+            self.connection, batch_id="batch-legacy-unreadable", dry_run=False
+        )
+        self.assertEqual(recovered.verified, 1)
+        self.assertEqual(
+            self.connection.execute(
+                "SELECT sha256 FROM quarantine_actions WHERE action_id = ?",
+                (unreadable_action,),
+            ).fetchone()["sha256"],
+            self.digest(unreadable_payload),
+        )
+
+    def test_cli_verify_quarantine_hashes_is_dry_run_by_default_and_apply_locks(
+        self,
+    ) -> None:
+        payload = b"cli legacy payload"
+        source = (
+            self.drive
+            / "_QUARANTINE"
+            / "batch-cli-legacy"
+            / "Archive"
+            / "cli.bin"
+        )
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(payload)
+        action_id = self.add_action(
+            batch_id="batch-cli-legacy",
+            original_path=str(self.drive / "Archive" / "cli.bin"),
+            quarantine_path=str(source),
+            size_bytes=len(payload),
+        )
+        stdout = io.StringIO()
+        with schema.writer_lock(self.connection):
+            with self.assertRaises(schema.WriterLockBusy):
+                executor.verify_quarantine_hashes(
+                    self.connection, batch_id="batch-cli-legacy", dry_run=False
+                )
+        with contextlib.redirect_stdout(stdout):
+            code = cli.main(
+                [
+                    "verify-quarantine-hashes",
+                    "--db",
+                    str(self.db_path),
+                    "--batch",
+                    "batch-cli-legacy",
+                ]
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(stdout.getvalue())["counts"]["planned"], 1)
+        self.assertIsNone(
+            self.connection.execute(
+                "SELECT sha256 FROM quarantine_actions WHERE action_id = ?",
+                (action_id,),
+            ).fetchone()["sha256"]
+        )
+
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            code = cli.main(
+                [
+                    "verify-quarantine-hashes",
+                    "--db",
+                    str(self.db_path),
+                    "--batch",
+                    "batch-cli-legacy",
+                    "--apply",
+                ]
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(stdout.getvalue())["counts"]["verified"], 1)
+        self.assertEqual(
+            self.connection.execute(
+                "SELECT sha256 FROM quarantine_actions WHERE action_id = ?",
+                (action_id,),
+            ).fetchone()["sha256"],
+            self.digest(payload),
+        )
+
+        missing_action = self.add_action(
+            batch_id="batch-cli-legacy-missing",
+            original_path=str(self.drive / "Archive" / "gone.bin"),
+            quarantine_path=str(
+                self.drive
+                / "_QUARANTINE"
+                / "batch-cli-legacy-missing"
+                / "Archive"
+                / "gone.bin"
+            ),
+            size_bytes=3,
+        )
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = cli.main(
+                [
+                    "verify-quarantine-hashes",
+                    "--db",
+                    str(self.db_path),
+                    "--apply",
+                ]
+            )
+        self.assertEqual(code, 1)
+        self.assertIn("unverified", stderr.getvalue())
+        self.assertIsNone(
+            self.connection.execute(
+                "SELECT sha256 FROM quarantine_actions WHERE action_id = ?",
+                (missing_action,),
+            ).fetchone()["sha256"]
+        )
+
+    def test_substituted_quarantine_blocks_rollback_and_purge_without_db_regression(
+        self,
+    ) -> None:
+        payload = b"trusted payload"
+        replacement = b"tampered conten"
+        self.assertEqual(len(replacement), len(payload))
+        original = self.write("Archive/substituted.bin", payload)
+        file_id = self.add_decision(original)
+        moved = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-substituted",
+            now=NOW,
+        )
+        self.assertEqual(moved.moved, 1)
+        source = Path(moved.items[0].quarantine_path)
+        source.write_bytes(replacement)
+
+        rollback_preview = executor.rollback_batch(
+            self.connection, "batch-substituted", now=NOW
+        )
+        self.assertEqual(rollback_preview.blocked, 1)
+        self.assertEqual(rollback_preview.planned, 0)
+        rollback_blocked = executor.rollback_batch(
+            self.connection, "batch-substituted", dry_run=False, now=NOW
+        )
+        self.assertEqual(rollback_blocked.blocked, 1)
+        self.assertEqual(rollback_blocked.restored, 0)
+        self.assertEqual(source.read_bytes(), replacement)
+        self.assertFalse(original.exists())
+        action = self.actions("batch-substituted")[0]
+        self.assertEqual(action["status"], "quarantined")
+        self.assertIsNone(action["restored_at"])
+        self.assertEqual(self.file_status(file_id), "quarantined")
+        decision = self.decision(file_id)
+        self.assertEqual(decision["status"], "applied")
+        self.assertEqual(decision["verdict"], "quarantine")
+        self.assertEqual(
+            [row for row in self.journals() if row["operation"] == "rollback"], []
+        )
+
+        aged = schema.to_utc_iso((NOW - timedelta(days=31)).timestamp())
+        self.connection.execute(
+            "UPDATE quarantine_actions SET moved_at = ? WHERE batch_id = ?",
+            (aged, "batch-substituted"),
+        )
+        self.connection.commit()
+        purge_preview = executor.purge_quarantine(
+            self.connection,
+            batch_id="batch-substituted",
+            older_than_days=30,
+            confirm=True,
+            dry_run=True,
+            now=NOW,
+        )
+        self.assertEqual(purge_preview.blocked, 1)
+        self.assertEqual(purge_preview.planned, 0)
+        purge_blocked = executor.purge_quarantine(
+            self.connection,
+            batch_id="batch-substituted",
+            older_than_days=30,
+            confirm=True,
+            dry_run=False,
+            now=NOW,
+        )
+        self.assertEqual(purge_blocked.blocked, 1)
+        self.assertEqual(purge_blocked.purged, 0)
+        self.assertTrue(source.exists())
+        self.assertEqual(source.read_bytes(), replacement)
+        action = self.actions("batch-substituted")[0]
+        self.assertEqual(action["status"], "quarantined")
+        self.assertIsNone(action["purged_at"])
+        self.assertEqual(self.file_status(file_id), "quarantined")
+        decision = self.decision(file_id)
+        self.assertEqual(decision["status"], "applied")
+        self.assertEqual(decision["verdict"], "quarantine")
+        self.assertEqual(
+            [row for row in self.journals() if row["operation"] == "purge"], []
+        )
+
+    def test_interrupted_rollback_tampered_source_needs_operator_without_regression(
+        self,
+    ) -> None:
+        payload = b"rollback tamper payload"
+        replacement = b"X" * len(payload)
+        original = self.write("Archive/rollback-tamper.bin", payload)
+        file_id = self.add_decision(original)
+        moved = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-rb-tamper",
+            now=NOW,
+        )
+        source = Path(moved.items[0].quarantine_path)
+        with mock.patch.object(
+            executor, "_atomic_move", side_effect=CrashInjected("during rollback")
+        ):
+            with self.assertRaises(CrashInjected):
+                executor.rollback_batch(
+                    self.connection,
+                    "batch-rb-tamper",
+                    dry_run=False,
+                    now=NOW,
+                )
+        source.write_bytes(replacement)
+
+        reconciled = executor.reconcile_quarantine_journal(self.connection, now=NOW)
+        self.assertEqual(len(reconciled.items), 1)
+        self.assertEqual(reconciled.items[0].phase, "needs_operator")
+        self.assertEqual(reconciled.items[0].conflict_state, "hash_mismatch")
+        self.assertEqual(source.read_bytes(), replacement)
+        self.assertFalse(original.exists())
+        action = self.actions("batch-rb-tamper")[0]
+        self.assertEqual(action["status"], "quarantined")
+        self.assertIsNone(action["restored_at"])
+        self.assertEqual(self.file_status(file_id), "quarantined")
+        decision = self.decision(file_id)
+        self.assertEqual(decision["status"], "applied")
+        self.assertEqual(decision["verdict"], "quarantine")
+        rollback_journal = [
+            row for row in self.journals() if row["operation"] == "rollback"
+        ][0]
+        self.assertEqual(rollback_journal["phase"], "needs_operator")
+        self.assertEqual(rollback_journal["conflict_state"], "hash_mismatch")
+
+        blocked = executor.rollback_batch(
+            self.connection, "batch-rb-tamper", dry_run=False, now=NOW
+        )
+        self.assertEqual(blocked.blocked, 1)
+        self.assertEqual(blocked.restored, 0)
+        self.assertEqual(source.read_bytes(), replacement)
+        self.assertFalse(original.exists())
+        self.assertEqual(self.actions("batch-rb-tamper")[0]["status"], "quarantined")
+        self.assertEqual(self.file_status(file_id), "quarantined")
+        self.assertEqual(self.decision(file_id)["status"], "applied")
+
+    def test_interrupted_purge_tampered_source_needs_operator_without_regression(
+        self,
+    ) -> None:
+        payload = b"purge tamper payload"
+        replacement = b"Y" * len(payload)
+        original = self.write("Archive/purge-tamper.iso", payload)
+        file_id = self.add_decision(original)
+        moved = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-purge-tamper",
+            now=NOW,
+        )
+        source = Path(moved.items[0].quarantine_path)
+        aged = schema.to_utc_iso((NOW - timedelta(days=31)).timestamp())
+        self.connection.execute(
+            "UPDATE quarantine_actions SET moved_at = ? WHERE batch_id = ?",
+            (aged, "batch-purge-tamper"),
+        )
+        self.connection.commit()
+        with mock.patch.object(
+            executor, "_delete_file", side_effect=CrashInjected("before purge delete")
+        ):
+            with self.assertRaises(CrashInjected):
+                executor.purge_quarantine(
+                    self.connection,
+                    batch_id="batch-purge-tamper",
+                    older_than_days=30,
+                    confirm=True,
+                    dry_run=False,
+                    now=NOW,
+                )
+        self.assertTrue(source.exists())
+        source.write_bytes(replacement)
+
+        reconciled = executor.reconcile_quarantine_journal(self.connection, now=NOW)
+        self.assertEqual(len(reconciled.items), 1)
+        self.assertEqual(reconciled.items[0].phase, "needs_operator")
+        self.assertEqual(reconciled.items[0].conflict_state, "hash_mismatch")
+        self.assertEqual(source.read_bytes(), replacement)
+        action = self.actions("batch-purge-tamper")[0]
+        self.assertEqual(action["status"], "quarantined")
+        self.assertIsNone(action["purged_at"])
+        self.assertEqual(self.file_status(file_id), "quarantined")
+        decision = self.decision(file_id)
+        self.assertEqual(decision["status"], "applied")
+        self.assertEqual(decision["verdict"], "quarantine")
+        purge_journal = [
+            row for row in self.journals() if row["operation"] == "purge"
+        ][0]
+        self.assertEqual(purge_journal["phase"], "needs_operator")
+        self.assertEqual(purge_journal["conflict_state"], "hash_mismatch")
+
+        blocked = executor.purge_quarantine(
+            self.connection,
+            batch_id="batch-purge-tamper",
+            older_than_days=30,
+            confirm=True,
+            dry_run=False,
+            now=NOW,
+        )
+        self.assertEqual(blocked.blocked, 1)
+        self.assertEqual(blocked.purged, 0)
+        self.assertTrue(source.exists())
+        self.assertEqual(source.read_bytes(), replacement)
+        self.assertEqual(self.actions("batch-purge-tamper")[0]["status"], "quarantined")
+        self.assertEqual(self.file_status(file_id), "quarantined")
+        self.assertEqual(self.decision(file_id)["status"], "applied")
 
     def test_invalid_journal_provenance_becomes_needs_operator(self) -> None:
         path = self.write("Archive/invalid-journal.bin", b"invalid journal")
