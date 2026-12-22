@@ -6,6 +6,10 @@
 *.db
 *.db-wal
 *.db-shm
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+operator_rules.jsonl
 logs/
 reports/
 *.report.json
@@ -29,3 +33,6 @@ htmlcov/
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Local planning notes - never commit
+docs/roadmaps/

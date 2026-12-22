@@ -1,8 +1,9 @@
 # Acceptance Guide — Review Console & Live Multi-Drive Onboarding
 
 **Project:** AI Storage Hygiene & Semantic Triage Engine
-**Phase:** 6 — lightweight review console and live multi-drive acceptance
-**Date:** 2026-11-30
+**Phase:** 6 — lightweight review console and live multi-drive acceptance (updated for
+Phase 7 hardening)
+**Date:** 2026-12-22
 **Audience:** operator running the console locally
 
 > Read `AGENTS.md` first. The console is a local control surface for a pipeline
@@ -35,8 +36,9 @@ Live-drive acceptance in Sections 6–7 is operator-run by design.
   `--host` flag, and `create_server(host=...)` raises for `0.0.0.0`, `localhost`,
   LAN addresses, or hostnames.
 - **Rebinding and CSRF checks.** Requests whose `Host` header is not loopback are
-  rejected with `403`. POST requests with a non-loopback `Origin` are rejected,
-  and POST bodies must be `application/json`.
+  rejected with `403`. POST requests must include a loopback `Origin` header and a JSON
+  content type; missing or non-loopback `Origin` headers and non-JSON bodies are rejected.
+  Non-browser API clients must send `Origin: http://127.0.0.1:<port>`.
 - **Read-only static surface.** Only `index.html`, `app.js`, and `style.css` are
   served. Directory traversal and unknown filenames return `404`.
 - **Safe rendering.** `app.js` uses `createElement` and `textContent` exclusively.
@@ -59,6 +61,7 @@ Live-drive acceptance in Sections 6–7 is operator-run by design.
 ## 3. Prerequisites
 
 - Windows 10/11, Python 3.11+ (`py` launcher available).
+- No third-party Python packages; the runtime and tests use only the standard library.
 - Run commands from the `ai-storage-triage` repository root.
 - Secrets, when the LLM phase is used, are injected by Infisical:
 
@@ -236,7 +239,7 @@ not the only copy of anything.
 - Put it behind a reverse proxy or Cloudflare tunnel.
 - Scan `C:\Windows`, `Program Files`, `ProgramData`, `AppData`, `.git`, `.ssh`,
   cloud-sync placeholders, or any volume you have not backed up.
-- Run `init_db.py`, drop tables, or delete files by hand from `_QUARANTINE`.
+- Drop tables or delete files by hand from `_QUARANTINE`.
 
 ---
 
@@ -248,20 +251,25 @@ py -m unittest tests.test_server -v
 git diff --check
 ```
 
-Expected: the full discovery suite is green, including the 12 Phase 6 tests.
-The Phase 6 suite exercises:
+Expected: the full discovery suite is green (277 tests at time of writing; the count may
+grow). The suite covers the console contract, including:
 
 - loopback binding and rejection of `0.0.0.0` / `localhost` / LAN hosts;
 - `Host` header rebinding rejection;
+- missing and non-loopback `Origin` write rejection plus non-JSON POST refusal;
 - static allow-list and traversal rejection;
 - safe round-trip of `<img src=x onerror=alert(1)>.txt` and script-like reasons;
 - summary math, queue pagination/filters, duplicate comparison payloads;
 - operator override persistence and `operator_rules.jsonl` logging;
 - protected-path and already-applied override refusal;
-- cross-origin and non-JSON POST refusal;
 - quarantine batch listing, dry-run, approval gate, batch restore;
 - single-file restore;
 - the full fixture workflow with an in-process LLM transport.
+
+Phase 7 hardening regressions additionally cover durable journal ordering, stored-hash
+and provenance validation, mounted-volume serial checks, adjacent identity revalidation,
+replacement-preserving purge, immutable confidence floors, ancestor-junction protection,
+and scanner log redaction.
 
 `git diff --check` is expected to report only Git's normal LF→CRLF notices, if
 any; no whitespace errors.
@@ -286,11 +294,9 @@ any; no whitespace errors.
 
 ---
 
-## 9. Handoff notes
+## 9. Operational notes
 
-- Phase 6 adds `triage_server.py`, `frontend/`, `tests/test_server.py`, and this
-  guide. It does not modify `init_db.py`, schema tables, the scanner, dedupe,
-  dossier, LLM, or executor modules.
+- Phase 6 adds `triage_server.py`, `frontend/`, `tests/test_server.py`, and this guide.
 - The console has no authentication because it is a single-user loopback tool.
   Any local process running as the same user can call the API. That trust boundary
   is intentional; do not expose the port.

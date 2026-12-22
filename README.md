@@ -40,7 +40,9 @@ Operator acceptance and live-drive onboarding: `docs/ACCEPTANCE.md`.
 
 ## Quick start
 
-Requires Windows 10/11 and Python 3.11+ (`py` launcher). Run from the repository root.
+Requires Windows 10/11 and Python 3.11+ (`py` launcher). No third-party packages are
+required; the runtime and tests use only the Python standard library. Run from the
+repository root.
 
 ```powershell
 # 1. Synthetic test suite (temp fixtures only)
@@ -190,9 +192,9 @@ py triage_cli.py purge-quarantine --batch <id> --older-than-days 30 --confirm --
 
 `triage_server.py` is a stdlib-only local dashboard. It binds **only** to `127.0.0.1`
 (`create_server()` rejects every other host), validates the `Host` header against DNS
-rebinding, rejects non-loopback `Origin` headers and non-JSON writes, and serves only an
-allow-listed `frontend/` (`index.html`, `app.js`, `style.css`) with a strict CSP and
-`nosniff`.
+rebinding, requires a loopback `Origin` header and JSON content type on writes, and serves
+only an allow-listed `frontend/` (`index.html`, `app.js`, `style.css`) with a strict CSP
+and `nosniff`.
 
 ```powershell
 py triage_server.py --db .runtime/triage.sqlite3 --port 8765
@@ -222,7 +224,7 @@ py -m unittest tests.test_executor tests.test_server -q
 git diff --check
 ```
 
-The full synthetic suite is 276 tests and uses temporary trees, injected LLM transports,
+The full synthetic suite is 277 tests and uses temporary trees, injected LLM transports,
 and ephemeral loopback-only server bindings. It never scans a live volume or makes a live
 network request.
 
@@ -234,3 +236,7 @@ from the environment variable named by `llm.base_url_env`. `llm.max_retries`,
 `llm.backoff_seconds`, and `llm.max_consecutive_failures` tune retry/circuit behaviour.
 `scan.roots` is empty so no live volume is scanned by default. `load_config()` rejects
 plaintext secret fields.
+
+## License
+
+MIT License. See `LICENSE`.

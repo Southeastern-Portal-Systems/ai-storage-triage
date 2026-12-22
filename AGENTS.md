@@ -7,20 +7,23 @@ It inventories local and external volumes, finds duplicates and stale clutter, a
 local/API LLM for schema-validated verdicts, and can move approved items into a
 per-drive `_QUARANTINE\<batch_id>\` folder with a reversible SQLite manifest.
 
-Status: **Phase 6 complete** (scaffold, guardrails, config, fixtures, SQLite inventory
-schema, read-only multi-drive scanner, deterministic size/partial/full duplicate
-grouping, canonical archive and ephemeral-cache rules, secret-safe folder/file dossier
-builder with bounded redacted snippets and token-bounded batches, a schema-enforced
-OpenAI-compatible LLM triage client with fail-closed verdicts, request/token budgets,
-and resumable `llm_batches`, an atomic `_QUARANTINE` executor with same-volume
-renames, verified cross-volume fallback, auditable `quarantine_actions`, one-command
-rollback, and an approval-gated purge, plus a loopback-only review console with an
-operator override queue and quarantine batch management). Live-drive onboarding is
-documented in `docs/ACCEPTANCE.md` and is operator-run; automated tests never scan a
-live volume.
+Status: **Phase 6 complete**, with mandatory Phase 7A/7B quarantine, guardrail, and
+pre-live safety hardening complete. The pipeline includes guardrails, config, synthetic
+multi-drive fixtures, the WAL-mode SQLite inventory schema, a read-only multi-drive
+scanner, deterministic size/partial/full duplicate grouping, canonical archive and
+ephemeral-cache rules, a secret-safe dossier builder with bounded redacted snippets and
+token-bounded batches, a schema-enforced OpenAI-compatible LLM triage client with
+fail-closed verdicts, request/token budgets, and resumable `llm_batches`, an atomic
+`_QUARANTINE` executor with durable journals, verified cross-volume fallback, auditable
+`quarantine_actions`, one-command rollback, and an approval-gated purge, plus a
+loopback-only review console with an operator override queue and quarantine batch
+management. Optional Phase 7C scale and ergonomics work remains future work. Live-drive
+onboarding is documented in `docs/ACCEPTANCE.md` and is operator-run; automated tests
+never scan a live volume or call a live model endpoint.
 
-Canonical roadmap: `docs/handoffs/ai-storage-triage-phased-roadmap-2026-11-25.md`
-(in the parent `C:\AI-Portals` docs tree).
+Project overview and module layout: `README.md`. Operator acceptance:
+`docs/ACCEPTANCE.md`. Local planning notes under `docs/roadmaps/` are ignored and must
+not be committed.
 
 ## Non-Negotiable Safety Rules
 
@@ -134,11 +137,12 @@ No `.bak`, `.orig`, or scratch files in the repo.
   source, rollback restores exact paths without overwriting, and purge deletes
   nothing without both `confirm=True` and `dry_run=False`; only then commit
   `feat(quarantine): add atomic quarantine mover and rollback engine`.
-- Phase 6 verification must prove the server binds only to `127.0.0.1`, rejects
-  non-loopback `Host`/`Origin` writes, serves only allow-listed static files with a
-  strict CSP, keeps HTML/script characters in filenames and LLM reasons as plain
-  JSON/text, refuses protected-path and already-applied overrides, previews rollback
-  unless both `dry_run=false` and `confirm=true` are supplied, and completes
+- Phase 6 verification must prove the server binds only to `127.0.0.1`, requires a
+  loopback `Origin` and rejects non-loopback `Host`/`Origin` writes, serves only
+  allow-listed static files with a strict CSP, keeps HTML/script characters in filenames
+  and LLM reasons as plain JSON/text, refuses protected-path and already-applied
+  overrides, previews rollback unless both `dry_run=false` and `confirm=true` are
+  supplied, and completes
   `scan → dedupe → dossier → llm → execute → review override → rollback` on synthetic
   drives with an in-process LLM transport; only then commit
   `feat(ui): add human review queue and quarantine management console`.
