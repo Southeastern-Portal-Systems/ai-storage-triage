@@ -314,12 +314,15 @@ class ServerTestCase(unittest.TestCase):
         payload: Any = None,
         *,
         headers: dict[str, str] | None = None,
+        include_origin: bool = True,
     ) -> tuple[int, dict[str, str], bytes]:
         body: bytes | None = None
         request_headers = {"Accept": "application/json"}
         if payload is not None:
             body = json.dumps(payload).encode("utf-8")
             request_headers["Content-Type"] = "application/json"
+        if include_origin and method.upper() in {"POST", "PUT", "PATCH", "DELETE"}:
+            request_headers["Origin"] = self.base
         if headers:
             request_headers.update(headers)
         connection = http.client.HTTPConnection(
@@ -343,9 +346,10 @@ class ServerTestCase(unittest.TestCase):
         payload: Any = None,
         *,
         headers: dict[str, str] | None = None,
+        include_origin: bool = True,
     ) -> tuple[int, dict[str, str], Any]:
         status, response_headers, raw = self.call(
-            method, path, payload, headers=headers
+            method, path, payload, headers=headers, include_origin=include_origin
         )
         parsed = json.loads(raw.decode("utf-8")) if raw else None
         return status, response_headers, parsed
@@ -1103,6 +1107,15 @@ class ServerTestCase(unittest.TestCase):
         file_id, _path = self.add_file("origin.txt", content=b"origin")
         decision_id = self.add_decision(file_id)
         self.start_server()
+
+        status, _headers, payload = self.json_call(
+            "POST",
+            f"/api/decisions/{decision_id}/override",
+            {"verdict": "keep"},
+            include_origin=False,
+        )
+        self.assertEqual(status, 403)
+        self.assertEqual(payload["error"], "forbidden_origin")
 
         status, _headers, payload = self.json_call(
             "POST",

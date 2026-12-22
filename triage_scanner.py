@@ -518,7 +518,10 @@ class InventoryScanner:
 
         if _is_internal_root(root):
             stats.skipped_roots += 1
-            logger.info("skipping internal scan root %s", root)
+            logger.info(
+                "skipping internal scan root %s",
+                guardrails.redact_text(str(root)),
+            )
             return False
 
         anchor = volume.root or _drive_root(root)
@@ -527,14 +530,24 @@ class InventoryScanner:
             reason = root_result.reason
             if "does not exist" in reason.casefold():
                 stats.errors += 1
-                logger.warning("scan root does not exist: %s", root)
+                logger.warning(
+                    "scan root does not exist: %s",
+                    guardrails.redact_text(str(root)),
+                )
             else:
                 stats.skipped_roots += 1
-                logger.warning("skipping protected scan root %s: %s", root, reason)
+                logger.warning(
+                    "skipping protected scan root %s: %s",
+                    guardrails.redact_text(str(root)),
+                    guardrails.redact_text(str(reason)),
+                )
             return False
         if root_result.info is None or not stat.S_ISDIR(root_result.info.st_mode):
             stats.errors += 1
-            logger.warning("scan root is not a readable directory: %s", root)
+            logger.warning(
+                "scan root is not a readable directory: %s",
+                guardrails.redact_text(str(root)),
+            )
             return False
 
         pending: list[str] = [os.path.abspath(root)]
@@ -552,7 +565,7 @@ class InventoryScanner:
                     stats.skipped_protected += 1
                 logger.debug(
                     "skipping unsafe directory during scan: %s",
-                    current_result.reason,
+                    guardrails.redact_text(str(current_result.reason)),
                 )
                 continue
             try:
@@ -560,7 +573,10 @@ class InventoryScanner:
                     entries = sorted(iterator, key=lambda item: os.path.normcase(item.name))
             except OSError:
                 stats.errors += 1
-                logger.warning("cannot read directory: %s", current)
+                logger.warning(
+                    "cannot read directory: %s",
+                    guardrails.redact_text(str(current)),
+                )
                 continue
 
             child_directories: list[str] = []
@@ -570,7 +586,10 @@ class InventoryScanner:
                     entry.name.casefold() in _INTERNAL_DIRECTORY_NAMES
                     or self._is_database_artifact(path)
                 ):
-                    logger.debug("skipping internal scanner path %s", path)
+                    logger.debug(
+                        "skipping internal scanner path %s",
+                        guardrails.redact_text(str(path)),
+                    )
                     continue
                 result = self._check_guarded(path, anchor)
                 if not result.safe:
@@ -578,7 +597,11 @@ class InventoryScanner:
                         stats.skipped_reparse += 1
                     else:
                         stats.skipped_protected += 1
-                    logger.debug("skipping guarded entry %s: %s", path, result.reason)
+                    logger.debug(
+                        "skipping guarded entry %s: %s",
+                        guardrails.redact_text(str(path)),
+                        guardrails.redact_text(str(result.reason)),
+                    )
                     continue
                 if result.info is None:
                     continue
@@ -594,7 +617,10 @@ class InventoryScanner:
                     stat_result = os.stat(path, follow_symlinks=False)
                 except OSError:
                     stats.errors += 1
-                    logger.warning("cannot stat entry: %s", path)
+                    logger.warning(
+                        "cannot stat entry: %s",
+                        guardrails.redact_text(str(path)),
+                    )
                     continue
 
                 self._record_file(
@@ -659,8 +685,8 @@ class InventoryScanner:
             stats.errors += 1
             logger.warning(
                 "conflicting inventory row for volume %s path %s",
-                record.drive_serial,
-                record.rel_path,
+                guardrails.redact_text(str(record.drive_serial)),
+                guardrails.redact_text(str(record.rel_path)),
             )
 
     # -- persistence ------------------------------------------------------- #

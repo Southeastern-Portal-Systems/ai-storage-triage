@@ -626,6 +626,21 @@ class ScannerInventoryTests(DatabaseTestCase):
             self.assertEqual(stats.files_scanned, 0)
             self.assertEqual(self.rows("SELECT * FROM files"), [])
 
+    def test_scanner_logs_redact_credential_shaped_paths(self) -> None:
+        missing = Path(self._temp.name) / "missing api_key=placeholder-not-a-secret"
+        inventory = scanner.InventoryScanner(
+            self.connection,
+            volume_resolver=resolver_for({}),
+        )
+
+        with self.assertLogs(scanner.logger, level="WARNING") as captured:
+            stats = inventory.scan([missing])
+
+        logged = "\n".join(captured.output)
+        self.assertEqual(stats.errors, 1)
+        self.assertNotIn("placeholder-not-a-secret", logged)
+        self.assertIn("[REDACTED]", logged)
+
     def test_quarantine_and_runtime_directories_are_excluded_from_scan(self) -> None:
         with synthetic_drives() as fixtures:
             quarantined = fixtures.d_mock / "_QUARANTINE" / "batch-1" / "moved.txt"

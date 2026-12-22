@@ -929,7 +929,9 @@ class TriageRequestHandler(BaseHTTPRequestHandler):
     def _check_origin(self) -> None:
         origin = self.headers.get("Origin")
         if not origin:
-            return
+            raise ApiError(
+                403, "forbidden_origin", "writes require a loopback Origin header"
+            )
         parsed = urlsplit(origin)
         if parsed.scheme not in ("http", "https") or parsed.hostname not in _LOOPBACK_HOSTS:
             raise ApiError(403, "forbidden_origin", "cross-origin writes are not allowed")
