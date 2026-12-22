@@ -48,6 +48,10 @@ DEFAULT_CHECKPOINT_BATCH_SIZE = 500
 _MISSING_BATCH_SIZE = 500
 
 
+class ScanResumeError(ValueError):
+    """Raised when a resumable scan checkpoint no longer matches mounted drives."""
+
+
 def _is_memory_database(path: str) -> bool:
     return path == ":memory:" or path.startswith("file::memory:")
 
@@ -236,6 +240,13 @@ def _inode_id(stat_result: os.stat_result) -> str | None:
     if inode is None or device is None:
         return None
     return f"{int(device)}:{int(inode)}"
+
+
+def _normalized_serial(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text.casefold() if text else None
 
 
 # --------------------------------------------------------------------------- #
@@ -609,8 +620,45 @@ class InventoryScanner:
             stats=stats,
         )
 
+    def _validated_resume_volumes(
+        self,
+        roots: tuple[str, ...],
+        root_entries: tuple[dict[str, Any], ...],
+    ) -> dict[str, VolumeIdentity]:
+        """Re-resolve every mounted drive before trusting checkpoint metadata.
+
+        A stored volume serial is only an identity claim from the interrupted
+        run.  If an external drive was swapped under the same letter while the
+        scan was stopped, resuming with the stored serial would mix two physical
+        volumes in one inventory and corrupt missing-file reconciliation.
+        """
+
+        volumes: dict[str, VolumeIdentity] = {}
+        for root, entry in zip(roots, root_entries):
+            current = self.volume_resolver(root)
+            stored_serial = _normalized_serial(entry.get("drive_serial"))
+            current_serial = _normalized_serial(current.serial)
+            if stored_serial is None or current_serial is None:
+                raise ScanResumeError(
+                    "cannot resume scan run: mounted volume serial is unavailable "
+                    f"for root {guardrails.redact_text(root)!r}; start a fresh scan "
+                    "with resume=False after verifying the drive"
+                )
+            if stored_serial != current_serial:
+                raise ScanResumeError(
+                    "cannot resume scan run: mounted volume identity changed for "
+                    f"root {guardrails.redact_text(root)!r}; start a fresh scan "
+                    "with resume=False after verifying the drive"
+                )
+            volumes[root] = current
+        return volumes
+
     def _state_from_rows(
-        self, run_row: sqlite3.Row, checkpoint_row: sqlite3.Row
+        self,
+        run_row: sqlite3.Row,
+        checkpoint_row: sqlite3.Row,
+        *,
+        volumes: dict[str, VolumeIdentity],
     ) -> _RunState:
         root_entries_value = json.loads(run_row["roots_json"] or "[]")
         if not isinstance(root_entries_value, list):
@@ -619,21 +667,6 @@ class InventoryScanner:
             entry for entry in root_entries_value if isinstance(entry, dict)
         )
         roots = tuple(str(entry["path"]) for entry in root_entries)
-        volumes: dict[str, VolumeIdentity] = {}
-        for root, entry in zip(roots, root_entries):
-            volumes[root] = VolumeIdentity(
-                root=str(entry.get("volume_root") or _drive_root(root)),
-                serial=(
-                    str(entry["drive_serial"])
-                    if entry.get("drive_serial") is not None
-                    else None
-                ),
-                label=(
-                    str(entry["drive_label"])
-                    if entry.get("drive_label") is not None
-                    else None
-                ),
-            )
         try:
             scanned_roots_value = json.loads(
                 checkpoint_row["scanned_roots_json"] or "[]"
@@ -705,7 +738,12 @@ class InventoryScanner:
             raise ValueError(
                 f"scan run {run_id} roots do not match the requested roots"
             )
-        state = self._state_from_rows(run_row, checkpoint)
+        root_entries = tuple(
+            entry for entry in entries if isinstance(entry, dict)
+        )
+        roots = tuple(str(entry["path"]) for entry in root_entries)
+        volumes = self._validated_resume_volumes(roots, root_entries)
+        state = self._state_from_rows(run_row, checkpoint, volumes=volumes)
         now = utc_now_iso()
         with self.connection:
             self.connection.execute(
@@ -1145,12 +1183,46 @@ class InventoryScanner:
             self._emit_progress(state, progress_callback, started, resumed)
             return
 
+        # Stream directory entries in checkpoint-sized chunks.  Sorting all of
+        # os.scandir would materialize an arbitrarily large directory in memory;
+        # scan_seen_paths is the durable resume frontier, so reloading a directory
+        # simply skips entries whose committed chunk was already processed.
         try:
             with os.scandir(directory) as iterator:
-                entries = sorted(
-                    iterator,
-                    key=lambda item: (os.path.normcase(item.name), item.name),
-                )
+                chunk: list[os.DirEntry[str]] = []
+                for entry in iterator:
+                    path_key = os.path.normcase(os.path.abspath(entry.path))
+                    already_seen = self.connection.execute(
+                        "SELECT 1 FROM scan_seen_paths "
+                        "WHERE run_id = ? AND path_key = ? LIMIT 1",
+                        (state.run_id, path_key),
+                    ).fetchone()
+                    if already_seen is not None:
+                        continue
+                    chunk.append(entry)
+                    if len(chunk) >= self.checkpoint_batch_size:
+                        self._process_directory_chunk(
+                            state,
+                            chunk,
+                            anchor,
+                            root_index,
+                            volume,
+                            progress_callback,
+                            started,
+                            resumed,
+                        )
+                        chunk = []
+                if chunk:
+                    self._process_directory_chunk(
+                        state,
+                        chunk,
+                        anchor,
+                        root_index,
+                        volume,
+                        progress_callback,
+                        started,
+                        resumed,
+                    )
         except OSError:
             stats.errors += 1
             logger.warning(
@@ -1163,35 +1235,37 @@ class InventoryScanner:
             self._emit_progress(state, progress_callback, started, resumed)
             return
 
-        cursor = state.active_cursor
-        if cursor is not None:
-            cursor_key = (os.path.normcase(cursor), cursor)
-            entries = [
-                entry
-                for entry in entries
-                if (os.path.normcase(entry.name), entry.name) > cursor_key
-            ]
-        if not entries:
-            with self.connection:
-                self._clear_active(state)
-                self._persist_state(state)
-            self._emit_progress(state, progress_callback, started, resumed)
-            return
+        with self.connection:
+            self._clear_active(state)
+            self._persist_state(state)
+        self._emit_progress(state, progress_callback, started, resumed)
 
-        index = 0
-        total = len(entries)
-        while index < total:
-            chunk = entries[index : index + self.checkpoint_batch_size]
-            last_chunk = index + len(chunk) >= total
-            with self.connection:
-                for entry in chunk:
-                    self._process_entry(state, entry, anchor, root_index, volume)
-                state.active_cursor = chunk[-1].name
-                if last_chunk:
-                    self._clear_active(state)
-                self._persist_state(state)
-            self._emit_progress(state, progress_callback, started, resumed)
-            index += len(chunk)
+    def _process_directory_chunk(
+        self,
+        state: _RunState,
+        chunk: list[os.DirEntry[str]],
+        anchor: str,
+        root_index: int,
+        volume: VolumeIdentity,
+        progress_callback: ProgressCallback | None,
+        started: float,
+        resumed: bool,
+    ) -> None:
+        with self.connection:
+            for entry in chunk:
+                path = os.path.abspath(entry.path)
+                path_key = os.path.normcase(path)
+                cursor = self.connection.execute(
+                    "INSERT OR IGNORE INTO scan_seen_paths "
+                    "(run_id, path_key, abs_path) VALUES (?, ?, ?)",
+                    (state.run_id, path_key, path),
+                )
+                if (cursor.rowcount or 0) == 0:
+                    continue
+                self._process_entry(state, entry, anchor, root_index, volume)
+            state.active_cursor = chunk[-1].name
+            self._persist_state(state)
+        self._emit_progress(state, progress_callback, started, resumed)
 
     def _process_entry(
         self,

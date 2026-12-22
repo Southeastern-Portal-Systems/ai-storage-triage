@@ -1200,6 +1200,121 @@ class CheckpointedScanTests(DatabaseTestCase):
         self.assertEqual(checkpoint["phase"], "completed")
         self.assertEqual(self.checkpoint_counts(failed_id), (0, 0, 0))
 
+    def test_resume_refuses_after_drive_swap_under_same_root(self) -> None:
+        root = Path(self._temp.name) / "swap-drive"
+        files = build_bulk_tree(root, directories=4, files_per_directory=10)
+        mounted = {"serial": "FAKE-DRIVE-A"}
+
+        def resolve(path: str) -> scanner.VolumeIdentity:
+            return scanner.VolumeIdentity(
+                root=str(root), serial=mounted["serial"], label="Mock swap drive"
+            )
+
+        def inventory() -> scanner.InventoryScanner:
+            return scanner.InventoryScanner(
+                self.connection,
+                volume_resolver=resolve,
+                checkpoint_batch_size=5,
+            )
+
+        def interrupt(event: scanner.ScanProgress) -> None:
+            if event.status == "running" and event.files_scanned >= 8:
+                raise SimulatedInterruption("simulated interruption")
+
+        with self.assertLogs(scanner.logger, level="ERROR"):
+            with self.assertRaises(SimulatedInterruption):
+                inventory().scan([root], progress_callback=interrupt)
+        failed_id = int(
+            self.rows("SELECT run_id FROM scan_runs ORDER BY run_id DESC LIMIT 1")[0][
+                "run_id"
+            ]
+        )
+
+        # Same root path and drive letter, different physical volume serial.
+        mounted["serial"] = "FAKE-DRIVE-B"
+        with self.assertRaises(scanner.ScanResumeError) as caught:
+            inventory().scan([root])
+        self.assertIn("mounted volume identity changed", str(caught.exception))
+        with self.assertRaises(scanner.ScanResumeError):
+            inventory().scan([root], resume_run_id=failed_id)
+
+        runs = self.rows("SELECT run_id, status FROM scan_runs ORDER BY run_id")
+        self.assertEqual(int(runs[-1]["run_id"]), failed_id)
+        checkpoint = self.rows(
+            "SELECT status, phase FROM scan_checkpoints WHERE run_id = ?",
+            (failed_id,),
+        )[0]
+        self.assertEqual(checkpoint["status"], "failed")
+        self.assertNotEqual(checkpoint["phase"], "completed")
+        statuses = {
+            row["status"] for row in self.rows("SELECT DISTINCT status FROM files")
+        }
+        self.assertNotIn("missing", statuses)
+
+        fresh = inventory().scan([root], resume=False)
+        self.assertEqual(fresh.status, "completed")
+        self.assertEqual(fresh.files_scanned, len(files))
+
+    def test_directory_entries_stream_in_checkpoint_chunks(self) -> None:
+        root = Path(self._temp.name) / "stream-drive"
+        root.mkdir(parents=True, exist_ok=True)
+        for index in range(23):
+            (root / f"file-{index:02d}.txt").write_text(
+                f"streamed file {index}\n", encoding="utf-8", newline="\n"
+            )
+
+        real_scandir = os.scandir
+        target_norm = os.path.normcase(os.path.abspath(root))
+        yielded = {"count": 0}
+
+        class CountingScandir:
+            def __init__(self, path: object, *args: object, **kwargs: object) -> None:
+                self._inner = real_scandir(path, *args, **kwargs)
+                self._path_norm = os.path.normcase(
+                    os.path.abspath(os.fspath(path))
+                )
+
+            def __enter__(self) -> "CountingScandir":
+                return self
+
+            def __exit__(self, *_exc: object) -> bool:
+                self._inner.close()
+                return False
+
+            def __iter__(self) -> "CountingScandir":
+                return self
+
+            def __next__(self) -> os.DirEntry[str]:
+                entry = next(self._inner)
+                if self._path_norm == target_norm:
+                    yielded["count"] += 1
+                return entry
+
+        observed: list[int] = []
+
+        def on_progress(event: scanner.ScanProgress) -> None:
+            if event.status == "running" and event.files_scanned > 0 and not observed:
+                observed.append(yielded["count"])
+
+        with mock.patch.object(
+            scanner.os,
+            "scandir",
+            side_effect=lambda path, *args, **kwargs: CountingScandir(
+                path, *args, **kwargs
+            ),
+        ):
+            stats = self.bulk_inventory(root, batch_size=5).scan(
+                [root], progress_callback=on_progress
+            )
+
+        self.assertEqual(stats.status, "completed")
+        self.assertEqual(stats.files_scanned, 23)
+        self.assertEqual(len(observed), 1)
+        # The first committed checkpoint must happen before the directory
+        # iterator is fully consumed; there is no in-memory sorted snapshot.
+        self.assertLessEqual(observed[0], 5)
+        self.assertLess(observed[0], 23)
+
     def test_stale_running_checkpoint_resumes_after_power_loss_state(self) -> None:
         root = Path(self._temp.name) / "power-loss-drive"
         files = build_bulk_tree(root, directories=4, files_per_directory=8)

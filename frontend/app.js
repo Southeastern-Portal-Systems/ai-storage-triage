@@ -28,7 +28,7 @@ const state = {
   drivesKey: "",
   categoriesKey: "",
   lastQueue: null,
-  selected: new Set(),
+  selected: new Map(),
   preview: null,
 };
 
@@ -522,16 +522,39 @@ function updateBulkBar() {
   }
 }
 
+function sameReviewBinding(left, right) {
+  if (!left || !right) {
+    return false;
+  }
+  return (
+    left.content_generation === right.content_generation &&
+    left.source_content_generation === right.source_content_generation &&
+    left.source_content_identity_sha256 === right.source_content_identity_sha256 &&
+    left.decision_updated_at === right.decision_updated_at
+  );
+}
+
 async function bulkOverride(verdict) {
-  const ids = Array.from(state.selected).sort((a, b) => a - b);
-  if (!ids.length) {
+  const selections = Array.from(state.selected.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([decisionId, binding]) => ({
+      decision_id: decisionId,
+      content_generation: binding.content_generation,
+      source_content_generation: binding.source_content_generation,
+      source_content_identity_sha256: binding.source_content_identity_sha256,
+      decision_updated_at: binding.decision_updated_at,
+    }));
+  if (!selections.length) {
     return;
   }
+  // The server refuses these selections if any content generation, decision
+  // binding, or update timestamp changed since the queue was reviewed.
   if (verdict === "quarantine") {
     const confirmed = window.confirm(
-      `Queue ${ids.length} selected pending decision(s) for quarantine?\n\n` +
-        "This only writes pending operator decisions; the separate CLI execute --apply " +
-        "still re-checks guardrails and preview freshness before moving anything.",
+      `Queue ${selections.length} selected pending decision(s) for quarantine?\n\n` +
+        "This only writes pending operator decisions for the content you reviewed; " +
+        "the separate CLI execute --apply still re-checks guardrails and preview " +
+        "freshness before moving anything.",
     );
     if (!confirmed) {
       return;
@@ -540,12 +563,12 @@ async function bulkOverride(verdict) {
   const data = await api("/api/decisions/bulk-override", {
     method: "POST",
     body: {
-      decision_ids: ids,
+      selections,
       verdict,
       reason: "web console bulk override",
     },
   });
-  const count = Number(data && data.count ? data.count : ids.length);
+  const count = Number(data && data.count ? data.count : selections.length);
   state.selected.clear();
   updateBulkBar();
   showToast(`${count} decision(s) set to ${verdict}. No files were moved.`, "ok");
@@ -601,13 +624,14 @@ function renderQueueItem(item) {
     const checkbox = document.createElement("input");
     checkbox.type = "checkbox";
     checkbox.checked = state.selected.has(item.decision_id);
+    checkbox.disabled = !item.review_binding;
     checkbox.setAttribute(
       "aria-label",
       `Select decision ${item.decision_id} for a bulk operator choice`,
     );
     checkbox.addEventListener("change", () => {
-      if (checkbox.checked) {
-        state.selected.add(item.decision_id);
+      if (checkbox.checked && item.review_binding) {
+        state.selected.set(item.decision_id, { ...item.review_binding });
       } else {
         state.selected.delete(item.decision_id);
       }
@@ -676,16 +700,21 @@ function renderQueue(data) {
   state.page = data.page;
   state.total = data.total;
   state.totalPages = data.total_pages;
-  const pendingIds = new Set(
+  const pendingBindings = new Map(
     data.items
       .filter(
         (item) =>
-          item.decision_status === "pending" && item.file_status !== "quarantined",
+          item.decision_status === "pending" &&
+          item.file_status !== "quarantined" &&
+          item.review_binding,
       )
-      .map((item) => item.decision_id),
+      .map((item) => [item.decision_id, item.review_binding]),
   );
-  state.selected = new Set(
-    Array.from(state.selected).filter((decisionId) => pendingIds.has(decisionId)),
+  state.selected = new Map(
+    Array.from(state.selected.entries()).filter(([decisionId, binding]) => {
+      const current = pendingBindings.get(decisionId);
+      return current !== undefined && sameReviewBinding(binding, current);
+    }),
   );
   updateBulkBar();
   clear(els.queue);

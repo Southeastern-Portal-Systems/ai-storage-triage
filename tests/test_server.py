@@ -194,6 +194,36 @@ class ServerTestCase(unittest.TestCase):
             raise RuntimeError("SQLite did not return a decision id")
         return int(decision_id)
 
+    def bulk_selection(self, decision_id: int) -> dict[str, Any]:
+        """Return the reviewed content binding a browser would submit."""
+
+        row = self.connection.execute(
+            "SELECT d.decision_id, d.updated_at AS decision_updated_at, "
+            "       d.source_content_generation, d.source_content_identity, "
+            "       f.content_generation "
+            "FROM triage_decisions d JOIN files f ON f.file_id = d.file_id "
+            "WHERE d.decision_id = ?",
+            (int(decision_id),),
+        ).fetchone()
+        if row is None:
+            raise RuntimeError(f"decision {decision_id} is missing")
+        raw_identity = row["source_content_identity"]
+        digest = (
+            hashlib.sha256(raw_identity.encode("utf-8")).hexdigest()
+            if isinstance(raw_identity, str) and raw_identity
+            else None
+        )
+        source_generation = row["source_content_generation"]
+        return {
+            "decision_id": int(row["decision_id"]),
+            "content_generation": int(row["content_generation"]),
+            "source_content_generation": (
+                int(source_generation) if source_generation is not None else None
+            ),
+            "source_content_identity_sha256": digest,
+            "decision_updated_at": str(row["decision_updated_at"]),
+        }
+
     def add_duplicate_group(self, file_ids: list[int], *, size: int = 128) -> int:
         group_id = int(
             self.connection.execute(
@@ -418,6 +448,10 @@ class ServerTestCase(unittest.TestCase):
             self.assertNotIn(sink, app_js)
         self.assertIn("textContent", app_js)
         self.assertIn("createElement", app_js)
+        self.assertIn("review_binding", app_js)
+        self.assertIn("content_generation", app_js)
+        self.assertIn("source_content_identity_sha256", app_js)
+        self.assertNotIn("decision_ids", app_js)
 
         for path in (
             "/../triage_server.py",
@@ -889,7 +923,10 @@ class ServerTestCase(unittest.TestCase):
             "POST",
             "/api/decisions/bulk-override",
             {
-                "decision_ids": [good1, protected, good2],
+                "selections": [
+                    self.bulk_selection(decision_id)
+                    for decision_id in (good1, protected, good2)
+                ],
                 "verdict": "quarantine",
                 "save_rule": True,
             },
@@ -928,7 +965,13 @@ class ServerTestCase(unittest.TestCase):
         status, _headers, payload = self.json_call(
             "POST",
             "/api/decisions/bulk-override",
-            {"decision_ids": [good1, dismissed], "verdict": "keep"},
+            {
+                "selections": [
+                    self.bulk_selection(good1),
+                    self.bulk_selection(dismissed),
+                ],
+                "verdict": "keep",
+            },
         )
         self.assertEqual(status, 409)
         self.assertEqual(payload["error"], "not_pending")
@@ -937,16 +980,27 @@ class ServerTestCase(unittest.TestCase):
         status, _headers, payload = self.json_call(
             "POST",
             "/api/decisions/bulk-override",
-            {"decision_ids": [good1, applied], "verdict": "keep"},
+            {
+                "selections": [
+                    self.bulk_selection(good1),
+                    self.bulk_selection(applied),
+                ],
+                "verdict": "keep",
+            },
         )
         self.assertEqual(status, 409)
         self.assertEqual(payload["error"], "already_applied")
         self.assertEqual(payload["decision_id"], applied)
 
+        missing_selection = self.bulk_selection(good1)
+        missing_selection["decision_id"] = 999_999
         status, _headers, payload = self.json_call(
             "POST",
             "/api/decisions/bulk-override",
-            {"decision_ids": [good1, 999_999], "verdict": "keep"},
+            {
+                "selections": [self.bulk_selection(good1), missing_selection],
+                "verdict": "keep",
+            },
         )
         self.assertEqual(status, 404)
         self.assertEqual(payload["error"], "not_found")
@@ -959,21 +1013,47 @@ class ServerTestCase(unittest.TestCase):
         self.assertEqual(unchanged["verdict"], "review")
         self.assertEqual(unchanged["decision_source"], "llm")
 
-        for bad_ids in ([], [good1, good1], [True], ["1"]):
-            with self.subTest(bad_ids=bad_ids):
+        good_selection = self.bulk_selection(good1)
+        incomplete_selection = dict(good_selection)
+        incomplete_selection.pop("content_generation")
+        bad_digest_selection = dict(good_selection)
+        bad_digest_selection["source_content_identity_sha256"] = "not-a-digest"
+        bad_selection_cases = [
+            [],
+            ["not-an-object"],
+            [{"decision_id": True}],
+            [good_selection, good_selection],
+            [incomplete_selection],
+            [bad_digest_selection],
+        ]
+        for bad_selections in bad_selection_cases:
+            with self.subTest(bad_selections=bad_selections):
                 status, _headers, error = self.json_call(
                     "POST",
                     "/api/decisions/bulk-override",
-                    {"decision_ids": bad_ids, "verdict": "keep"},
+                    {"selections": bad_selections, "verdict": "keep"},
                 )
                 self.assertEqual(status, 400)
-                self.assertEqual(error["error"], "invalid_decision_ids")
+                self.assertEqual(error["error"], "invalid_selections")
+
+        # Legacy decision_ids-only requests are intentionally refused: a bulk
+        # approval must be bound to the content generation the operator saw.
+        status, _headers, error = self.json_call(
+            "POST",
+            "/api/decisions/bulk-override",
+            {"decision_ids": [good1, good2], "verdict": "keep"},
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(error["error"], "invalid_selections")
 
         status, _headers, payload = self.json_call(
             "POST",
             "/api/decisions/bulk-override",
             {
-                "decision_ids": [good1, good2],
+                "selections": [
+                    self.bulk_selection(good1),
+                    self.bulk_selection(good2),
+                ],
                 "verdict": "quarantine",
                 "reason": "bulk verified stale downloads",
                 "save_rule": True,
@@ -1021,6 +1101,142 @@ class ServerTestCase(unittest.TestCase):
             0,
         )
 
+    def test_bulk_override_refuses_selection_after_replacement_and_rescan(
+        self,
+    ) -> None:
+        target = self.drive / "Loose" / "replace-me.txt"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"original reviewed content")
+
+        def resolve(_path: str) -> scanner.VolumeIdentity:
+            return scanner.VolumeIdentity(
+                root=str(self.drive), serial="FAKE-D", label="D_mock"
+            )
+
+        inventory = scanner.InventoryScanner(
+            self.connection, volume_resolver=resolve, checkpoint_batch_size=2
+        )
+        first = inventory.scan([str(self.drive)], resume=False)
+        self.assertEqual(first.files_scanned, 1)
+        file_row = self.connection.execute(
+            "SELECT file_id, content_generation FROM files "
+            "WHERE filename = 'replace-me.txt'"
+        ).fetchone()
+        self.assertEqual(int(file_row["content_generation"]), 1)
+        decision_id = self.add_decision(
+            int(file_row["file_id"]), verdict="review", confidence=0.2
+        )
+        self.start_server()
+
+        status, _headers, queue = self.json_call(
+            "GET", "/api/queue?q=replace-me"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(queue["total"], 1)
+        item = queue["items"][0]
+        self.assertEqual(
+            set(item["review_binding"]),
+            {
+                "content_generation",
+                "source_content_generation",
+                "source_content_identity_sha256",
+                "decision_updated_at",
+            },
+        )
+        stale_selection = {
+            "decision_id": item["decision_id"],
+            **item["review_binding"],
+        }
+        self.assertEqual(stale_selection["content_generation"], 1)
+        self.assertEqual(stale_selection["source_content_generation"], 1)
+
+        # Replace the reviewed file, then rescan.  The file generation advances
+        # and the pending decision is returned to review for the old content.
+        target.write_bytes(b"replacement content that must be reviewed again")
+        second = inventory.scan([str(self.drive)], resume=False)
+        self.assertEqual(second.updated, 1)
+        refreshed = self.connection.execute(
+            "SELECT f.content_generation, d.verdict, d.status, "
+            "       d.decision_source, d.source_content_generation "
+            "FROM triage_decisions d JOIN files f ON f.file_id = d.file_id "
+            "WHERE d.decision_id = ?",
+            (decision_id,),
+        ).fetchone()
+        self.assertEqual(int(refreshed["content_generation"]), 2)
+        self.assertEqual(refreshed["verdict"], "review")
+        self.assertEqual(refreshed["status"], "pending")
+        self.assertEqual(refreshed["decision_source"], "llm")
+        self.assertEqual(int(refreshed["source_content_generation"]), 1)
+
+        status, _headers, payload = self.json_call(
+            "POST",
+            "/api/decisions/bulk-override",
+            {
+                "selections": [stale_selection],
+                "verdict": "quarantine",
+                "reason": "stale browser selection must not approve replacement",
+            },
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(payload["error"], "stale_selection")
+        self.assertEqual(payload["decision_id"], decision_id)
+        after_refusal = self.connection.execute(
+            "SELECT d.verdict, d.status, d.decision_source, "
+            "       d.source_content_generation, f.content_generation "
+            "FROM triage_decisions d JOIN files f ON f.file_id = d.file_id "
+            "WHERE d.decision_id = ?",
+            (decision_id,),
+        ).fetchone()
+        self.assertEqual(after_refusal["verdict"], "review")
+        self.assertEqual(after_refusal["status"], "pending")
+        self.assertEqual(after_refusal["decision_source"], "llm")
+        self.assertEqual(int(after_refusal["source_content_generation"]), 1)
+        self.assertEqual(int(after_refusal["content_generation"]), 2)
+        self.assertEqual(
+            int(
+                self.connection.execute(
+                    "SELECT COUNT(*) AS n FROM quarantine_actions"
+                ).fetchone()["n"]
+            ),
+            0,
+        )
+        self.assertEqual(
+            target.read_bytes(), b"replacement content that must be reviewed again"
+        )
+
+        # After a fresh queue load and review, a new selection binds to the
+        # replacement generation and succeeds.
+        status, _headers, queue = self.json_call(
+            "GET", "/api/queue?q=replace-me"
+        )
+        self.assertEqual(status, 200)
+        fresh_selection = {
+            "decision_id": queue["items"][0]["decision_id"],
+            **queue["items"][0]["review_binding"],
+        }
+        self.assertEqual(fresh_selection["content_generation"], 2)
+        status, _headers, payload = self.json_call(
+            "POST",
+            "/api/decisions/bulk-override",
+            {
+                "selections": [fresh_selection],
+                "verdict": "keep",
+                "reason": "re-reviewed replacement content",
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["count"], 1)
+        rebound = self.connection.execute(
+            "SELECT d.verdict, d.source_content_generation, f.content_generation "
+            "FROM triage_decisions d JOIN files f ON f.file_id = d.file_id "
+            "WHERE d.decision_id = ?",
+            (decision_id,),
+        ).fetchone()
+        self.assertEqual(rebound["verdict"], "keep")
+        self.assertEqual(int(rebound["source_content_generation"]), 2)
+        self.assertEqual(int(rebound["content_generation"]), 2)
+        self.assertTrue(target.exists())
+
     def test_bulk_override_rechecks_policy_and_writer_lock(self) -> None:
         good_file, good_path = self.add_file(
             "policy-good.txt", content=b"policy good"
@@ -1039,7 +1255,10 @@ class ServerTestCase(unittest.TestCase):
             "POST",
             "/api/decisions/bulk-override",
             {
-                "decision_ids": [good_decision, custom_decision],
+                "selections": [
+                    self.bulk_selection(good_decision),
+                    self.bulk_selection(custom_decision),
+                ],
                 "verdict": "quarantine",
             },
         )
@@ -1061,7 +1280,10 @@ class ServerTestCase(unittest.TestCase):
             status, _headers, payload = self.json_call(
                 "POST",
                 "/api/decisions/bulk-override",
-                {"decision_ids": [good_decision], "verdict": "keep"},
+                {
+                    "selections": [self.bulk_selection(good_decision)],
+                    "verdict": "keep",
+                },
             )
             self.assertEqual(status, 409)
             self.assertEqual(payload["error"], "busy")
@@ -1076,7 +1298,10 @@ class ServerTestCase(unittest.TestCase):
         status, _headers, payload = self.json_call(
             "POST",
             "/api/decisions/bulk-override",
-            {"decision_ids": [good_decision], "verdict": "keep"},
+            {
+                "selections": [self.bulk_selection(good_decision)],
+                "verdict": "keep",
+            },
         )
         self.assertEqual(status, 200)
         self.assertEqual(payload["count"], 1)

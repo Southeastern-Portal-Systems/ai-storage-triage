@@ -57,9 +57,13 @@ Live-drive acceptance in Sections 6–7 is operator-run by design.
   stale/already-applied/blocked items by folder, category, decision source, and
   duplicate group with counts and bytes.
 - **Bulk overrides never move files.** `POST /api/decisions/bulk-override` accepts
-  only pending decision IDs, validates every ID and guardrail-rechecks every
-  quarantine target before writing anything, and is all-or-nothing. It is audited
-  like single overrides and still requires a separate CLI `execute --apply`.
+  only pending decision selections bound to the reviewed content generation,
+  decision content-identity digest, and decision timestamp returned by
+  `/api/queue`. Replacement plus rescan or a concurrent decision change returns
+  `409 stale_selection` before any write. It validates every ID and
+  guardrail-rechecks every quarantine target before writing anything, and is
+  all-or-nothing. It is audited like single overrides and still requires a
+  separate CLI `execute --apply`.
 - **Stale previews require re-preview.** `preview_id` fingerprints the previewed
   rows and dry-run outcomes. Passing a stale ID to `execute --apply --preview-id`
   refuses before any journal or filesystem mutation; per-item freshness and
@@ -135,21 +139,36 @@ Nothing is moved or written.
 
 ### Bulk override body
 
+Each `/api/queue` item includes a `review_binding` object. Submit that binding with
+the decision ID exactly as reviewed; the console does this automatically:
+
 ```json
 {
-  "decision_ids": [12, 18, 22],
+  "selections": [
+    {
+      "decision_id": 12,
+      "content_generation": 3,
+      "source_content_generation": 3,
+      "source_content_identity_sha256": "<sha256 of the reviewed source_content_identity>",
+      "decision_updated_at": "2026-11-30T12:00:00.000000Z"
+    }
+  ],
   "verdict": "quarantine",
   "reason": "operator verified these stale downloads",
   "save_rule": false
 }
 ```
 
-Every ID must exist, be `pending`, and not already be applied/quarantined. When the
-verdict is `quarantine`, every target is re-checked against the shared guardrail
-contract before any decision is written. Any failure returns an error and leaves all
-decision rows untouched. Optional `save_rule: true` appends one non-executing operator
-rule line per decision; it never edits config. Bulk approval never moves files; run
-`execute --preview-id <id>` / `execute --apply --limit <n>` separately.
+Every ID must exist, be `pending`, and not already be applied/quarantined. Every
+selection must still match the current file `content_generation`, decision content
+binding, and `updated_at`; replacement + rescan or any concurrent decision edit
+returns `409 stale_selection` and leaves every row untouched. Refresh the queue,
+re-review the changed content, and select it again. When the verdict is `quarantine`,
+every target is re-checked against the shared guardrail contract before any decision
+is written. Any failure returns an error and leaves all decision rows untouched.
+Optional `save_rule: true` appends one non-executing operator rule line per decision;
+it never edits config. Bulk approval never moves files; run `execute --preview-id <id>`
+/ `execute --apply --limit <n>` separately.
 
 ### Preview-to-apply binding
 
@@ -204,9 +223,12 @@ fails loudly if the database is from an incompatible install.
    counts and bytes; expanding a group lists exact paths and reasons. Previewing
    writes nothing and moves nothing.
 6. **Bulk pending choices** — select pending decision checkboxes and use Keep
-   selected, Queue selected for quarantine, or Send selected to review. The server
-   validates all IDs and guardrail-checks every quarantine target before writing;
-   no files move from the console.
+   selected, Queue selected for quarantine, or Send selected to review. Each
+   selection is bound to the reviewed content generation and decision binding; if
+   a file is replaced and rescanned, the server refuses the stale selection with
+   `409 stale_selection` until the queue is refreshed and reviewed again. The
+   server validates all selections and guardrail-checks every quarantine target
+   before writing; no files move from the console.
 7. **Quarantine batches** — live count/bytes and move timestamps. “Show
    quarantined files” lists each action. “Dry-run restore” previews; “Restore
    batch” asks for confirmation and never overwrites an existing original file.
@@ -263,14 +285,14 @@ not the only copy of anything.
    grouped view:
 
    ```powershell
-   py triage_cli.py preview --group-by folder
-   py triage_cli.py execute
+   py triage_cli.py preview --group-by folder --limit 25
+   py triage_cli.py execute --limit 25
    ```
 
    Confirm every planned path is inside the intended drive and above the
    confidence gate, and review stale/already-applied/blocked buckets. Then apply,
-   optionally binding to the preview snapshot and using a small limit for the first
-   pass:
+   optionally binding to the preview snapshot. `--limit` and `--min-confidence`
+   are part of the preview fingerprint, so use matching values:
 
    ```powershell
    py triage_cli.py execute --apply --limit 25
@@ -319,7 +341,7 @@ py -m unittest tests.test_server -v
 git diff --check
 ```
 
-Expected: the full discovery suite is green (289 tests at time of writing; the count may
+Expected: the full discovery suite is green (292 tests at time of writing; the count may
 grow). The suite covers the console contract, including:
 
 - loopback binding and rejection of `0.0.0.0` / `localhost` / LAN hosts;
@@ -331,6 +353,8 @@ grow). The suite covers the console contract, including:
 - read-only grouped preview buckets/groups and zero-write assertions;
 - bulk pending-decision all-or-nothing validation, guardrail re-checks, audit
   fields, optional rule logging, and no file movement;
+- stale bulk selection refusal after replacement and rescan, requiring fresh
+  queue review and content-bound selection;
 - stale preview fingerprint refusal and re-preview requirement;
 - operator override persistence and `operator_rules.jsonl` logging;
 - protected-path and already-applied override refusal;
@@ -339,9 +363,10 @@ grow). The suite covers the console contract, including:
 - the full fixture workflow with an in-process LLM transport.
 
 Phase 7 hardening regressions additionally cover durable journal ordering, stored-hash
-and provenance validation, mounted-volume serial checks, adjacent identity revalidation,
+and provenance validation, mounted-volume serial checks (including interrupted-scan
+resume refusal after a drive swap under the same root), adjacent identity revalidation,
 replacement-preserving purge, immutable confidence floors, ancestor-junction protection,
-and scanner log redaction.
+bounded per-directory streaming checkpoints, and scanner log redaction.
 
 `git diff --check` is expected to report only Git's normal LF→CRLF notices, if
 any; no whitespace errors.
@@ -364,6 +389,8 @@ any; no whitespace errors.
 | Summary shows zero bytes | scan roots empty or all files protected | confirm `--roots` and the deny-list |
 | Override returns `blocked_by_guardrail` | target is a protected/reparse/cloud path | leave it; the deny-list is immutable |
 | Bulk override returns `not_pending` / `already_applied` | one selected ID is no longer pending | refresh the queue; bulk choices only apply to pending IDs |
+| Bulk override returns `stale_selection` | file replaced/rescanned or decision changed since selection | refresh the queue, review the new content, and select it again |
+| Scan resume refuses with mounted volume identity changed | drive letter now points at a different volume serial | verify the correct drive mounted, then start a fresh scan with `--fresh` / `resume=False` |
 | `--preview-id` reports a stale preview | a previewed row or file changed after preview | re-run `preview`, review the changed items, and retry with the new ID |
 
 ---

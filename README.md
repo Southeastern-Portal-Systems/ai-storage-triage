@@ -61,10 +61,11 @@ infisical run --path=/ai-storage-triage -- py triage_cli.py triage
 py triage_server.py --db .runtime/triage.sqlite3
 
 # 6. Preview first (read-only, zero writes); apply only after reviewing paths
-py triage_cli.py preview --group-by folder
-py triage_cli.py execute
+py triage_cli.py preview --group-by folder --limit 25
+py triage_cli.py execute --limit 25
 py triage_cli.py execute --apply --limit 25
-# optional snapshot binding: pass the preview_id from preview/dry-run
+# optional snapshot binding: use the preview_id from preview/dry-run with the
+# same --limit and --min-confidence values (both are part of the fingerprint)
 py triage_cli.py execute --apply --preview-id <preview_id> --limit 25
 ```
 
@@ -121,12 +122,15 @@ number, and skips unchanged rows on rescan. `scan_configured()` refuses to run w
 `scan.roots` is empty.
 
 Scan traversal is checkpointed to SQLite in bounded batches (`scan.checkpoint_batch_size`,
-default 500 entries): pending directories, seen paths, and inode state live in checkpoint
-tables instead of unbounded in-memory sets, and unchanged files are still not rewritten.
-An interrupted or failed scan resumes from its last committed checkpoint on the next run
-for the same roots (or with `--resume-run`); missing-file reconciliation runs only after a
-complete pass. `--fresh` supersedes an interrupted checkpoint, and `scan` prints throttled
-progress/ETA lines (files, bytes, skipped, errors) to stderr; `--no-progress` disables them.
+default 500 entries): each directory is streamed directly from `os.scandir` in bounded
+chunks (never sorted/materialized whole), while pending directories, seen paths, and inode
+state live in checkpoint tables instead of unbounded in-memory sets; unchanged files are
+still not rewritten. An interrupted or failed scan resumes from its last committed
+checkpoint on the next run for the same roots (or with `--resume-run`), but only after
+re-resolving every root and refusing if the mounted volume serial no longer matches the
+checkpoint's drive identity. Missing-file reconciliation runs only after a complete pass.
+`--fresh` supersedes an interrupted checkpoint, and `scan` prints throttled progress/ETA
+lines (files, bytes, skipped, errors) to stderr; `--no-progress` disables them.
 
 `triage_dedupe.py` hashes only size-collision candidates, then full-hashes only
 partial-hash collisions. `triage_rules.py` keeps canonical archive copies, quarantines
@@ -228,10 +232,13 @@ quarantine batches with dry-run or confirmed restores. Operator overrides
 (`keep` / `quarantine` / `review`) are written with `decision_source='operator'`; a request
 to quarantine a protected or reparse path is refused by the same guardrails the executor
 uses, and applied decisions are immutable. Pending queue items can be selected for an
-all-or-nothing bulk override (`POST /api/decisions/bulk-override`), which validates every
-pending ID and re-checks every quarantine target before writing any decision and never
-moves files. Optional bulk `save_rule` logging appends non-executing operator choices to
-`operator_rules.jsonl`; it never edits config or policy.
+all-or-nothing bulk override (`POST /api/decisions/bulk-override`). Each selection carries
+the reviewed `content_generation`, decision binding digest, and decision timestamp from the
+queue item; replacement/rescan or concurrent decision changes return `409 stale_selection`
+instead of approving replacement content. The server validates every pending selection and
+re-checks every quarantine target before writing anything, and never moves files. Optional
+bulk `save_rule` logging appends non-executing operator choices to `operator_rules.jsonl`;
+it never edits config or policy.
 
 `frontend/app.js` uses `createElement` and `textContent` only. Filenames and LLM reasons can
 contain HTML/script characters without becoming markup. Rollback endpoints default to a
@@ -249,7 +256,7 @@ py -m unittest tests.test_executor tests.test_server -q
 git diff --check
 ```
 
-The full synthetic suite is 289 tests and uses temporary trees, injected LLM transports,
+The full synthetic suite is 292 tests and uses temporary trees, injected LLM transports,
 and ephemeral loopback-only server bindings. It never scans a live volume or makes a live
 network request.
 

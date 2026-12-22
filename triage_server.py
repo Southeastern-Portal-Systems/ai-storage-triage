@@ -17,8 +17,9 @@ Endpoints
 * ``POST /api/decisions/<id>/override`` — operator verdict override.  A request to
   quarantine a protected path is refused by the same guardrails the executor uses.
 * ``POST /api/decisions/bulk-override`` — all-or-nothing pending-decision override;
-  validates every ID and guardrail-rechecks every quarantine target before writing.
-  It never moves files.
+  every selection is bound to the reviewed content generation/identity and
+  decision timestamp, validates every ID, and guardrail-rechecks every quarantine
+  target before writing.  It never moves files.
 * ``GET  /api/quarantine/batches`` — live quarantine batch summary.
 * ``GET  /api/quarantine/batches/<id>`` — every action in one batch.
 * ``POST /api/quarantine/batches/<id>/rollback`` — preview (default) or restore a
@@ -37,6 +38,7 @@ config (``.env`` is rejected as a config path).  No environment values are print
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import math
@@ -68,6 +70,7 @@ DEFAULT_PAGE_SIZE = 50
 MAX_REASON_CHARS = 500
 MAX_BULK_DECISIONS = 200
 BULK_OVERRIDE_PATH = "/api/decisions/bulk-override"
+_SELECTION_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 
 VERDICT_VALUES: tuple[str, ...] = ("keep", "quarantine", "review")
 DECISION_STATUSES: tuple[str, ...] = (
@@ -374,9 +377,10 @@ def _group_payloads(
 _QUEUE_SELECT = (
     "SELECT d.decision_id, d.file_id, d.group_id, d.verdict, d.confidence, "
     "       d.category, d.reason, d.decision_source, d.target_type, "
-    "       d.status AS decision_status, "
+    "       d.status AS decision_status, d.updated_at AS decision_updated_at, "
+    "       d.source_content_generation, d.source_content_identity, "
     "       f.abs_path, f.parent_dir, f.filename, f.size_bytes, f.mtime_utc, "
-    "       f.drive_label, f.status AS file_status, "
+    "       f.drive_label, f.status AS file_status, f.content_generation, "
     "       q.batch_id AS quarantine_batch_id, "
     "       q.quarantine_path AS quarantine_path, "
     "       q.moved_at AS quarantined_at "
@@ -385,6 +389,26 @@ _QUEUE_SELECT = (
     "LEFT JOIN quarantine_actions q "
     "       ON q.file_id = f.file_id AND q.status = 'quarantined' "
 )
+
+
+def _source_identity_digest(value: Any) -> str | None:
+    if not isinstance(value, str) or not value:
+        return None
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _queue_selection_binding(row: sqlite3.Row) -> dict[str, Any]:
+    source_generation = row["source_content_generation"]
+    return {
+        "content_generation": int(row["content_generation"]),
+        "source_content_generation": (
+            int(source_generation) if source_generation is not None else None
+        ),
+        "source_content_identity_sha256": _source_identity_digest(
+            row["source_content_identity"]
+        ),
+        "decision_updated_at": str(row["decision_updated_at"]),
+    }
 
 
 def _queue_item(row: sqlite3.Row, group: dict[str, Any] | None) -> dict[str, Any]:
@@ -399,6 +423,7 @@ def _queue_item(row: sqlite3.Row, group: dict[str, Any] | None) -> dict[str, Any
         "decision_source": row["decision_source"],
         "target_type": row["target_type"],
         "decision_status": row["decision_status"],
+        "review_binding": _queue_selection_binding(row),
         "abs_path": row["abs_path"],
         "parent_dir": row["parent_dir"],
         "filename": row["filename"],
@@ -722,38 +747,111 @@ def override_decision(
         raise ApiError(409, "busy", str(error)) from error
 
 
-def _bulk_decision_ids(payload: Mapping[str, Any]) -> list[int]:
-    raw_ids = payload.get("decision_ids")
-    if not isinstance(raw_ids, list) or not raw_ids:
+def _bulk_selections(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
+    raw_selections = payload.get("selections")
+    if not isinstance(raw_selections, list) or not raw_selections:
         raise ApiError(
             400,
-            "invalid_decision_ids",
-            "decision_ids must be a non-empty list of pending decision IDs",
+            "invalid_selections",
+            "selections must be a non-empty list of reviewed decision bindings",
         )
-    if len(raw_ids) > MAX_BULK_DECISIONS:
+    if len(raw_selections) > MAX_BULK_DECISIONS:
         raise ApiError(
             400,
-            "invalid_decision_ids",
-            f"decision_ids may contain at most {MAX_BULK_DECISIONS} IDs",
+            "invalid_selections",
+            f"selections may contain at most {MAX_BULK_DECISIONS} items",
         )
-    decision_ids: list[int] = []
+    selections: list[dict[str, Any]] = []
     seen: set[int] = set()
-    for value in raw_ids:
-        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+    for item in raw_selections:
+        if not isinstance(item, Mapping):
             raise ApiError(
                 400,
-                "invalid_decision_ids",
-                "every decision id must be a positive integer",
+                "invalid_selections",
+                "every selection must be an object",
             )
-        if value in seen:
+        decision_id = item.get("decision_id")
+        if (
+            isinstance(decision_id, bool)
+            or not isinstance(decision_id, int)
+            or decision_id < 1
+        ):
             raise ApiError(
                 400,
-                "invalid_decision_ids",
-                "decision_ids must not contain duplicates",
+                "invalid_selections",
+                "every selection decision_id must be a positive integer",
             )
-        seen.add(value)
-        decision_ids.append(value)
-    return decision_ids
+        if decision_id in seen:
+            raise ApiError(
+                400,
+                "invalid_selections",
+                "selections must not contain duplicate decision ids",
+            )
+        content_generation = item.get("content_generation")
+        if (
+            isinstance(content_generation, bool)
+            or not isinstance(content_generation, int)
+            or content_generation < 1
+        ):
+            raise ApiError(
+                400,
+                "invalid_selections",
+                "every selection must include the reviewed content_generation",
+            )
+        source_generation = item.get("source_content_generation")
+        if source_generation is not None and (
+            isinstance(source_generation, bool)
+            or not isinstance(source_generation, int)
+            or source_generation < 1
+        ):
+            raise ApiError(
+                400,
+                "invalid_selections",
+                "source_content_generation must be a positive integer or null",
+            )
+        identity_digest = item.get("source_content_identity_sha256")
+        if identity_digest is not None and (
+            not isinstance(identity_digest, str)
+            or _SELECTION_DIGEST_RE.fullmatch(identity_digest) is None
+        ):
+            raise ApiError(
+                400,
+                "invalid_selections",
+                "source_content_identity_sha256 must be a lowercase SHA-256 hex digest or null",
+            )
+        decision_updated_at = item.get("decision_updated_at")
+        if not isinstance(decision_updated_at, str) or not decision_updated_at:
+            raise ApiError(
+                400,
+                "invalid_selections",
+                "every selection must include decision_updated_at",
+            )
+        seen.add(decision_id)
+        selections.append(
+            {
+                "decision_id": decision_id,
+                "content_generation": content_generation,
+                "source_content_generation": source_generation,
+                "source_content_identity_sha256": identity_digest,
+                "decision_updated_at": decision_updated_at,
+            }
+        )
+    return selections
+
+
+def _selection_mismatch_reason(
+    selection: Mapping[str, Any], row: sqlite3.Row
+) -> str:
+    current = _queue_selection_binding(row)
+    for field in (
+        "content_generation",
+        "source_content_generation",
+        "source_content_identity_sha256",
+        "decision_updated_at",
+    ):
+        if selection.get(field) != current[field]:
+            return field
+    return ""
 
 
 def bulk_override_decisions(
@@ -763,17 +861,25 @@ def bulk_override_decisions(
     rules_path: Path | None = None,
     policy: guardrails.GuardrailPolicy | None = None,
 ) -> dict[str, Any]:
-    """Apply one operator verdict to pending decisions, all-or-nothing.
+    """Apply one operator verdict to reviewed pending decisions, all-or-nothing.
 
-    Every ID is validated before any write.  Quarantine targets are re-checked
-    against the shared guardrail contract for every selected decision before a
-    single pending operator decision is written.  This endpoint never moves,
-    quarantines, or deletes a file; execution remains a separate CLI step.
+    Each selection carries the content generation, decision content binding,
+    and decision timestamp the operator reviewed.  Any replacement, rescan, or
+    concurrent decision change since selection is refused with ``409`` before
+    any write.  Every ID is validated before any write.  Quarantine targets are
+    re-checked against the shared guardrail contract for every selected decision
+    before a single pending operator decision is written.  This endpoint never
+    moves, quarantines, or deletes a file; execution remains a separate CLI
+    step.
     """
 
     if not isinstance(payload, Mapping):
         raise ApiError(400, "invalid_body", "JSON body must be an object")
-    decision_ids = _bulk_decision_ids(payload)
+    selections = _bulk_selections(payload)
+    selection_by_id = {
+        int(selection["decision_id"]): selection for selection in selections
+    }
+    decision_ids = [int(selection["decision_id"]) for selection in selections]
 
     verdict = payload.get("verdict")
     if not isinstance(verdict, str) or verdict not in VERDICT_VALUES:
@@ -802,8 +908,10 @@ def bulk_override_decisions(
         with schema.writer_lock(connection):
             placeholders = ",".join("?" for _ in decision_ids)
             rows = connection.execute(
-                "SELECT d.decision_id, d.verdict, d.status, d.category, d.reason, "
-                "       f.file_id, f.drive_serial, f.rel_path, f.abs_path, "
+                "SELECT d.decision_id, d.file_id, d.verdict, d.status, d.category, "
+                "       d.reason, d.updated_at AS decision_updated_at, "
+                "       d.source_content_generation, d.source_content_identity, "
+                "       f.drive_serial, f.rel_path, f.abs_path, "
                 "       f.filename, f.size_bytes, f.mtime_utc, f.ctime_utc, "
                 "       f.inode_id, f.nlink, f.full_hash, f.content_generation, "
                 "       f.status AS file_status "
@@ -835,6 +943,16 @@ def bulk_override_decisions(
                         409,
                         "not_pending",
                         f"decision {decision_id} is not pending",
+                        extra={"decision_id": decision_id},
+                    )
+                if _selection_mismatch_reason(
+                    selection_by_id[decision_id], row
+                ):
+                    raise ApiError(
+                        409,
+                        "stale_selection",
+                        f"decision {decision_id} changed since it was selected; "
+                        "refresh the queue and re-review it",
                         extra={"decision_id": decision_id},
                     )
                 if verdict == "quarantine":
