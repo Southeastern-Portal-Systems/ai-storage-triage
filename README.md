@@ -1,18 +1,96 @@
 # AI Storage Hygiene & Semantic Triage Engine
 
-Windows-first, local storage hygiene and semantic triage engine. It inventories local and
-external volumes read-only, finds duplicate and stale clutter, asks a local or
-OpenAI-compatible LLM for schema-validated verdicts, moves approved items into a per-drive
-`_QUARANTINE\<batch_id>\` folder with a reversible SQLite journal, and provides a
-loopback-only web review console with operator overrides and one-click restores.
+**Quarantine-first, Windows-first storage cleanup with no automated permanent deletion.**
+This engine inventories local and external volumes read-only, finds duplicate and stale
+clutter, asks a local or OpenAI-compatible LLM for schema-validated verdicts, moves
+approved items into a per-drive `_QUARANTINE\<batch_id>\` folder with a reversible SQLite
+journal, and provides a loopback-only web review console with operator overrides and
+one-click restores.
 
-**Status:** Phase 6 complete, with mandatory Phase 7A/7B quarantine, guardrail, and pre-live
-safety hardening complete. Optional Phase 7C scale and ergonomics work (bounded-memory
-resumable scanning, grouped cleanup previews and bulk approval, and a consolidated
-adversarial regression suite) remains future work. Live-drive onboarding is operator-run;
-automated tests never scan a real volume or call a live model endpoint.
+**At a glance:** Python 3.11+ standard library only · 277 synthetic tests · local
+loopback console · dry-run defaults · durable quarantine journal · MIT license
 
-Operator acceptance and live-drive onboarding: `docs/ACCEPTANCE.md`.
+**Status:** Initial public release (`v0.1.0`). The core pipeline, quarantine executor,
+rollback/purge gates, and review console are complete with the mandatory safety-hardening
+work included. Optional scale and ergonomics improvements are listed in
+`docs/LIMITATIONS.md`. Live-drive onboarding is operator-run; automated tests never scan a
+real volume or call a live model endpoint.
+
+![AI Storage Triage review console showing synthetic fixture data](docs/images/console.png)
+
+*The loopback review console rendered with synthetic fixture data. No live drive data is
+used in tests, demos, or documentation.*
+
+## What it does
+
+- **Read-only inventory** of explicit roots across drives, with a hard deny-list, reparse
+  point and cloud-placeholder refusal, and hardlink-aware byte accounting.
+- **Deterministic first pass:** size grouping, partial/full SHA-256 duplicate detection,
+  canonical archive priority, and ephemeral-cache rules.
+- **Optional semantic triage:** secret-safe folder/file dossiers, bounded batches, and a
+  schema-enforced OpenAI-compatible client that fails closed to `review`.
+- **Reversible execution:** dry-run by default, confidence gating, durable journaling,
+  verified cross-volume fallback, auditable quarantine actions, no-overwrite rollback, and
+  an explicitly confirmed cooling-off purge.
+- **Local review console:** loopback-only API and static UI for queue filtering, duplicate
+  comparison, operator overrides, and quarantine batch management.
+
+## Engineering highlights
+
+- **Safety at every boundary:** the same shared guardrail contract is called by the
+  scanner, dossier builder, executor, and review API — not only the UI.
+- **Evidence before mutation:** mount-volume serials, content identity, stored hashes, and
+  quarantine-root provenance are revalidated immediately before filesystem changes.
+- **Crash-aware execution:** durable SQLite journal intent is written before mutations,
+  with reconciliation for interrupted work and replacement-preserving purge.
+- **Fail-closed AI:** malformed JSON, unknown fields, invalid enums, and out-of-range
+  confidences become `review` at `0.0`, never `quarantine`.
+- **Zero third-party dependencies:** runtime and tests use only the Python standard
+  library; frontend assets are local and CSP-restricted.
+- **Synthetic-only automated verification:** every test uses temporary trees, injected
+  transports, and ephemeral loopback servers — never a live drive or live network call.
+
+## Verify in 60 seconds
+
+Requires Windows 10/11 and Python 3.11+ (`py` launcher). Run from the repository root; no
+install step is needed.
+
+```powershell
+py -m compileall -q .
+py -m unittest discover -s tests -q
+```
+
+Expected tail: `Ran 277 tests in ...s` followed by `OK`. For the full operator checklist,
+console API, live-drive onboarding, and rollback/purge procedure, see
+`docs/ACCEPTANCE.md`.
+
+## Architecture at a glance
+
+```text
+                    +------------------------------------------+
+                    | Shared guardrails and redaction          |
+                    | deny-list | reparse/cloud gate | secrets |
+                    +--------------------+---------------------+
+                                         |
+  scan -> dedupe/rules -> dossier/batches -> LLM triage -> review console
+    |          |                  |              |              |
+    +----------+------------------+--------------+-------> SQLite inventory
+                                                              + durable journal
+                                                                     |
+                                              dry-run / apply quarantine
+                                                    rollback / gated purge
+```
+
+Read `docs/ENGINEERING.md` for the threat model, module responsibilities, key design
+decisions, tradeoffs, and verification approach.
+
+## Documentation map
+
+- `docs/ENGINEERING.md` — architecture, threat model, design decisions, verification.
+- `docs/ACCEPTANCE.md` — operator checklist, console API, live-drive onboarding.
+- `docs/LIMITATIONS.md` — scope boundaries, known security notes, planned improvements.
+- `SECURITY.md` — vulnerability reporting and safe testing expectations.
+- `CHANGELOG.md` — release history.
 
 ## Safety invariants
 
@@ -38,7 +116,7 @@ Operator acceptance and live-drive onboarding: `docs/ACCEPTANCE.md`.
 - Tests use only synthetic tempfile trees under `.runtime/test-tmp/` with injected
   transports and loopback-only ephemeral servers — never live drives or live network calls.
 
-## Quick start
+## Quick start (operator workflow)
 
 Requires Windows 10/11 and Python 3.11+ (`py` launcher). No third-party packages are
 required; the runtime and tests use only the Python standard library. Run from the
@@ -91,7 +169,7 @@ triage_executor_rollback.py      no-overwrite rollback engine
 triage_executor_purge.py         approval-gated purge engine
 triage_executor_verify.py        legacy hash and quarantine-provenance upgrade helpers
 triage_server.py                 loopback-only review API and static frontend host
-triage_cli.py                    scan, analyze, triage, execute, rollback, purge, batches
+triage_cli.py                    scan, analyze, triage, execute, rollback, verify/reconcile, purge, batches
 frontend/                        index.html, app.js, style.css (safe DOM rendering only)
 config/triage.config.json        thresholds, drive priority, deny-list, Infisical references
 tests/helpers.py                 synthetic C_mock / D_mock / E_mock fixture builder
@@ -103,7 +181,12 @@ tests/test_dossier.py            rollup, redaction, and batching tests
 tests/test_llm.py                verdict schema, budget, retry, egress, and secret tests
 tests/test_executor.py           confidence, guardrail, journal, move, rollback, purge tests
 tests/test_server.py             loopback, XSS, override, rollback, and E2E fixture tests
+docs/ENGINEERING.md              architecture, threat model, design decisions, verification
 docs/ACCEPTANCE.md               console API, acceptance checklist, live-drive onboarding
+docs/LIMITATIONS.md              scope boundaries, known security notes, planned improvements
+docs/images/console.png          review console screenshot with synthetic fixture data
+SECURITY.md                      vulnerability reporting and safe testing guidance
+CHANGELOG.md                     release history
 ```
 
 ## Inventory store
@@ -216,7 +299,7 @@ endpoint in the UI.
 API reference and the operator-run live-drive onboarding checklist live in
 `docs/ACCEPTANCE.md`.
 
-## Verify
+## Verification details
 
 ```powershell
 py -m unittest discover -s tests -q
@@ -224,9 +307,12 @@ py -m unittest tests.test_executor tests.test_server -q
 git diff --check
 ```
 
-The full synthetic suite is 277 tests and uses temporary trees, injected LLM transports,
-and ephemeral loopback-only server bindings. It never scans a live volume or makes a live
-network request.
+The full synthetic suite is 277 tests across guardrails, redaction, scanner/schema,
+dedupe/rules, dossier batching, LLM schema/budgets/egress, executor journaling and
+recovery, rollback, purge, and the loopback console. It uses temporary trees, injected
+LLM transports, and ephemeral loopback-only server bindings. It never scans a live volume
+or makes a live network request. See `docs/ENGINEERING.md` for the verification strategy
+and `docs/LIMITATIONS.md` for residual risks and scope boundaries.
 
 ## Configuration
 
