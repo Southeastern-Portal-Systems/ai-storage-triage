@@ -1660,7 +1660,8 @@ def validate_config(config: Mapping[str, Any]) -> None:
     allowed for forward compatibility; safety invariants are not optional.  Config
     deny-list arrays may add entries beyond the hardcoded floors but cannot remove
     them or disable ``immutable``; ``llm.quarantine_min_confidence`` must be an
-    explicit number at or above the immutable 0.90 floor.
+    explicit number at or above the immutable 0.90 floor;
+    ``llm.allow_remote_egress`` must be a boolean (default false).
     """
 
     if not isinstance(config, Mapping):
@@ -1684,6 +1685,10 @@ def validate_config(config: Mapping[str, Any]) -> None:
         )
     except ValueError as error:
         raise ConfigError(str(error)) from error
+    if "allow_remote_egress" in llm and not isinstance(
+        llm.get("allow_remote_egress"), bool
+    ):
+        raise ConfigError("llm.allow_remote_egress must be a boolean")
 
     scan = config.get("scan")
     if not isinstance(scan, Mapping) or not isinstance(scan.get("roots"), list):

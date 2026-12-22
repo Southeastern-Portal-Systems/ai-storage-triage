@@ -424,6 +424,27 @@ class DossierTestCase(unittest.TestCase):
         self.assertEqual(types.count("folder"), 1)
         self.assertEqual(types.count("file"), 2)  # package.json + notes.md
 
+    def test_rule_resolved_artifact_folder_is_skipped_before_llm(self) -> None:
+        project = self.root / "shop" / "node_modules" / "pkg"
+        project.mkdir(parents=True, exist_ok=True)
+        stamp = schema.utc_now_iso()
+        for index in range(2):
+            path = project / f"mod{index}.js"
+            file_id = self.add_row(path, size_bytes=10, mtime_utc=utc_days_ago(2))
+            self.connection.execute(
+                "INSERT INTO triage_decisions "
+                "(file_id, group_id, verdict, confidence, category, reason, "
+                " decision_source, status, created_at, updated_at) "
+                "VALUES (?, NULL, 'quarantine', 0.99, 'regenerable_build_artifact', "
+                "'ephemeral cache', 'rule', 'pending', ?, ?)",
+                (file_id, stamp, stamp),
+            )
+        self.connection.commit()
+
+        dossiers = dossier.build_dossiers(self.connection, now=NOW)
+        self.assertEqual(dossiers, ())
+        self.assertEqual(dossier.build_batches(self.connection, now=NOW), ())
+
     # -- config and protected rows --------------------------------------
 
     def test_settings_load_from_infisical_first_config(self) -> None:

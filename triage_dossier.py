@@ -374,6 +374,97 @@ def estimate_dossier_tokens(dossier: Mapping[str, Any]) -> int:
     return estimate_tokens(dossier)
 
 
+_LOW_SIGNAL_DOSSIER_FIELDS = frozenset({"drive_serial"})
+
+
+def _compact_mapping(mapping: Mapping[str, Any]) -> dict[str, Any]:
+    compacted: dict[str, Any] = {}
+    for key, value in mapping.items():
+        if key in _LOW_SIGNAL_DOSSIER_FIELDS:
+            continue
+        if value is None or (isinstance(value, str) and value == ""):
+            continue
+        if isinstance(value, Mapping):
+            nested = _compact_mapping(value)
+            if nested:
+                compacted[key] = nested
+        elif isinstance(value, list):
+            entries: list[Any] = []
+            for entry in value:
+                if isinstance(entry, Mapping):
+                    entry = _compact_mapping(entry)
+                if entry is None or (isinstance(entry, str) and entry == ""):
+                    continue
+                if isinstance(entry, (Mapping, list)) and not entry:
+                    continue
+                entries.append(entry)
+            if entries:
+                compacted[key] = entries
+        else:
+            compacted[key] = value
+    return compacted
+
+
+def compact_dossier(dossier: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a prompt-compacted deep copy of one dossier.
+
+    ``None``, empty strings/lists/maps, and low-signal machine identifiers are
+    omitted so the LLM sees the same evidence with fewer tokens.
+    """
+
+    return _compact_mapping(dossier)
+
+
+def compact_batch_dossiers(
+    dossiers: Sequence[Mapping[str, Any]],
+) -> tuple[dict[str, Any], ...]:
+    """Compact dossiers and replace duplicate snippet text with a reference.
+
+    The first occurrence of a snippet within the batch keeps the full redacted
+    text; later identical snippets point at that dossier's ``target_id`` via
+    ``duplicate_of`` so evidence is not duplicated or lost.
+    """
+
+    seen_snippets: dict[str, str] = {}
+    compacted: list[dict[str, Any]] = []
+    for raw in dossiers:
+        item = compact_dossier(raw)
+        target_id = str(item.get("target_id", ""))
+        snippet = item.get("snippet")
+        if isinstance(snippet, Mapping) and isinstance(snippet.get("text"), str):
+            text = snippet["text"]
+            if text in seen_snippets:
+                replacement = {
+                    key: value for key, value in snippet.items() if key != "text"
+                }
+                replacement["duplicate_of"] = seen_snippets[text]
+                item["snippet"] = replacement
+            else:
+                seen_snippets[text] = target_id
+        snippets = item.get("snippets")
+        if isinstance(snippets, list):
+            replaced: list[Any] = []
+            for entry in snippets:
+                if isinstance(entry, Mapping) and isinstance(entry.get("text"), str):
+                    text = entry["text"]
+                    if text in seen_snippets:
+                        replacement = {
+                            key: value
+                            for key, value in entry.items()
+                            if key != "text"
+                        }
+                        replacement["duplicate_of"] = seen_snippets[text]
+                        replaced.append(replacement)
+                    else:
+                        seen_snippets[text] = target_id
+                        replaced.append(dict(entry))
+                else:
+                    replaced.append(entry)
+            item["snippets"] = replaced
+        compacted.append(item)
+    return tuple(compacted)
+
+
 # --------------------------------------------------------------------------- #
 # Folder rollups
 # --------------------------------------------------------------------------- #
@@ -994,7 +1085,25 @@ def build_dossiers(
     settings = settings or DossierSettings()
     current = now or datetime.now(timezone.utc)
 
+    unresolved_rows = _unresolved_rows(connection)
+    unresolved_paths = {
+        guardrails.normalize_path(str(row["abs_path"]))
+        for row in unresolved_rows
+        if _row_guardrail_safe(row["abs_path"], settings)
+    }
     rollups = collect_folder_rollups(connection, settings=settings, now=current)
+    # Deterministic rules and operator decisions already resolved concrete files;
+    # do not spend LLM tokens on a folder dossier whose members all have decisions.
+    rollups = tuple(
+        rollup
+        for rollup in rollups
+        if any(
+            path.startswith(
+                guardrails.normalize_path(rollup.path).rstrip("\\/") + os.sep
+            )
+            for path in unresolved_paths
+        )
+    )
     rollup_ids = _rollup_file_ids(rollups, connection)
     group_ids = _group_file_ids(connection)
 
@@ -1006,7 +1115,7 @@ def build_dossiers(
         build_duplicate_group_dossiers(connection, settings=settings, redactor=redactor)
     )
 
-    for row in _unresolved_rows(connection):
+    for row in unresolved_rows:
         file_id = int(row["file_id"])
         if file_id in rollup_ids or file_id in group_ids:
             continue
@@ -1061,33 +1170,39 @@ def plan_batches(
     batches: list[DossierBatch] = []
     current: list[dict[str, Any]] = []
     current_tokens = 0
-    oversized = False
+
+    def batch_tokens(items: Sequence[Mapping[str, Any]]) -> int:
+        return sum(estimate_dossier_tokens(item) for item in items)
 
     def flush() -> None:
-        nonlocal current, current_tokens, oversized
+        nonlocal current, current_tokens
         if not current:
             return
+        compacted = compact_batch_dossiers(current)
+        tokens = batch_tokens(compacted)
         batches.append(
             DossierBatch(
                 index=len(batches),
-                dossiers=tuple(current),
-                estimated_tokens=current_tokens,
-                oversized=oversized,
+                dossiers=compacted,
+                estimated_tokens=tokens,
+                oversized=tokens > max_tokens,
             )
         )
         current = []
         current_tokens = 0
-        oversized = False
 
     for dossier in dossiers:
-        item = dict(dossier)
-        tokens = estimate_dossier_tokens(item)
-        if current and (len(current) >= max_items or current_tokens + tokens > max_tokens):
-            flush()
+        item = compact_batch_dossiers((dossier,))[0]
+        if current:
+            candidate = compact_batch_dossiers((*current, item))
+            candidate_tokens = batch_tokens(candidate)
+            if (
+                len(current) >= max_items
+                or candidate_tokens > max_tokens
+            ):
+                flush()
         current.append(item)
-        current_tokens += tokens
-        if current_tokens > max_tokens:
-            oversized = True
+        current_tokens = batch_tokens(compact_batch_dossiers(current))
         if len(current) >= max_items or current_tokens >= max_tokens:
             flush()
     flush()

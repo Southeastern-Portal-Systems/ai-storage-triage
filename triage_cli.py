@@ -251,12 +251,20 @@ def _run_analyze(args: argparse.Namespace, config: dict[str, Any]) -> int:
 def _run_triage(args: argparse.Namespace, config: dict[str, Any]) -> int:
     import triage_llm as llm
 
-    connection = schema.connect_database(_resolve_db(args, config))
     try:
-        result = llm.triage_from_config(connection, config=config)
+        settings = llm.load_llm_settings(config=config)
     except llm.LlmConfigError:
         _infisical_hint()
         raise
+    print(
+        json.dumps({"llm_egress": settings.egress_preview()}, sort_keys=True),
+        file=sys.stderr,
+    )
+    connection = schema.connect_database(_resolve_db(args, config))
+    try:
+        result = llm.triage_from_config(
+            connection, config=config, settings=settings
+        )
     finally:
         connection.close()
     _print(
@@ -271,6 +279,7 @@ def _run_triage(args: argparse.Namespace, config: dict[str, Any]) -> int:
             "requests_used": result.requests_used,
             "tokens_used": result.tokens_used,
             "stopped_reason": result.stopped_reason,
+            "egress": result.egress,
         }
     )
     return 0

@@ -12,6 +12,7 @@
   },
   "llm": {
     "base_url_env": "TRIAGE_LLM_BASE_URL",
+    "allow_remote_egress": false,
     "api_key_secret_ref": {
       "infisical_path": "/ai-storage-triage",
       "key": "TRIAGE_LLM_API_KEY"
