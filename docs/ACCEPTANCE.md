@@ -273,6 +273,27 @@ With the console running, the loopback equivalent is:
 Invoke-RestMethod "http://127.0.0.1:8765/api/find?q=report&page_size=25"
 ```
 
+### Local-agent boundary (Slice B5)
+
+Local agents use only the read-only CLI `find` command and the loopback-only
+console GET endpoints; there is no stdio MCP wrapper in B5 and no LAN, tunnel, or
+cloud exposure. The documented agent command is:
+
+```powershell
+py triage_cli.py find --config config/triage.config.json --extension log --min-age-days 30 --sort size --order desc --page-size 25
+```
+
+Loopback-only equivalents (while the operator-run console is active):
+
+```powershell
+Invoke-RestMethod "http://127.0.0.1:8765/api/find?extension=log&min_age_days=30&sort=size&order=desc&page_size=25"
+Invoke-RestMethod "http://127.0.0.1:8765/api/summary"
+```
+
+`find` and `/api/find` have no write/apply flag or route. Agents must not use
+mutation commands or flags (`scan`, `analyze`, `triage`, `execute --apply`,
+`rollback` restore, `purge-quarantine`) or write endpoints.
+
 Representative JSON output (synthetic inventory):
 
 ```json
@@ -357,9 +378,11 @@ Limits and error behavior:
   `active_physical_bytes` deduplicate shared `inode_id` values.
 - A blank `stale_after_days` is treated as absent/default by both CLI and HTTP
   (`find --stale-after-days ""` matches `GET /api/find?stale_after_days=`).
-  Validated custom batch IDs are preserved across quarantine batch listing and
-  detail retrieval. CLI/HTTP errors and access logs redact credential-shaped
-  values, including dotted and URL-encoded forms.
+  Validated non-credential custom batch IDs are preserved across quarantine batch
+  listing and detail retrieval; credential-shaped batch IDs are redacted in responses
+  and are display-only, so never reuse a redacted batch ID in a follow-up lookup or
+  rollback request. (B4.3 baseline: 0e6df3d.) CLI/HTTP errors and access logs redact
+  credential-shaped values, including dotted and URL-encoded forms.
 - Invalid CLI parameters exit 1 with `error: <param>: <message>`, for example:
   `error: status: must be one of: active, quarantined, restored, missing (blocked_by_guardrail is a decision status; use decision_status)`.
 - Invalid HTTP parameters return HTTP 400 with the failing parameter:
