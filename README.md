@@ -279,7 +279,10 @@ from the environment variable named by `llm.base_url_env`. `llm.max_retries`,
 `llm.backoff_seconds`, and `llm.max_consecutive_failures` tune retry/circuit behaviour.
 `scan.roots` is empty so no live volume is scanned by default, and
 `scan.checkpoint_batch_size` (default 500) bounds how many directory entries are committed
-per scan checkpoint. `load_config()` rejects plaintext secret fields.
+per scan checkpoint. `scan.roots`, `scan.exclude_drive_letters`, and `drive_priority` may be
+overridden per machine by an optional gitignored sibling `<config>.local.json` file (for
+example `config/triage.config.local.json`); security-sensitive sections cannot be overridden
+from the overlay. `load_config()` rejects plaintext secret fields.
 
 ## License
 

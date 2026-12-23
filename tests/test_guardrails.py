@@ -10,6 +10,7 @@ import dataclasses
 import json
 import os
 import stat
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -269,20 +270,122 @@ class RedactionTests(unittest.TestCase):
 
 class ConfigTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.config = guardrails.load_config(CONFIG_PATH)
+        tmp = tempfile.TemporaryDirectory(prefix="triage-config-")
+        self.addCleanup(tmp.cleanup)
+        self._tmp_dir = Path(tmp.name)
+        # Copy the tracked config into a temp directory so tests load the
+        # portable baseline without picking up any untracked local overlay.
+        self.config_path = self._tmp_dir / "triage.config.json"
+        self.config_path.write_text(
+            CONFIG_PATH.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        self.config = guardrails.load_config(self.config_path)
+
+    def write_overlay(self, payload: object) -> Path:
+        overlay_path = guardrails.local_overlay_path(self.config_path)
+        overlay_path.write_text(json.dumps(payload), encoding="utf-8")
+        return overlay_path
 
     def test_config_uses_infisical_and_references_only(self) -> None:
         self.assertEqual(self.config["secrets"]["provider"], "infisical")
         self.assertTrue(self.config["secrets"]["forbid_dotenv"])
         self.assertIn("api_key_secret_ref", self.config["llm"])
         self.assertNotIn("api_key", self.config["llm"])
-        self.assertEqual(self.config["scan"]["roots"], [r"E:\Archive"])
+        self.assertEqual(self.config["scan"]["roots"], [])
         self.assertEqual(self.config["llm"]["model"], "qwen3.5:4b")
         self.assertFalse(self.config["llm"]["allow_remote_egress"])
         self.assertFalse(self.config["scan"]["follow_reparse_points"])
         self.assertTrue(self.config["quarantine"]["dry_run_default"])
         self.assertTrue(self.config["deny_list"]["immutable"])
         guardrails.assert_no_plaintext_secrets(self.config)
+
+    def test_local_overlay_overrides_only_portable_scan_settings(self) -> None:
+        self.assertEqual(
+            guardrails.local_overlay_path(
+                Path("config") / "triage.config.json"
+            ).name,
+            "triage.config.local.json",
+        )
+        self.write_overlay(
+            {
+                "scan": {
+                    "roots": [r"E:\Archive"],
+                    "exclude_drive_letters": ["C", "Z:"],
+                },
+                "drive_priority": [
+                    {"pattern": r"E:\Archive", "rank": 10},
+                    {"pattern": r"H:\Archive", "rank": 90},
+                ],
+            }
+        )
+
+        merged = guardrails.load_config(self.config_path)
+
+        self.assertEqual(merged["scan"]["roots"], [r"E:\Archive"])
+        self.assertEqual(
+            merged["scan"]["exclude_drive_letters"], ["C", "Z:"]
+        )
+        self.assertEqual(
+            merged["drive_priority"],
+            [
+                {"pattern": r"E:\Archive", "rank": 10},
+                {"pattern": r"H:\Archive", "rank": 90},
+            ],
+        )
+        self.assertEqual(merged["deny_list"], self.config["deny_list"])
+        self.assertEqual(merged["secrets"], self.config["secrets"])
+        self.assertEqual(merged["llm"], self.config["llm"])
+        self.assertEqual(merged["quarantine"], self.config["quarantine"])
+        guardrails.assert_no_plaintext_secrets(merged)
+
+        portable = guardrails.load_config(
+            self.config_path, local_overlay=False
+        )
+        self.assertEqual(portable["scan"]["roots"], [])
+
+    def test_local_overlay_cannot_override_security_settings(self) -> None:
+        payloads = (
+            {"deny_list": {"immutable": False}},
+            {"secrets": {"provider": "dotenv"}},
+            {"llm": {"allow_remote_egress": True}},
+            {"quarantine": {"dry_run_default": False}},
+            {"scan": {"extra_deny": [r"C:\Windows"]}},
+            {"scan": {"roots": [], "extra_deny": []}},
+        )
+        for payload in payloads:
+            with self.subTest(payload=payload):
+                self.write_overlay(payload)
+                with self.assertRaises(guardrails.ConfigError):
+                    guardrails.load_config(self.config_path)
+
+    def test_local_overlay_rejects_invalid_shape_and_json(self) -> None:
+        payloads = (
+            [],
+            {"scan": []},
+            {"scan": {"roots": r"E:\Archive"}},
+            {"scan": {"roots": [""]}},
+            {"scan": {"roots": [1]}},
+            {"scan": {"exclude_drive_letters": ["CD"]}},
+            {"scan": {"exclude_drive_letters": [1]}},
+            {"drive_priority": "not-a-list"},
+            {"drive_priority": [{"pattern": r"E:\Archive", "rank": True}]},
+            {
+                "drive_priority": [
+                    {"pattern": r"E:\Archive", "rank": 10, "extra": 1}
+                ]
+            },
+            {"unexpected": True},
+        )
+        for payload in payloads:
+            with self.subTest(payload=payload):
+                self.write_overlay(payload)
+                with self.assertRaises(guardrails.ConfigError):
+                    guardrails.load_config(self.config_path)
+
+        overlay_path = guardrails.local_overlay_path(self.config_path)
+        overlay_path.write_text("{not-json", encoding="utf-8")
+        with self.assertRaises(guardrails.ConfigError):
+            guardrails.load_config(self.config_path)
 
     def test_load_config_refuses_secret_paths_before_opening(self) -> None:
         for path in (

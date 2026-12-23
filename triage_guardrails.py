@@ -22,6 +22,7 @@ Key rules:
 
 from __future__ import annotations
 
+import copy
 import fnmatch
 import json
 import math
@@ -1797,8 +1798,197 @@ def policy_from_config(config: Mapping[str, Any]) -> GuardrailPolicy:
     )
 
 
-def load_config(path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
-    """Load and validate config JSON without reading environment or ``.env`` files."""
+LOCAL_OVERLAY_SUFFIX = ".local.json"
+LOCAL_OVERLAY_TOP_LEVEL_KEYS = frozenset({"scan", "drive_priority"})
+LOCAL_OVERLAY_SCAN_KEYS = frozenset({"roots", "exclude_drive_letters"})
+
+
+def local_overlay_path(config_path: str | os.PathLike[str]) -> Path:
+    """Return the sibling ``<config>.local.json`` overlay path for a config file.
+
+    ``config/triage.config.json`` maps to
+    ``config/triage.config.local.json``.  The overlay file is gitignored so the
+    tracked config can stay portable while a machine supplies local roots,
+    drive priority, and excluded drive letters.
+    """
+
+    path = Path(config_path)
+    if path.suffix.casefold() == ".json":
+        return path.with_name(f"{path.stem}{LOCAL_OVERLAY_SUFFIX}")
+    return path.with_name(f"{path.name}{LOCAL_OVERLAY_SUFFIX}")
+
+
+def _validate_overlay_roots(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        raise ConfigError("local overlay scan.roots must be a JSON array")
+    roots: list[str] = []
+    for item in value:
+        if (
+            not isinstance(item, str)
+            or not item.strip()
+            or "\0" in item
+        ):
+            raise ConfigError(
+                "local overlay scan.roots entries must be non-empty strings"
+            )
+        roots.append(item)
+    return roots
+
+
+def _validate_overlay_drive_letters(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        raise ConfigError(
+            "local overlay scan.exclude_drive_letters must be a JSON array"
+        )
+    letters: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            raise ConfigError(
+                "local overlay scan.exclude_drive_letters entries must be "
+                "single drive letters"
+            )
+        normalized = item.strip().rstrip(":").upper()
+        if len(normalized) != 1 or not normalized.isalpha():
+            raise ConfigError(
+                "local overlay scan.exclude_drive_letters entries must be "
+                "single drive letters"
+            )
+        letters.append(item)
+    return letters
+
+
+def _validate_overlay_drive_priority(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        raise ConfigError("local overlay drive_priority must be a JSON array")
+    entries: list[dict[str, Any]] = []
+    for index, entry in enumerate(value):
+        if not isinstance(entry, Mapping):
+            raise ConfigError(
+                f"local overlay drive_priority[{index}] must be an object"
+            )
+        unknown = sorted(str(key) for key in entry if key not in {"pattern", "rank"})
+        if unknown:
+            raise ConfigError(
+                f"local overlay drive_priority[{index}] has unsupported field(s): "
+                + ", ".join(unknown)
+            )
+        pattern = entry.get("pattern")
+        rank = entry.get("rank")
+        if not isinstance(pattern, str) or not pattern.strip():
+            raise ConfigError(
+                f"local overlay drive_priority[{index}].pattern must be a "
+                "non-empty string"
+            )
+        if isinstance(rank, bool) or not isinstance(rank, int):
+            raise ConfigError(
+                f"local overlay drive_priority[{index}].rank must be an integer"
+            )
+        entries.append({"pattern": pattern.strip(), "rank": rank})
+    return entries
+
+
+def _validate_local_overlay(overlay: Any) -> dict[str, Any]:
+    """Validate the narrow, portable subset a local overlay may override."""
+
+    if not isinstance(overlay, Mapping):
+        raise ConfigError("local overlay must be a JSON object")
+    unknown_top = sorted(
+        str(key) for key in overlay if key not in LOCAL_OVERLAY_TOP_LEVEL_KEYS
+    )
+    if unknown_top:
+        raise ConfigError(
+            "local overlay cannot override field(s): " + ", ".join(unknown_top)
+        )
+
+    validated: dict[str, Any] = {}
+    if "scan" in overlay:
+        scan_overlay = overlay["scan"]
+        if not isinstance(scan_overlay, Mapping):
+            raise ConfigError("local overlay scan must be a JSON object")
+        unknown_scan = sorted(
+            str(key)
+            for key in scan_overlay
+            if key not in LOCAL_OVERLAY_SCAN_KEYS
+        )
+        if unknown_scan:
+            raise ConfigError(
+                "local overlay cannot override scan field(s): "
+                + ", ".join(unknown_scan)
+            )
+        validated_scan: dict[str, Any] = {}
+        if "roots" in scan_overlay:
+            validated_scan["roots"] = _validate_overlay_roots(
+                scan_overlay["roots"]
+            )
+        if "exclude_drive_letters" in scan_overlay:
+            validated_scan["exclude_drive_letters"] = (
+                _validate_overlay_drive_letters(
+                    scan_overlay["exclude_drive_letters"]
+                )
+            )
+        validated["scan"] = validated_scan
+
+    if "drive_priority" in overlay:
+        validated["drive_priority"] = _validate_overlay_drive_priority(
+            overlay["drive_priority"]
+        )
+    return validated
+
+
+def _apply_local_overlay(
+    config: Mapping[str, Any], overlay: Mapping[str, Any]
+) -> dict[str, Any]:
+    validated_overlay = _validate_local_overlay(overlay)
+    merged = copy.deepcopy(dict(config))
+    scan_overlay = validated_overlay.get("scan", {})
+    if "roots" in scan_overlay:
+        merged["scan"]["roots"] = list(scan_overlay["roots"])
+    if "exclude_drive_letters" in scan_overlay:
+        merged["scan"]["exclude_drive_letters"] = list(
+            scan_overlay["exclude_drive_letters"]
+        )
+    if "drive_priority" in validated_overlay:
+        merged["drive_priority"] = [
+            dict(entry) for entry in validated_overlay["drive_priority"]
+        ]
+    validate_config(merged)
+    return merged
+
+
+def _read_local_overlay(path: Path) -> Any | None:
+    if not os.path.lexists(path):
+        return None
+    raw_path = os.fspath(path)
+    if is_secret_path(raw_path) or any(
+        part.casefold().startswith(".env") for part in path.parts
+    ):
+        raise ConfigError(
+            "refusing to load local overlay from a secret-bearing path"
+        )
+    if is_reparse_point(path):
+        raise ConfigError("refusing to load local overlay from a reparse point")
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            return json.load(handle)
+    except json.JSONDecodeError as error:
+        raise ConfigError("local overlay is not valid JSON") from error
+    except OSError as error:
+        raise ConfigError("local overlay could not be read") from error
+
+
+def load_config(
+    path: str | os.PathLike[str] | None = None,
+    *,
+    local_overlay: bool = True,
+) -> dict[str, Any]:
+    """Load and validate config JSON without reading environment or ``.env`` files.
+
+    When ``local_overlay`` is true (the default), an optional sibling
+    ``<config>.local.json`` file may override only ``scan.roots``,
+    ``scan.exclude_drive_letters``, and ``drive_priority``.  Security-sensitive
+    sections (secrets, deny-list, LLM, quarantine) cannot be overridden, and the
+    merged result is revalidated with :func:`validate_config`.
+    """
 
     config_path = Path(path) if path is not None else Path("config/triage.config.json")
     raw_path = os.fspath(config_path)
@@ -1809,6 +1999,10 @@ def load_config(path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
     with config_path.open("r", encoding="utf-8") as handle:
         config = json.load(handle)
     validate_config(config)
+    if local_overlay:
+        overlay = _read_local_overlay(local_overlay_path(config_path))
+        if overlay is not None:
+            config = _apply_local_overlay(config, overlay)
     return config
 
 

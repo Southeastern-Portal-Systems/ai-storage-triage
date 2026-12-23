@@ -29,9 +29,7 @@
     "review_below_confidence": 0.6
   },
   "scan": {
-    "roots": [
-      "E:\\Archive"
-    ],
+    "roots": [],
     "extra_deny": [],
     "exclude_drive_letters": [
       "C"
@@ -43,7 +41,7 @@
   },
   "drive_priority": [
     {
-      "pattern": "E:\\Archive",
+      "pattern": "D:\\Archive",
       "rank": 10
     },
     {
@@ -51,7 +49,7 @@
       "rank": 20
     },
     {
-      "pattern": "H:\\Archive",
+      "pattern": "E:\\Old_Backup",
       "rank": 90
     }
   ],

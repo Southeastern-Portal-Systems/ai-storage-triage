@@ -1695,16 +1695,44 @@ class GuardrailConsumerIntegrationTests(DatabaseTestCase):
 
 class ConfigAndVolumeTests(DatabaseTestCase):
     def test_settings_load_through_infisical_validating_loader(self) -> None:
-        config = guardrails.load_config(CONFIG_PATH)
-        settings = scanner.load_scan_settings(CONFIG_PATH)
+        config_path = Path(self._temp.name) / "triage.config.json"
+        config_path.write_text(
+            CONFIG_PATH.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        config = guardrails.load_config(config_path)
+        settings = scanner.load_scan_settings(config_path)
 
         self.assertEqual(config["secrets"]["provider"], "infisical")
         self.assertTrue(config["secrets"]["forbid_dotenv"])
-        self.assertEqual(settings.roots, (r"E:\Archive",))
+        self.assertEqual(config["scan"]["roots"], [])
+        self.assertEqual(settings.roots, ())
         self.assertIn("C", settings.exclude_drive_letters)
         self.assertTrue(settings.count_hardlinks_once)
         self.assertEqual(settings.database_path, ".runtime/triage.sqlite3")
         self.assertEqual(settings.checkpoint_batch_size, 500)
+
+        overlay_path = guardrails.local_overlay_path(config_path)
+        overlay_path.write_text(
+            json.dumps(
+                {
+                    "scan": {
+                        "roots": [r"E:\Archive"],
+                        "exclude_drive_letters": ["C", "Z"],
+                    },
+                    "drive_priority": [
+                        {"pattern": r"E:\Archive", "rank": 10}
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        overlaid_config = guardrails.load_config(config_path)
+        overlaid_settings = scanner.load_scan_settings(config_path)
+        self.assertEqual(overlaid_config["scan"]["roots"], [r"E:\Archive"])
+        self.assertEqual(overlaid_settings.roots, (r"E:\Archive",))
+        self.assertEqual(
+            overlaid_settings.exclude_drive_letters, frozenset({"C", "Z"})
+        )
 
     def test_configured_scan_refuses_to_guess_a_volume(self) -> None:
         config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
