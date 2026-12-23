@@ -129,11 +129,11 @@ class ApiError(Exception):
         *,
         extra: Mapping[str, Any] | None = None,
     ) -> None:
-        super().__init__(error)
         self.status = int(status)
-        self.error = guardrails.redact_text(str(error))
-        self.detail = guardrails.redact_text(detail) if detail else None
+        self.error = lookup.redact_text(str(error))
+        self.detail = lookup.redact_text(detail) if detail else None
         self.extra = lookup.redact_payload(dict(extra or {}))
+        super().__init__(self.error)
 
     def as_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {"error": self.error}
@@ -160,7 +160,7 @@ def _parse_float(value: str | None, name: str) -> float | None:
         return None
     try:
         parsed = float(value)
-    except (TypeError, ValueError) as error:
+    except (TypeError, ValueError, OverflowError) as error:
         raise ApiError(400, "invalid_filter", f"{name} must be a number") from error
     if not math.isfinite(parsed):
         raise ApiError(400, "invalid_filter", f"{name} must be finite")
@@ -179,7 +179,7 @@ def _parse_int(
         return default
     try:
         parsed = int(value)
-    except (TypeError, ValueError) as error:
+    except (TypeError, ValueError, OverflowError) as error:
         raise ApiError(400, "invalid_filter", f"{name} must be an integer") from error
     if parsed < minimum or parsed > maximum:
         raise ApiError(
@@ -297,25 +297,27 @@ def build_summary(connection: sqlite3.Connection) -> dict[str, Any]:
         "FROM scan_runs ORDER BY run_id DESC LIMIT 1"
     ).fetchone()
 
-    return {
-        "generated_at": schema.utc_now_iso(),
-        "totals": {
-            "active_files": int(files_row["files"] or 0),
-            "scanned_bytes": int(files_row["bytes"] or 0),
-            "duplicate_groups": int(duplicate_row["groups"] or 0),
-            "duplicate_bytes": int(duplicate_row["duplicate_bytes"] or 0),
-            "reclaimable_bytes": int(duplicate_row["reclaimable"] or 0),
-            "quarantined_files": int(quarantine_row["actions"] or 0),
-            "quarantined_bytes": int(quarantine_row["bytes"] or 0),
-            "decisions": int(decision_row["decisions"] or 0),
-            "pending_review": int(decision_row["pending_review"] or 0),
-        },
-        "by_verdict": by_verdict,
-        "by_category": by_category,
-        "by_status": by_status,
-        "by_drive": by_drive,
-        "latest_scan": dict(latest) if latest is not None else None,
-    }
+    return lookup.redact_payload(
+        {
+            "generated_at": schema.utc_now_iso(),
+            "totals": {
+                "active_files": int(files_row["files"] or 0),
+                "scanned_bytes": int(files_row["bytes"] or 0),
+                "duplicate_groups": int(duplicate_row["groups"] or 0),
+                "duplicate_bytes": int(duplicate_row["duplicate_bytes"] or 0),
+                "reclaimable_bytes": int(duplicate_row["reclaimable"] or 0),
+                "quarantined_files": int(quarantine_row["actions"] or 0),
+                "quarantined_bytes": int(quarantine_row["bytes"] or 0),
+                "decisions": int(decision_row["decisions"] or 0),
+                "pending_review": int(decision_row["pending_review"] or 0),
+            },
+            "by_verdict": by_verdict,
+            "by_category": by_category,
+            "by_status": by_status,
+            "by_drive": by_drive,
+            "latest_scan": dict(latest) if latest is not None else None,
+        }
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -1249,10 +1251,26 @@ class TriageRequestHandler(BaseHTTPRequestHandler):
             self._internal_error(error)
 
     def do_HEAD(self) -> None:  # noqa: N802 - http.server API
-        self._send_json(405, {"error": "method_not_allowed"})
+        try:
+            self._check_host()
+            self._send_json(405, {"error": "method_not_allowed"})
+        except ApiError as error:
+            self._send_json(error.status, error.as_dict())
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except Exception as error:  # noqa: BLE001 - boundary must not leak internals
+            self._internal_error(error)
 
     def do_OPTIONS(self) -> None:  # noqa: N802 - http.server API
-        self._send_json(405, {"error": "method_not_allowed"})
+        try:
+            self._check_host()
+            self._send_json(405, {"error": "method_not_allowed"})
+        except ApiError as error:
+            self._send_json(error.status, error.as_dict())
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except Exception as error:  # noqa: BLE001 - boundary must not leak internals
+            self._internal_error(error)
 
     # -- security checks -------------------------------------------------- #
 
@@ -1541,7 +1559,7 @@ class TriageRequestHandler(BaseHTTPRequestHandler):
         logger.error(
             "request failed: %s: %s",
             type(error).__name__,
-            guardrails.redact_text(str(error)),
+            lookup.redact_text(str(error)),
         )
         try:
             self._send_json(
@@ -1552,7 +1570,8 @@ class TriageRequestHandler(BaseHTTPRequestHandler):
             return
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-        safe = guardrails.redact_text(format % args)
+        decoded = unquote(format % args)
+        safe = lookup.redact_text(decoded)
         logger.info("%s", safe)
 
 

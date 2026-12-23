@@ -67,8 +67,17 @@ _FIND_QUERY_PARAMS: tuple[str, ...] = (
 )
 
 
+class _RedactingArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that redacts credential-shaped diagnostics."""
+
+    def error(self, message: str) -> None:
+        self.print_usage(sys.stderr)
+        safe = lookup.redact_text(str(message))
+        self.exit(2, f"{self.prog}: error: {safe}\n")
+
+
 def _common_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(add_help=False)
+    parser = _RedactingArgumentParser(add_help=False)
     parser.add_argument(
         "--config",
         default=str(DEFAULT_CONFIG),
@@ -175,7 +184,7 @@ def _infisical_hint() -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     common = _common_parser()
-    parser = argparse.ArgumentParser(
+    parser = _RedactingArgumentParser(
         prog="triage",
         description="AI storage hygiene & semantic triage engine",
     )
@@ -751,11 +760,11 @@ def _run_find(args: argparse.Namespace, config: dict[str, Any]) -> int:
         for name in _FIND_QUERY_PARAMS
         if getattr(args, name) is not None
     }
-    stale_after_days = (
-        lookup.DEFAULT_STALE_AFTER_DAYS
-        if args.stale_after_days is None
-        else args.stale_after_days
-    )
+    stale_after_days = args.stale_after_days
+    if stale_after_days is None or (
+        isinstance(stale_after_days, str) and not stale_after_days.strip()
+    ):
+        stale_after_days = lookup.DEFAULT_STALE_AFTER_DAYS
     policy = guardrails.policy_from_config(config)
     connection = schema.connect_readonly_database(_resolve_db(args, config))
     try:
@@ -800,10 +809,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         FileNotFoundError,
         ValueError,
     ) as error:
-        print(f"error: {guardrails.redact_text(str(error))}", file=sys.stderr)
+        print(f"error: {lookup.redact_text(str(error))}", file=sys.stderr)
         return 1
     except Exception as error:  # noqa: BLE001 - CLI boundary must never leak secrets
-        print(f"error: {guardrails.redact_text(str(error))}", file=sys.stderr)
+        print(f"error: {lookup.redact_text(str(error))}", file=sys.stderr)
         return 1
 
 

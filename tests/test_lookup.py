@@ -75,6 +75,7 @@ class LookupTestCase(unittest.TestCase):
         name: str | None = None,
         ext: str | None = None,
         scan_run_id: int | None = None,
+        inode_id: str | None = None,
     ) -> int:
         run_id = scan_run_id if scan_run_id is not None else self.ensure_scan()
         filename = name if name is not None else path.rsplit("\\", 1)[-1]
@@ -89,7 +90,7 @@ class LookupTestCase(unittest.TestCase):
             "drive_serial, drive_label, rel_path, abs_path, parent_dir, "
             "filename, ext, size_bytes, mtime_utc, ctime_utc, inode_id, nlink, "
             "is_reparse, partial_hash, full_hash, scan_run_id, status"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, 0, ?, ?, ?, ?)",
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?)",
             (
                 None,
                 drive_label,
@@ -101,6 +102,7 @@ class LookupTestCase(unittest.TestCase):
                 size,
                 _iso(mtime),
                 _iso(mtime),
+                inode_id,
                 partial,
                 full,
                 run_id,
@@ -775,6 +777,8 @@ class ConfiguredPolicyAndRedactionTests(LookupTestCase):
                 "latest_completed_scan_at",
                 "active_file_count",
                 "active_bytes",
+                "active_physical_file_count",
+                "active_physical_bytes",
             },
         )
         self.assertNotIn("placeholder-not-a-secret", json.dumps(result))
@@ -839,6 +843,154 @@ class ConfiguredPolicyAndRedactionTests(LookupTestCase):
             readonly.close()
 
         self.assertEqual(self.db_path.read_bytes(), before_bytes)
+
+
+class B42HardeningAndRedactionTests(LookupTestCase):
+    def test_dotted_filename_extension_and_query_echoes_are_redacted(
+        self,
+    ) -> None:
+        secret = "placeholder-not-a-secret"
+        self.add_file(
+            rf"E:\Archive\notes\report.api_key={secret}.txt",
+            partial="p" * 64,
+            full=None,
+        )
+        result = lookup.find_files(
+            self.connection,
+            {"q": f"report.api_key={secret}"},
+            now=NOW,
+        )
+        self.assertEqual(result["query"]["q"], "report.api_key=[REDACTED]")
+        self.assertEqual(result["items"][0]["name"], "report.api_key=[REDACTED]")
+        self.assertEqual(
+            result["items"][0]["path"],
+            r"E:\Archive\notes\report.api_key=[REDACTED]",
+        )
+        self.assertNotIn(secret, json.dumps(result))
+
+        extension = lookup.find_files(
+            self.connection,
+            {"extension": f".token={secret}"},
+            now=NOW,
+        )
+        self.assertEqual(
+            extension["query"]["extension"], ".token=[REDACTED]"
+        )
+        self.assertNotIn(secret, json.dumps(extension))
+
+        encoded = lookup.find_files(
+            self.connection,
+            {"q": f"api_key%3D{secret}"},
+            now=NOW,
+        )
+        self.assertEqual(encoded["query"]["q"], "api_key%3D[REDACTED]")
+        self.assertNotIn(secret, json.dumps(encoded))
+
+    def test_payload_redacts_db_keys_and_preserves_aggregate_counts(
+        self,
+    ) -> None:
+        payload = {
+            "by_category": {
+                "token=placeholder-one": 2,
+                "token=placeholder-two": 3,
+                "docs": 1,
+            },
+            "items": [
+                {
+                    "batch_id": "report.sk-1234567890",
+                    "path": r"E:\Archive\api_key=placeholder-one.txt",
+                }
+            ],
+        }
+        redacted = lookup.redact_payload(payload)
+        self.assertEqual(
+            redacted["by_category"],
+            {"token=[REDACTED]": 5, "docs": 1},
+        )
+        self.assertEqual(sum(redacted["by_category"].values()), 6)
+        serialized = json.dumps(redacted)
+        self.assertNotIn("placeholder-one", serialized)
+        self.assertNotIn("placeholder-two", serialized)
+        self.assertEqual(
+            redacted["items"][0]["batch_id"], "report.sk-1234567890"
+        )
+        self.assertEqual(
+            redacted["items"][0]["path"], r"E:\Archive\api_key=[REDACTED]"
+        )
+
+    def test_oversized_numeric_date_and_blank_thresholds_validate(
+        self,
+    ) -> None:
+        self.add_file(r"E:\Archive\ok.txt")
+        cases: list[tuple[dict[str, Any], str]] = [
+            ({"page": 10**30}, "page"),
+            ({"page": "9" * 6000}, "page"),
+            ({"min_size": 10**30}, "min_size"),
+            ({"max_size": "9" * 100}, "max_size"),
+            ({"min_age_days": 10**400}, "min_age_days"),
+            ({"max_age_days": 1e12}, "max_age_days"),
+            ({"stale_days": 1e12}, "stale_days"),
+        ]
+        for params, expected_param in cases:
+            with self.subTest(params=params):
+                with self.assertRaises(lookup.InvalidQueryError) as raised:
+                    lookup.find_files(self.connection, params, now=NOW)
+                self.assertEqual(raised.exception.param, expected_param)
+
+        with self.assertRaises(lookup.InvalidQueryError) as blank:
+            lookup.find_files(
+                self.connection, {"q": "ok"}, now=NOW, stale_after_days=""
+            )
+        self.assertEqual(blank.exception.param, "stale_after_days")
+        with self.assertRaises(lookup.InvalidQueryError) as blank_direct:
+            lookup.inventory_freshness(
+                self.connection, now=NOW, stale_after_days="   "
+            )
+        self.assertEqual(blank_direct.exception.param, "stale_after_days")
+
+        with self.assertRaises(lookup.InvalidQueryError) as overflow:
+            lookup.find_files(
+                self.connection,
+                {"max_age_days": 365_000},
+                now=datetime(1, 1, 2, tzinfo=timezone.utc),
+            )
+        self.assertEqual(overflow.exception.param, "max_age_days")
+
+    def test_future_scan_clock_skew_and_implausible_future(self) -> None:
+        skew_run = self.add_scan(
+            started=NOW + timedelta(seconds=60),
+            finished=NOW + timedelta(seconds=60),
+        )
+        self.add_file(r"E:\Archive\skew.txt", scan_run_id=skew_run)
+        skew = lookup.inventory_freshness(self.connection, now=NOW)
+        self.assertEqual(skew["state"], "current")
+        self.assertTrue(skew["is_current"])
+
+        self.clear_inventory()
+        future_run = self.add_scan(
+            started=NOW + timedelta(days=3),
+            finished=NOW + timedelta(days=3),
+        )
+        self.add_file(r"E:\Archive\future.txt", scan_run_id=future_run)
+        future = lookup.inventory_freshness(self.connection, now=NOW)
+        self.assertEqual(future["state"], "stale")
+        self.assertTrue(future["is_stale"])
+        self.assertFalse(future["is_current"])
+
+    def test_physical_bytes_deduplicate_shared_inodes(self) -> None:
+        self.add_file(
+            r"E:\Archive\hardlink-a.bin", size=500, inode_id="1:100"
+        )
+        self.add_file(
+            r"E:\Archive\hardlink-b.bin", size=500, inode_id="1:100"
+        )
+        self.add_file(r"E:\Archive\unique.bin", size=200, inode_id="1:200")
+        self.add_file(r"E:\Archive\no-inode.bin", size=50)
+        fresh = lookup.inventory_freshness(self.connection, now=NOW)
+        self.assertEqual(fresh["active_file_count"], 4)
+        self.assertEqual(fresh["active_bytes"], 1250)
+        self.assertEqual(fresh["active_physical_file_count"], 3)
+        self.assertEqual(fresh["active_physical_bytes"], 750)
 
 
 class FreshnessTests(LookupTestCase):

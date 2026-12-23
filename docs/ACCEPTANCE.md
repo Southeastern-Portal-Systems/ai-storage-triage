@@ -343,13 +343,23 @@ Representative JSON output (synthetic inventory):
 
 Limits and error behavior:
 
-- `page_size` is 1-200 (default 50); `page` is 1-based. Defaults are
-  `status=active`, `sort=path`, `order=asc`. `blocked_by_guardrail` is valid only
-  as `decision_status`, never `status`.
+- `page_size` is 1-200 (default 50); `page` is 1-based up to 1,000,000; sizes
+  are limited to signed 64-bit SQLite integers; age and freshness thresholds are
+  0-365,000 days. Oversized integers, date-overflowing ages, and malformed values
+  fail cleanly with HTTP 400 `invalid_query` or CLI exit 1 (never HTTP 500).
+  Defaults are `status=active`, `sort=path`, `order=asc`. `blocked_by_guardrail`
+  is valid only as `decision_status`, never `status`.
 - `freshness.state` is `no-scan` (no completed scan run), `empty` (completed scan
   with zero active files), `stale` (latest completed scan older than
-  `stale_after_days`, default 7.0, or with an unparseable timestamp), or
-  `current`.
+  `stale_after_days`, default 7.0, unparseable, or implausibly in the future
+  beyond 5 minutes of clock skew), or `current`. `active_file_count` and
+  `active_bytes` are visible row counts; `active_physical_file_count` and
+  `active_physical_bytes` deduplicate shared `inode_id` values.
+- A blank `stale_after_days` is treated as absent/default by both CLI and HTTP
+  (`find --stale-after-days ""` matches `GET /api/find?stale_after_days=`).
+  Validated custom batch IDs are preserved across quarantine batch listing and
+  detail retrieval. CLI/HTTP errors and access logs redact credential-shaped
+  values, including dotted and URL-encoded forms.
 - Invalid CLI parameters exit 1 with `error: <param>: <message>`, for example:
   `error: status: must be one of: active, quarantined, restored, missing (blocked_by_guardrail is a decision status; use decision_status)`.
 - Invalid HTTP parameters return HTTP 400 with the failing parameter:

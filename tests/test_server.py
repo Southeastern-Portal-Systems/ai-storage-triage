@@ -2458,6 +2458,172 @@ class ServerTestCase(unittest.TestCase):
             "placeholder-token-1234", json.dumps(error_payload)
         )
 
+    def test_api_find_redacts_dotted_names_and_extensions(self) -> None:
+        now = datetime.now(timezone.utc)
+        stamp = now.strftime(self._FIND_UTC)
+        secret = "placeholder-not-a-secret"
+        insert_file_row(
+            self.connection,
+            rf"E:\Archive\notes\report.api_key={secret}.txt",
+            run_id=self.run_id,
+            size_bytes=10,
+            mtime_utc=stamp,
+        )
+        self.connection.commit()
+        self.start_server()
+
+        status, _headers, payload = self.json_call(
+            "GET", f"/api/find?q=report.api_key%3D{secret}"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["query"]["q"], "report.api_key=[REDACTED]")
+        self.assertEqual(
+            payload["items"][0]["name"], "report.api_key=[REDACTED]"
+        )
+        self.assertNotIn(secret, json.dumps(payload))
+
+        status, _headers, extension = self.json_call(
+            "GET", f"/api/find?extension=.token%3D{secret}"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            extension["query"]["extension"], ".token=[REDACTED]"
+        )
+        self.assertNotIn(secret, json.dumps(extension))
+
+    def test_api_summary_redacts_db_keys_and_preserves_counts(self) -> None:
+        first_id, _first = self.add_file("one.txt", content=b"a")
+        second_id, _second = self.add_file("two.txt", content=b"b")
+        self.add_decision(
+            first_id, category="token=placeholder-one", confidence=0.2
+        )
+        self.add_decision(
+            second_id, category="token=placeholder-two", confidence=0.2
+        )
+        self.start_server()
+
+        status, _headers, payload = self.json_call("GET", "/api/summary")
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            payload["by_category"],
+            {"token=[REDACTED]": 2},
+        )
+        self.assertEqual(sum(payload["by_category"].values()), 2)
+        serialized = json.dumps(payload)
+        self.assertNotIn("placeholder-one", serialized)
+        self.assertNotIn("placeholder-two", serialized)
+
+    def test_custom_safe_batch_ids_are_preserved_for_listing_and_detail(
+        self,
+    ) -> None:
+        batch_id = "report.sk-1234567890"
+        self.add_quarantine_action(
+            file_id=None,
+            original_path=str(self.drive / "Loose" / "note.txt"),
+            quarantine_path=str(
+                self.drive / executor.QUARANTINE_FOLDER_NAME / batch_id / "Loose" / "note.txt"
+            ),
+            batch_id=batch_id,
+        )
+        self.start_server()
+
+        status, _headers, listed = self.json_call(
+            "GET", "/api/quarantine/batches"
+        )
+        self.assertEqual(status, 200)
+        self.assertIn(batch_id, [item["batch_id"] for item in listed["batches"]])
+
+        status, _headers, detail = self.json_call(
+            "GET", f"/api/quarantine/batches/{batch_id}"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(detail["batch_id"], batch_id)
+
+    def test_api_find_validation_rejects_oversized_and_blank_edges(self) -> None:
+        self.add_file("x.txt", content=b"x")
+        self.start_server()
+        cases = [
+            ("page=" + "9" * 100, "page"),
+            ("min_size=" + "9" * 100, "min_size"),
+            ("max_age_days=1e12", "max_age_days"),
+            ("min_age_days=1e12", "min_age_days"),
+            ("stale_days=1e12", "stale_days"),
+            ("stale_after_days=1e12", "stale_after_days"),
+        ]
+        for query, expected_param in cases:
+            with self.subTest(query=query[:40]):
+                status, _headers, payload = self.json_call(
+                    "GET", f"/api/find?{query}"
+                )
+                self.assertEqual(status, 400)
+                self.assertEqual(payload["error"], "invalid_query")
+                self.assertEqual(payload["param"], expected_param)
+
+        status, _headers, blank = self.json_call(
+            "GET", "/api/find?stale_after_days="
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            blank["freshness"]["stale_after_days"],
+            server.lookup.DEFAULT_STALE_AFTER_DAYS,
+        )
+
+    def test_access_log_redacts_url_encoded_credentials(self) -> None:
+        self.start_server()
+        secret = "placeholder-not-a-secret"
+        with self.assertLogs("triage_server", level="INFO") as captured:
+            status, _headers, _payload = self.json_call(
+                "GET", f"/api/find?q=api_key%3D{secret}"
+            )
+        self.assertEqual(status, 200)
+        logged = "\n".join(captured.output)
+        self.assertNotIn(secret, logged)
+        self.assertIn("[REDACTED]", logged)
+
+    def test_head_and_options_require_loopback_host(self) -> None:
+        self.start_server()
+        assert self.server is not None
+        for method in ("HEAD", "OPTIONS"):
+            connection = http.client.HTTPConnection(
+                "127.0.0.1", self.server.server_address[1], timeout=10
+            )
+            try:
+                connection.putrequest(method, "/api/find", skip_host=True)
+                connection.putheader("Host", "evil.example")
+                connection.endheaders()
+                response = connection.getresponse()
+                body = response.read()
+                self.assertEqual(response.status, 403, method)
+                if method == "OPTIONS":
+                    payload = json.loads(body.decode("utf-8"))
+                    self.assertEqual(payload["error"], "forbidden_host")
+            finally:
+                connection.close()
+
+        for method in ("HEAD", "OPTIONS"):
+            status, _headers, _raw = self.call(method, "/api/find")
+            self.assertEqual(status, 405, method)
+
+    def test_api_error_sanitizes_args_and_stringification(self) -> None:
+        secret = "placeholder-not-a-secret"
+        error = server.ApiError(
+            400,
+            f"bad token={secret}",
+            f"detail foo.token={secret}",
+            extra={
+                "param": f"api_key={secret}",
+                f"foo.token={secret}": 2,
+            },
+        )
+        self.assertEqual(error.error, "bad token=[REDACTED]")
+        self.assertEqual(error.detail, "detail foo.token=[REDACTED]")
+        self.assertEqual(
+            error.extra, {"param": "api_key=[REDACTED]", "foo.token=[REDACTED]": 2}
+        )
+        for rendered in (str(error), repr(error), repr(error.args)):
+            self.assertNotIn(secret, rendered)
+        self.assertNotIn(secret, json.dumps(error.as_dict()))
+
 
 if __name__ == "__main__":
     unittest.main()

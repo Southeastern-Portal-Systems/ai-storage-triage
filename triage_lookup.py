@@ -36,6 +36,10 @@ import triage_guardrails as guardrails
 import triage_schema as schema
 
 MAX_PAGE_SIZE = 200
+MAX_PAGE = 1_000_000
+MAX_ABSOLUTE_SIZE = 9_223_372_036_854_775_807
+MAX_AGE_DAYS = 365_000.0
+CLOCK_SKEW_TOLERANCE_SECONDS = 300.0
 DEFAULT_PAGE_SIZE = 50
 DEFAULT_SORT = "path"
 DEFAULT_ORDER = "asc"
@@ -105,19 +109,131 @@ _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 _INT_PATTERN = re.compile(r"^[+-]?\d+$")
 
 
-def redact_payload(value: Any) -> Any:
-    """Recursively redact credential-shaped strings in a JSON-like payload.
+_REDACTED = guardrails.REDACTED
+_EXTRA_SECRET_KEY_PATTERN = (
+    r"(?:[A-Za-z0-9]+[_-])*"
+    r"(?:api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|"
+    r"client[_-]?secret|secret|token|password|passwd|pwd|auth)"
+)
+_EXTRA_QUOTED_VALUE = (
+    r"""(?P<qv>["'])(?:(?!(?P=qv))[^\\\r\n]|\\[^\r\n]){0,4096}(?P=qv)"""
+)
+_EXTRA_QUOTED_VALUE_ASSIGNMENT = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])(?P<key>"
+    + _EXTRA_SECRET_KEY_PATTERN
+    + r""")(?P<sep>\s{0,32}(?:[:=]|%3[aAdD])\s{0,32})"""
+    + _EXTRA_QUOTED_VALUE
+)
+_EXTRA_UNQUOTED_VALUE_ASSIGNMENT = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])(?P<key>"
+    + _EXTRA_SECRET_KEY_PATTERN
+    + r""")(?P<sep>\s{0,32}(?:[:=]|%3[aAdD])\s{0,32})"""
+    r"""(?!\[REDACTED\])(?!["'])(?P<val>[^\s,;"'\[\]{}#&]{1,4096})"""
+)
+_EXTRA_ENCODED_BEARER = re.compile(
+    r"(?i)\b(bearer(?:%20|\s)+)([A-Za-z0-9._~+/=-]{8,})"
+)
+_EXTRA_REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        _EXTRA_QUOTED_VALUE_ASSIGNMENT,
+        r"\g<key>\g<sep>\g<qv>" + _REDACTED + r"\g<qv>",
+    ),
+    (
+        _EXTRA_UNQUOTED_VALUE_ASSIGNMENT,
+        r"\g<key>\g<sep>" + _REDACTED,
+    ),
+    (
+        _EXTRA_ENCODED_BEARER,
+        r"\1" + _REDACTED,
+    ),
+)
+_BATCH_ID_KEYS = frozenset({"batch_id", "quarantine_batch_id"})
 
-    Mapping keys and non-string scalars are preserved so response contracts,
-    ``param`` identifiers, and ``freshness`` fields stay intact.
+
+def redact_text(text: Any) -> str:
+    """Redact credential-shaped substrings, including dotted/encoded forms."""
+
+    if not isinstance(text, str):
+        return ""
+    redacted = guardrails.redact_text(text)
+    for pattern, replacement in _EXTRA_REDACTION_PATTERNS:
+        redacted = pattern.sub(replacement, redacted)
+    return redacted
+
+
+def _is_safe_batch_id(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        from triage_executor_paths import validate_batch_id
+
+        validate_batch_id(value)
+        return True
+    except Exception:
+        return False
+
+
+def _merge_redacted_values(existing: Any, incoming: Any) -> Any:
+    """Combine colliding redacted keys without losing aggregate counts."""
+
+    if isinstance(existing, bool) or isinstance(incoming, bool):
+        if existing == incoming:
+            return existing
+        return [existing, incoming]
+    if isinstance(existing, (int, float)) and isinstance(incoming, (int, float)):
+        return existing + incoming
+    if isinstance(existing, Mapping) and isinstance(incoming, Mapping):
+        merged = dict(existing)
+        for key, value in incoming.items():
+            if key in merged:
+                merged[key] = _merge_redacted_values(merged[key], value)
+            else:
+                merged[key] = value
+        return merged
+    if isinstance(existing, list) and isinstance(incoming, list):
+        return [*existing, *incoming]
+    if existing == incoming:
+        return existing
+    return [existing, incoming]
+
+
+def redact_payload(value: Any, *, preserve_safe_batch_ids: bool = True) -> Any:
+    """Recursively redact credential-shaped strings and keys in a payload.
+
+    Non-string scalars are preserved so response contracts and ``freshness``
+    fields stay intact.  Mapping keys are redacted too; if two DB-derived keys
+    collapse to the same redacted key, numeric aggregate counts are summed.
+    Validated batch ids remain unchanged so listing and retrieval agree.
     """
 
     if isinstance(value, str):
-        return guardrails.redact_text(value)
+        return redact_text(value)
     if isinstance(value, Mapping):
-        return {key: redact_payload(item) for key, item in value.items()}
+        redacted: dict[Any, Any] = {}
+        for key, item in value.items():
+            safe_key = redact_text(key) if isinstance(key, str) else key
+            if (
+                preserve_safe_batch_ids
+                and key in _BATCH_ID_KEYS
+                and _is_safe_batch_id(item)
+            ):
+                safe_item = item
+            else:
+                safe_item = redact_payload(
+                    item, preserve_safe_batch_ids=preserve_safe_batch_ids
+                )
+            if safe_key in redacted:
+                redacted[safe_key] = _merge_redacted_values(
+                    redacted[safe_key], safe_item
+                )
+            else:
+                redacted[safe_key] = safe_item
+        return redacted
     if isinstance(value, (list, tuple)):
-        return [redact_payload(item) for item in value]
+        return [
+            redact_payload(item, preserve_safe_batch_ids=preserve_safe_batch_ids)
+            for item in value
+        ]
     return value
 
 
@@ -125,8 +241,8 @@ class InvalidQueryError(ValueError):
     """Raised when a ``find`` query parameter is invalid or out of bounds."""
 
     def __init__(self, param: str, message: str) -> None:
-        self.param = guardrails.redact_text(str(param))
-        self.message = guardrails.redact_text(str(message))
+        self.param = redact_text(str(param))
+        self.message = redact_text(str(message))
         super().__init__(f"{self.param}: {self.message}")
 
 
@@ -211,7 +327,10 @@ def _parse_int(
         text = value.strip()
         if not _INT_PATTERN.fullmatch(text):
             raise InvalidQueryError(name, "must be an integer")
-        parsed = int(text)
+        try:
+            parsed = int(text)
+        except (ValueError, OverflowError) as error:
+            raise InvalidQueryError(name, "must be an integer") from error
     else:
         raise InvalidQueryError(name, "must be an integer")
     if minimum is not None and parsed < minimum:
@@ -232,15 +351,15 @@ def _parse_float(
         return None
     if isinstance(value, bool):
         raise InvalidQueryError(name, "must be a number")
-    if isinstance(value, (int, float)):
-        parsed = float(value)
-    elif isinstance(value, str):
-        try:
+    try:
+        if isinstance(value, (int, float)):
+            parsed = float(value)
+        elif isinstance(value, str):
             parsed = float(value.strip())
-        except ValueError as error:
-            raise InvalidQueryError(name, "must be a number") from error
-    else:
-        raise InvalidQueryError(name, "must be a number")
+        else:
+            raise InvalidQueryError(name, "must be a number")
+    except (ValueError, OverflowError) as error:
+        raise InvalidQueryError(name, "must be a number") from error
     if not math.isfinite(parsed):
         raise InvalidQueryError(name, "must be a finite number")
     if minimum is not None and parsed < minimum:
@@ -331,20 +450,39 @@ def parse_find_query(params: Mapping[str, Any] | None = None) -> FindQuery:
 
     q = _parse_text("q", params.get("q"))
     extension = _parse_extension(params.get("extension"))
-    min_size = _parse_int("min_size", params.get("min_size"), minimum=0)
-    max_size = _parse_int("max_size", params.get("max_size"), minimum=0)
+    min_size = _parse_int(
+        "min_size",
+        params.get("min_size"),
+        minimum=0,
+        maximum=MAX_ABSOLUTE_SIZE,
+    )
+    max_size = _parse_int(
+        "max_size",
+        params.get("max_size"),
+        minimum=0,
+        maximum=MAX_ABSOLUTE_SIZE,
+    )
     if min_size is not None and max_size is not None and min_size > max_size:
         raise InvalidQueryError("min_size", "must be <= max_size")
     min_age = _parse_float(
-        "min_age_days", params.get("min_age_days"), minimum=0.0
+        "min_age_days",
+        params.get("min_age_days"),
+        minimum=0.0,
+        maximum=MAX_AGE_DAYS,
     )
     max_age = _parse_float(
-        "max_age_days", params.get("max_age_days"), minimum=0.0
+        "max_age_days",
+        params.get("max_age_days"),
+        minimum=0.0,
+        maximum=MAX_AGE_DAYS,
     )
     if min_age is not None and max_age is not None and min_age > max_age:
         raise InvalidQueryError("min_age_days", "must be <= max_age_days")
     stale_days = _parse_float(
-        "stale_days", params.get("stale_days"), minimum=0.0
+        "stale_days",
+        params.get("stale_days"),
+        minimum=0.0,
+        maximum=MAX_AGE_DAYS,
     )
     drive = _parse_drive(params.get("drive"))
 
@@ -393,7 +531,10 @@ def parse_find_query(params: Mapping[str, Any] | None = None) -> FindQuery:
     canonical_only = _parse_bool("canonical_only", params.get("canonical_only"))
     sort = _parse_choice("sort", params.get("sort"), SORT_KEYS) or DEFAULT_SORT
     order = _parse_choice("order", params.get("order"), ORDER_KEYS) or DEFAULT_ORDER
-    page = _parse_int("page", params.get("page"), minimum=1) or 1
+    page = (
+        _parse_int("page", params.get("page"), minimum=1, maximum=MAX_PAGE)
+        or 1
+    )
     page_size = (
         _parse_int(
             "page_size",
@@ -437,6 +578,13 @@ def _resolve_now(now: datetime | None) -> datetime:
 
 def _format_utc(moment: datetime) -> str:
     return moment.astimezone(timezone.utc).strftime(_UTC_FORMAT)
+
+
+def _age_cutoff(now: datetime, days: float, param: str) -> str:
+    try:
+        return _format_utc(now - timedelta(days=days))
+    except (OverflowError, ValueError, OSError) as error:
+        raise InvalidQueryError(param, "is out of range") from error
 
 
 def _like_pattern(value: str) -> str:
@@ -501,19 +649,18 @@ def _build_where(query: FindQuery, *, now: datetime) -> tuple[str, list[Any]]:
         clauses.append("f.size_bytes <= ?")
         params.append(query.max_size)
 
-    min_age_candidates = [
-        value
-        for value in (query.min_age_days, query.stale_days)
-        if value is not None
-    ]
-    if min_age_candidates:
-        cutoff = now - timedelta(days=max(min_age_candidates))
+    age_candidates: list[tuple[float, str]] = []
+    if query.min_age_days is not None:
+        age_candidates.append((query.min_age_days, "min_age_days"))
+    if query.stale_days is not None:
+        age_candidates.append((query.stale_days, "stale_days"))
+    if age_candidates:
+        days, param = max(age_candidates, key=lambda item: item[0])
         clauses.append("f.mtime_utc <= ?")
-        params.append(_format_utc(cutoff))
+        params.append(_age_cutoff(now, days, param))
     if query.max_age_days is not None:
-        cutoff = now - timedelta(days=query.max_age_days)
         clauses.append("f.mtime_utc >= ?")
-        params.append(_format_utc(cutoff))
+        params.append(_age_cutoff(now, query.max_age_days, "max_age_days"))
 
     if query.drive is not None:
         if len(query.drive) == 1:
@@ -614,13 +761,20 @@ def inventory_freshness(
 
     State machine: ``no-scan`` (no completed scan run), ``empty`` (completed scan
     with zero active files), ``stale`` (latest completed scan older than
-    ``stale_after_days`` or with an unparseable timestamp), and ``current``.
+    ``stale_after_days``, with an unparseable timestamp, or implausibly in the
+    future beyond clock-skew tolerance), and ``current``.  ``active_file_count``
+    and ``active_bytes`` are visible row counts; ``active_physical_file_count``
+    and ``active_physical_bytes`` deduplicate shared ``inode_id`` values.
     """
 
     threshold = _parse_float(
-        "stale_after_days", stale_after_days, minimum=0.0
+        "stale_after_days",
+        stale_after_days,
+        minimum=0.0,
+        maximum=MAX_AGE_DAYS,
     )
-    assert threshold is not None
+    if threshold is None:
+        raise InvalidQueryError("stale_after_days", "must be a number")
     current = _resolve_now(now)
 
     latest = connection.execute(
@@ -629,26 +783,45 @@ def inventory_freshness(
         "ORDER BY COALESCE(finished_at, started_at) DESC, run_id DESC LIMIT 1"
     ).fetchone()
     active_row = connection.execute(
-        "SELECT COUNT(*) AS count, COALESCE(SUM(size_bytes), 0) AS bytes "
-        "FROM files WHERE status = 'active'"
+        "WITH active AS ("
+        "  SELECT file_id, inode_id, size_bytes,"
+        "         CASE WHEN inode_id IS NOT NULL AND TRIM(inode_id) <> ''"
+        "              THEN 'inode:' || inode_id"
+        "              ELSE 'file:' || file_id END AS physical_key"
+        "  FROM files WHERE status = 'active'"
+        "), physical AS ("
+        "  SELECT physical_key, MAX(size_bytes) AS size_bytes"
+        "  FROM active GROUP BY physical_key"
+        ") "
+        "SELECT (SELECT COUNT(*) FROM active) AS count,"
+        "       (SELECT COALESCE(SUM(size_bytes), 0) FROM active) AS bytes,"
+        "       (SELECT COUNT(*) FROM physical) AS physical_count,"
+        "       (SELECT COALESCE(SUM(size_bytes), 0) FROM physical)"
+        "           AS physical_bytes"
     ).fetchone()
     active_count = int(active_row["count"] or 0)
     active_bytes = int(active_row["bytes"] or 0)
+    active_physical_file_count = int(active_row["physical_count"] or 0)
+    active_physical_bytes = int(active_row["physical_bytes"] or 0)
 
     latest_timestamp: str | None = None
     if latest is None:
         state = "no-scan"
     else:
         latest_timestamp = latest["finished_at"] or latest["started_at"]
-        if active_count == 0:
+        parsed = schema.parse_utc_iso(latest_timestamp)
+        if parsed is None:
+            state = "stale"
+        elif (
+            (parsed - current).total_seconds()
+            > CLOCK_SKEW_TOLERANCE_SECONDS
+        ):
+            state = "stale"
+        elif active_count == 0:
             state = "empty"
         else:
-            parsed = schema.parse_utc_iso(latest_timestamp)
-            if parsed is None:
-                state = "stale"
-            else:
-                age_days = (current - parsed).total_seconds() / 86400.0
-                state = "stale" if age_days > threshold else "current"
+            age_days = (current - parsed).total_seconds() / 86400.0
+            state = "stale" if age_days > threshold else "current"
 
     return {
         "state": state,
@@ -659,6 +832,8 @@ def inventory_freshness(
         "latest_completed_scan_at": latest_timestamp,
         "active_file_count": active_count,
         "active_bytes": active_bytes,
+        "active_physical_file_count": active_physical_file_count,
+        "active_physical_bytes": active_physical_bytes,
     }
 
 
@@ -717,6 +892,7 @@ def find_files(
 
 
 __all__ = [
+    "CLOCK_SKEW_TOLERANCE_SECONDS",
     "DECISION_STATUSES",
     "DEFAULT_ORDER",
     "DEFAULT_PAGE_SIZE",
@@ -725,6 +901,9 @@ __all__ = [
     "FILE_STATUSES",
     "FindQuery",
     "InvalidQueryError",
+    "MAX_ABSOLUTE_SIZE",
+    "MAX_AGE_DAYS",
+    "MAX_PAGE",
     "MAX_PAGE_SIZE",
     "ORDER_KEYS",
     "SORT_KEYS",
@@ -733,4 +912,5 @@ __all__ = [
     "inventory_freshness",
     "parse_find_query",
     "redact_payload",
+    "redact_text",
 ]

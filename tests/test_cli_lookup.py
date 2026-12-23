@@ -544,6 +544,47 @@ class CliPolicyAndRedactionTests(CliFindTestCase):
         self.assertFalse(missing_db.exists())
         self.assertFalse(missing_db.parent.exists())
 
+    def test_argparse_diagnostics_redact_credentials(self) -> None:
+        secret = "placeholder-not-a-secret"
+        cases = [
+            ["find", "--unknown-flag", f"token={secret}"],
+            ["find", "--unknown-flag", f"foo.token={secret}"],
+            ["execute", "--limit", f"token={secret}"],
+            ["execute", "--limit", f"api_key%3D{secret}"],
+        ]
+        for argv in cases:
+            with self.subTest(argv=argv):
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    with self.assertRaises(SystemExit) as raised:
+                        cli.main(argv)
+                self.assertEqual(raised.exception.code, 2)
+                text = stderr.getvalue()
+                self.assertNotIn(secret, text)
+                self.assertIn("[REDACTED]", text)
+
+    def test_oversized_values_and_blank_threshold_match_contract(self) -> None:
+        self.seed_current()
+        cases = [
+            (["--page", "9" * 100], "page"),
+            (["--min-size", "9" * 100], "min_size"),
+            (["--max-age-days", "1e12"], "max_age_days"),
+            (["--stale-after-days", "1e12"], "stale_after_days"),
+        ]
+        for args, expected_param in cases:
+            with self.subTest(args=args):
+                code, stdout, stderr = self.run_find(*args)
+                self.assertEqual(code, 1)
+                self.assertEqual(stdout, "")
+                self.assertIn(f"error: {expected_param}:", stderr)
+                self.assertNotIn("Traceback", stderr)
+
+        payload = self.run_find_ok("--stale-after-days", "")
+        self.assertEqual(
+            payload["freshness"]["stale_after_days"],
+            cli.lookup.DEFAULT_STALE_AFTER_DAYS,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
