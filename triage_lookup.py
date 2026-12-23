@@ -1,0 +1,700 @@
+"""Read-only metadata lookup contract for the agent-facing ``find`` surface.
+
+Slice B1 defines the query contract only: validated filters, allow-listed sorting,
+bounded pagination, NULL-safe metadata projection, and inventory freshness derived
+from ``scan_runs``.  Every statement in this module is a ``SELECT``; it never
+creates a database, reads file contents or snippets, or mutates SQLite state.
+Callers (CLI/loopback API in later slices) own connection lifetime and are
+expected to use :func:`triage_schema.connect_readonly_database` or otherwise
+guarantee zero writes.
+
+Safety invariants enforced here:
+
+* protected/denied/secret paths and ``files.status = 'missing'`` rows are never
+  returned, even when a filter would otherwise select them;
+* ``blocked_by_guardrail`` is a ``triage_decisions.status`` value only and is
+  filtered through ``decision_status``, never treated as a file status;
+* hashes preserve the NULL contract (``None`` means unknown, never coerced to 0);
+* all user input is bound as SQL parameters; sorting/ordering come from
+  allow-lists; ``LIKE`` patterns escape ``\\``, ``%``, and ``_``.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import triage_guardrails as guardrails
+import triage_schema as schema
+
+MAX_PAGE_SIZE = 200
+DEFAULT_PAGE_SIZE = 50
+DEFAULT_SORT = "path"
+DEFAULT_ORDER = "asc"
+DEFAULT_STALE_AFTER_DAYS = 7.0
+
+FILE_STATUSES = schema.FILE_STATUSES
+VERDICT_VALUES: tuple[str, ...] = ("keep", "quarantine", "review", "unassigned")
+DECISION_STATUSES: tuple[str, ...] = (
+    "pending",
+    "applied",
+    "blocked_by_guardrail",
+    "dismissed",
+)
+SORT_KEYS: tuple[str, ...] = ("path", "name", "size", "mtime", "confidence")
+ORDER_KEYS: tuple[str, ...] = ("asc", "desc")
+
+_ALLOWED_PARAMS = frozenset(
+    {
+        "q",
+        "extension",
+        "min_size",
+        "max_size",
+        "min_age_days",
+        "max_age_days",
+        "stale_days",
+        "drive",
+        "status",
+        "verdict",
+        "category",
+        "decision_status",
+        "min_confidence",
+        "max_confidence",
+        "duplicate_only",
+        "canonical_only",
+        "sort",
+        "order",
+        "page",
+        "page_size",
+    }
+)
+
+_SORT_COLUMNS = {
+    "path": "f.abs_path",
+    "name": "f.filename COLLATE NOCASE",
+    "size": "f.size_bytes",
+    "mtime": "f.mtime_utc",
+}
+
+_SELECT_SQL = (
+    "SELECT f.file_id, f.abs_path, f.filename, f.ext, f.size_bytes, "
+    "       f.mtime_utc, f.drive_label, f.partial_hash, f.full_hash, "
+    "       f.status AS file_status, "
+    "       g.group_id AS duplicate_group_id, "
+    "       d.verdict AS decision_verdict, d.category AS decision_category, "
+    "       d.confidence AS decision_confidence, d.status AS decision_status "
+    "FROM files f "
+    "LEFT JOIN duplicate_groups g "
+    "       ON g.full_hash = f.full_hash AND f.full_hash IS NOT NULL "
+    "LEFT JOIN triage_decisions d ON d.file_id = f.file_id"
+)
+
+# Stored inventory timestamps use this sortable UTC format (triage_schema).
+_UTC_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
+
+_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSE_VALUES = frozenset({"0", "false", "no", "off"})
+_INT_PATTERN = re.compile(r"^[+-]?\d+$")
+
+
+class InvalidQueryError(ValueError):
+    """Raised when a ``find`` query parameter is invalid or out of bounds."""
+
+    def __init__(self, param: str, message: str) -> None:
+        self.param = param
+        self.message = message
+        super().__init__(f"{param}: {message}")
+
+
+@dataclass(frozen=True)
+class FindQuery:
+    """Validated, normalized parameters for one read-only ``find`` query."""
+
+    q: str | None = None
+    extension: str | None = None
+    min_size: int | None = None
+    max_size: int | None = None
+    min_age_days: float | None = None
+    max_age_days: float | None = None
+    stale_days: float | None = None
+    drive: str | None = None
+    status: str = "active"
+    verdict: str | None = None
+    category: str | None = None
+    decision_status: str | None = None
+    min_confidence: float | None = None
+    max_confidence: float | None = None
+    duplicate_only: bool = False
+    canonical_only: bool = False
+    sort: str = DEFAULT_SORT
+    order: str = DEFAULT_ORDER
+    page: int = 1
+    page_size: int = DEFAULT_PAGE_SIZE
+
+    def as_filters(self) -> dict[str, Any]:
+        """Return the normalized filter set echoed in query responses."""
+
+        return {
+            "q": self.q,
+            "extension": self.extension,
+            "min_size": self.min_size,
+            "max_size": self.max_size,
+            "min_age_days": self.min_age_days,
+            "max_age_days": self.max_age_days,
+            "stale_days": self.stale_days,
+            "drive": self.drive,
+            "status": self.status,
+            "verdict": self.verdict,
+            "category": self.category,
+            "decision_status": self.decision_status,
+            "min_confidence": self.min_confidence,
+            "max_confidence": self.max_confidence,
+            "duplicate_only": self.duplicate_only,
+            "canonical_only": self.canonical_only,
+            "sort": self.sort,
+            "order": self.order,
+            "page": self.page,
+            "page_size": self.page_size,
+        }
+
+
+def _is_blank(value: Any) -> bool:
+    return value is None or (isinstance(value, str) and value.strip() == "")
+
+
+def _parse_text(name: str, value: Any) -> str | None:
+    if _is_blank(value):
+        return None
+    if not isinstance(value, str):
+        raise InvalidQueryError(name, "must be a string")
+    return value
+
+
+def _parse_int(
+    name: str,
+    value: Any,
+    *,
+    minimum: int | None = None,
+    maximum: int | None = None,
+) -> int | None:
+    if _is_blank(value):
+        return None
+    if isinstance(value, bool):
+        raise InvalidQueryError(name, "must be an integer")
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if not _INT_PATTERN.fullmatch(text):
+            raise InvalidQueryError(name, "must be an integer")
+        parsed = int(text)
+    else:
+        raise InvalidQueryError(name, "must be an integer")
+    if minimum is not None and parsed < minimum:
+        raise InvalidQueryError(name, f"must be >= {minimum}")
+    if maximum is not None and parsed > maximum:
+        raise InvalidQueryError(name, f"must be <= {maximum}")
+    return parsed
+
+
+def _parse_float(
+    name: str,
+    value: Any,
+    *,
+    minimum: float | None = None,
+    maximum: float | None = None,
+) -> float | None:
+    if _is_blank(value):
+        return None
+    if isinstance(value, bool):
+        raise InvalidQueryError(name, "must be a number")
+    if isinstance(value, (int, float)):
+        parsed = float(value)
+    elif isinstance(value, str):
+        try:
+            parsed = float(value.strip())
+        except ValueError as error:
+            raise InvalidQueryError(name, "must be a number") from error
+    else:
+        raise InvalidQueryError(name, "must be a number")
+    if not math.isfinite(parsed):
+        raise InvalidQueryError(name, "must be a finite number")
+    if minimum is not None and parsed < minimum:
+        raise InvalidQueryError(name, f"must be >= {minimum}")
+    if maximum is not None and parsed > maximum:
+        raise InvalidQueryError(name, f"must be <= {maximum}")
+    return parsed
+
+
+def _parse_bool(name: str, value: Any) -> bool:
+    if _is_blank(value):
+        return False
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in _TRUE_VALUES:
+            return True
+        if text in _FALSE_VALUES:
+            return False
+    raise InvalidQueryError(name, "must be a boolean (true/false)")
+
+
+def _parse_choice(name: str, value: Any, choices: tuple[str, ...]) -> str | None:
+    text = _parse_text(name, value)
+    if text is None:
+        return None
+    normalized = text.strip().lower()
+    if normalized not in choices:
+        raise InvalidQueryError(
+            name, f"must be one of: {', '.join(choices)}"
+        )
+    return normalized
+
+
+def _parse_extension(value: Any) -> str | None:
+    text = _parse_text("extension", value)
+    if text is None:
+        return None
+    normalized = text.strip().lower()
+    if not normalized.startswith("."):
+        normalized = f".{normalized}"
+    if normalized == "." or any(
+        char in normalized for char in "/\\%_ \t\r\n"
+    ):
+        raise InvalidQueryError("extension", "must be a file extension such as .pdf")
+    return normalized
+
+
+def _parse_drive(value: Any) -> str | None:
+    text = _parse_text("drive", value)
+    if text is None:
+        return None
+    normalized = text.strip().upper()
+    if normalized.endswith(":"):
+        normalized = normalized[:-1]
+    if not normalized:
+        raise InvalidQueryError("drive", "must be blank or a drive letter/label")
+    if len(normalized) == 1:
+        if not normalized.isalpha():
+            raise InvalidQueryError("drive", "must be a drive letter or label")
+        return normalized
+    if len(normalized) > 64 or not re.fullmatch(
+        r"[A-Z0-9][A-Z0-9 _.\-]*", normalized
+    ):
+        raise InvalidQueryError("drive", "must be a drive letter or label")
+    return normalized
+
+
+def parse_find_query(params: Mapping[str, Any] | None = None) -> FindQuery:
+    """Validate and normalize a raw mapping of ``find`` query parameters.
+
+    Blank/``None`` values are treated as absent.  Unknown parameter names and
+    out-of-range or malformed values raise :class:`InvalidQueryError`.
+    """
+
+    if params is None:
+        params = {}
+    if not isinstance(params, Mapping):
+        raise InvalidQueryError("query", "parameters must be a mapping")
+    unknown = sorted(str(key) for key in params if key not in _ALLOWED_PARAMS)
+    if unknown:
+        raise InvalidQueryError(
+            unknown[0], f"unknown query parameter(s): {', '.join(unknown)}"
+        )
+
+    q = _parse_text("q", params.get("q"))
+    extension = _parse_extension(params.get("extension"))
+    min_size = _parse_int("min_size", params.get("min_size"), minimum=0)
+    max_size = _parse_int("max_size", params.get("max_size"), minimum=0)
+    if min_size is not None and max_size is not None and min_size > max_size:
+        raise InvalidQueryError("min_size", "must be <= max_size")
+    min_age = _parse_float(
+        "min_age_days", params.get("min_age_days"), minimum=0.0
+    )
+    max_age = _parse_float(
+        "max_age_days", params.get("max_age_days"), minimum=0.0
+    )
+    if min_age is not None and max_age is not None and min_age > max_age:
+        raise InvalidQueryError("min_age_days", "must be <= max_age_days")
+    stale_days = _parse_float(
+        "stale_days", params.get("stale_days"), minimum=0.0
+    )
+    drive = _parse_drive(params.get("drive"))
+
+    status_text = _parse_text("status", params.get("status"))
+    status = "active" if status_text is None else status_text.strip().lower()
+    if status not in FILE_STATUSES:
+        hint = (
+            " (blocked_by_guardrail is a decision status; use decision_status)"
+            if status == "blocked_by_guardrail"
+            else ""
+        )
+        raise InvalidQueryError(
+            "status",
+            f"must be one of: {', '.join(FILE_STATUSES)}{hint}",
+        )
+
+    verdict = _parse_choice("verdict", params.get("verdict"), VERDICT_VALUES)
+    category = _parse_text("category", params.get("category"))
+    if category is not None:
+        category = category.strip()
+    decision_status = _parse_choice(
+        "decision_status", params.get("decision_status"), DECISION_STATUSES
+    )
+    min_confidence = _parse_float(
+        "min_confidence",
+        params.get("min_confidence"),
+        minimum=0.0,
+        maximum=1.0,
+    )
+    max_confidence = _parse_float(
+        "max_confidence",
+        params.get("max_confidence"),
+        minimum=0.0,
+        maximum=1.0,
+    )
+    if (
+        min_confidence is not None
+        and max_confidence is not None
+        and min_confidence > max_confidence
+    ):
+        raise InvalidQueryError("min_confidence", "must be <= max_confidence")
+
+    duplicate_only = _parse_bool(
+        "duplicate_only", params.get("duplicate_only")
+    )
+    canonical_only = _parse_bool("canonical_only", params.get("canonical_only"))
+    sort = _parse_choice("sort", params.get("sort"), SORT_KEYS) or DEFAULT_SORT
+    order = _parse_choice("order", params.get("order"), ORDER_KEYS) or DEFAULT_ORDER
+    page = _parse_int("page", params.get("page"), minimum=1) or 1
+    page_size = (
+        _parse_int(
+            "page_size",
+            params.get("page_size"),
+            minimum=1,
+            maximum=MAX_PAGE_SIZE,
+        )
+        or DEFAULT_PAGE_SIZE
+    )
+    return FindQuery(
+        q=q,
+        extension=extension,
+        min_size=min_size,
+        max_size=max_size,
+        min_age_days=min_age,
+        max_age_days=max_age,
+        stale_days=stale_days,
+        drive=drive,
+        status=status,
+        verdict=verdict,
+        category=category,
+        decision_status=decision_status,
+        min_confidence=min_confidence,
+        max_confidence=max_confidence,
+        duplicate_only=duplicate_only,
+        canonical_only=canonical_only,
+        sort=sort,
+        order=order,
+        page=page,
+        page_size=page_size,
+    )
+
+
+def _resolve_now(now: datetime | None) -> datetime:
+    if now is None:
+        return datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        return now.replace(tzinfo=timezone.utc)
+    return now.astimezone(timezone.utc)
+
+
+def _format_utc(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).strftime(_UTC_FORMAT)
+
+
+def _like_pattern(value: str) -> str:
+    escaped = (
+        value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    )
+    return f"%{escaped}%"
+
+
+def _drive_of(path: str) -> str:
+    drive = Path(path).drive
+    if drive:
+        return drive.rstrip(":").upper()
+    match = re.match(r"^([A-Za-z]):", path)
+    if match:
+        return match.group(1).upper()
+    parts = Path(path).parts
+    return str(parts[0]).upper() if parts else ""
+
+
+def _is_hidden_path(path: Any) -> bool:
+    if not isinstance(path, str) or not path:
+        return True
+    try:
+        blocked, _reason = guardrails.is_protected_path(path)
+        return bool(blocked) or bool(guardrails.is_secret_path(path))
+    except Exception:
+        # Fail closed: an unverifiable path is never surfaced.
+        return True
+
+
+def _build_where(query: FindQuery, *, now: datetime) -> tuple[str, list[Any]]:
+    clauses: list[str] = ["f.status <> 'missing'", "f.status = ?"]
+    params: list[Any] = [query.status]
+
+    if query.q is not None:
+        pattern = _like_pattern(query.q)
+        clauses.append(
+            "(f.filename LIKE ? ESCAPE '\\' OR f.abs_path LIKE ? ESCAPE '\\')"
+        )
+        params.extend([pattern, pattern])
+
+    if query.extension is not None:
+        clauses.append("f.ext = ?")
+        params.append(query.extension)
+
+    if query.min_size is not None:
+        clauses.append("f.size_bytes >= ?")
+        params.append(query.min_size)
+    if query.max_size is not None:
+        clauses.append("f.size_bytes <= ?")
+        params.append(query.max_size)
+
+    min_age_candidates = [
+        value
+        for value in (query.min_age_days, query.stale_days)
+        if value is not None
+    ]
+    if min_age_candidates:
+        cutoff = now - timedelta(days=max(min_age_candidates))
+        clauses.append("f.mtime_utc <= ?")
+        params.append(_format_utc(cutoff))
+    if query.max_age_days is not None:
+        cutoff = now - timedelta(days=query.max_age_days)
+        clauses.append("f.mtime_utc >= ?")
+        params.append(_format_utc(cutoff))
+
+    if query.drive is not None:
+        if len(query.drive) == 1:
+            clauses.append(
+                "(UPPER(SUBSTR(f.abs_path, 1, 1)) = ? "
+                " OR UPPER(COALESCE(f.drive_label, '')) = ?)"
+            )
+            params.extend([query.drive, query.drive])
+        else:
+            clauses.append("UPPER(COALESCE(f.drive_label, '')) = ?")
+            params.append(query.drive)
+
+    if query.verdict is not None:
+        clauses.append("d.verdict = ?")
+        params.append(query.verdict)
+    if query.category is not None:
+        if query.category == "uncategorized":
+            clauses.append(
+                "d.decision_id IS NOT NULL AND d.category IS NULL"
+            )
+        else:
+            clauses.append("d.category = ?")
+            params.append(query.category)
+    if query.decision_status is not None:
+        clauses.append("d.status = ?")
+        params.append(query.decision_status)
+    if query.min_confidence is not None:
+        clauses.append("d.confidence >= ?")
+        params.append(query.min_confidence)
+    if query.max_confidence is not None:
+        clauses.append("d.confidence <= ?")
+        params.append(query.max_confidence)
+
+    if query.duplicate_only:
+        clauses.append("g.group_id IS NOT NULL")
+    if query.canonical_only:
+        clauses.append("g.group_id IS NOT NULL AND d.verdict = 'keep'")
+
+    return " WHERE " + " AND ".join(clauses), params
+
+
+def _build_order(query: FindQuery) -> str:
+    direction = "ASC" if query.order == "asc" else "DESC"
+    if query.sort == "confidence":
+        # Unknown confidence sorts last in either direction; NULL is never 0.
+        return (
+            " ORDER BY (d.confidence IS NULL) ASC, "
+            f"d.confidence {direction}, f.file_id ASC"
+        )
+    column = _SORT_COLUMNS[query.sort]
+    return f" ORDER BY {column} {direction}, f.file_id ASC"
+
+
+def _row_payload(row: Any) -> dict[str, Any]:
+    abs_path = str(row["abs_path"])
+    duplicate_group_id = row["duplicate_group_id"]
+    verdict = row["decision_verdict"]
+    decision_status = row["decision_status"]
+    decision = None
+    if verdict is not None or decision_status is not None:
+        decision = {
+            "verdict": verdict,
+            "category": row["decision_category"],
+            "confidence": row["decision_confidence"],
+            "status": decision_status,
+        }
+    return {
+        "file_id": int(row["file_id"]),
+        "path": abs_path,
+        "name": str(row["filename"]),
+        "extension": str(row["ext"] or ""),
+        "size_bytes": int(row["size_bytes"]),
+        "mtime_utc": str(row["mtime_utc"]),
+        "drive": _drive_of(abs_path),
+        "status": str(row["file_status"]),
+        "hashes": {
+            "partial": row["partial_hash"],
+            "full": row["full_hash"],
+        },
+        "duplicate_group_id": (
+            int(duplicate_group_id)
+            if duplicate_group_id is not None
+            else None
+        ),
+        "is_duplicate": duplicate_group_id is not None,
+        "is_canonical": duplicate_group_id is not None and verdict == "keep",
+        "decision": decision,
+    }
+
+
+def inventory_freshness(
+    connection: Any,
+    *,
+    now: datetime | None = None,
+    stale_after_days: float = DEFAULT_STALE_AFTER_DAYS,
+) -> dict[str, Any]:
+    """Return inventory freshness metadata derived from ``scan_runs``.
+
+    State machine: ``no-scan`` (no completed scan run), ``empty`` (completed scan
+    with zero active files), ``stale`` (latest completed scan older than
+    ``stale_after_days`` or with an unparseable timestamp), and ``current``.
+    """
+
+    threshold = _parse_float(
+        "stale_after_days", stale_after_days, minimum=0.0
+    )
+    assert threshold is not None
+    current = _resolve_now(now)
+
+    latest = connection.execute(
+        "SELECT run_id, started_at, finished_at, status "
+        "FROM scan_runs WHERE status = 'completed' "
+        "ORDER BY COALESCE(finished_at, started_at) DESC, run_id DESC LIMIT 1"
+    ).fetchone()
+    active_row = connection.execute(
+        "SELECT COUNT(*) AS count, COALESCE(SUM(size_bytes), 0) AS bytes "
+        "FROM files WHERE status = 'active'"
+    ).fetchone()
+    active_count = int(active_row["count"] or 0)
+    active_bytes = int(active_row["bytes"] or 0)
+
+    latest_timestamp: str | None = None
+    if latest is None:
+        state = "no-scan"
+    else:
+        latest_timestamp = latest["finished_at"] or latest["started_at"]
+        if active_count == 0:
+            state = "empty"
+        else:
+            parsed = schema.parse_utc_iso(latest_timestamp)
+            if parsed is None:
+                state = "stale"
+            else:
+                age_days = (current - parsed).total_seconds() / 86400.0
+                state = "stale" if age_days > threshold else "current"
+
+    return {
+        "state": state,
+        "is_current": state == "current",
+        "is_stale": state == "stale",
+        "stale_after_days": threshold,
+        "latest_completed_scan": dict(latest) if latest is not None else None,
+        "latest_completed_scan_at": latest_timestamp,
+        "active_file_count": active_count,
+        "active_bytes": active_bytes,
+    }
+
+
+def find_files(
+    connection: Any,
+    params: Mapping[str, Any] | None = None,
+    *,
+    now: datetime | None = None,
+    stale_after_days: float = DEFAULT_STALE_AFTER_DAYS,
+) -> dict[str, Any]:
+    """Run one bounded, read-only metadata query and include freshness metadata.
+
+    No user file is opened and no SQLite write is issued.  Protected/denied/
+    secret paths and ``missing`` files are filtered out before pagination, so
+    ``total`` and ``items`` reflect only returnable inventory rows.
+    """
+
+    query = parse_find_query(params)
+    current = _resolve_now(now)
+    # Validate freshness threshold before querying so bad input fails cleanly.
+    freshness = inventory_freshness(
+        connection, now=current, stale_after_days=stale_after_days
+    )
+    where, sql_params = _build_where(query, now=current)
+    sql = _SELECT_SQL + where + _build_order(query)
+
+    offset = (query.page - 1) * query.page_size
+    end = offset + query.page_size
+    items: list[dict[str, Any]] = []
+    total = 0
+    cursor = connection.execute(sql, sql_params)
+    try:
+        for row in cursor:
+            if _is_hidden_path(row["abs_path"]):
+                continue
+            if offset <= total < end:
+                items.append(_row_payload(row))
+            total += 1
+    finally:
+        cursor.close()
+
+    return {
+        "query": query.as_filters(),
+        "freshness": freshness,
+        "items": items,
+        "total": total,
+        "page": query.page,
+        "page_size": query.page_size,
+        "total_pages": math.ceil(total / query.page_size) if total else 0,
+    }
+
+
+__all__ = [
+    "DECISION_STATUSES",
+    "DEFAULT_ORDER",
+    "DEFAULT_PAGE_SIZE",
+    "DEFAULT_SORT",
+    "DEFAULT_STALE_AFTER_DAYS",
+    "FILE_STATUSES",
+    "FindQuery",
+    "InvalidQueryError",
+    "MAX_PAGE_SIZE",
+    "ORDER_KEYS",
+    "SORT_KEYS",
+    "VERDICT_VALUES",
+    "find_files",
+    "inventory_freshness",
+    "parse_find_query",
+]
