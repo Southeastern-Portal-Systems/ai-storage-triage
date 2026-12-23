@@ -255,6 +255,118 @@ fails loudly if the database is from an incompatible install.
    batch” asks for confirmation and never overwrites an existing original file.
    A single action can be restored from its row.
 
+### Read-only lookup walkthrough (CLI and loopback API)
+
+Operators and local agents can inspect inventory metadata with the read-only
+`find` lookup without touching the console queue or any mutation path. It uses
+a read-only SQLite connection, never opens user file contents, and never moves
+or writes files.
+
+```powershell
+py triage_cli.py find --db .runtime/triage.sqlite3 --q report --extension pdf --sort size --order desc --page-size 25
+py triage_cli.py find --min-size 1000000 --min-age-days 30 --status active --page 2
+```
+
+With the console running, the loopback equivalent is:
+
+```powershell
+Invoke-RestMethod "http://127.0.0.1:8765/api/find?q=report&page_size=25"
+```
+
+Representative JSON output (synthetic inventory):
+
+```json
+{
+  "query": {
+    "q": "report",
+    "extension": ".pdf",
+    "min_size": null,
+    "max_size": null,
+    "min_age_days": null,
+    "max_age_days": null,
+    "stale_days": null,
+    "drive": null,
+    "status": "active",
+    "verdict": null,
+    "category": null,
+    "decision_status": null,
+    "min_confidence": null,
+    "max_confidence": null,
+    "duplicate_only": false,
+    "canonical_only": false,
+    "sort": "size",
+    "order": "desc",
+    "page": 1,
+    "page_size": 25
+  },
+  "freshness": {
+    "state": "current",
+    "is_current": true,
+    "is_stale": false,
+    "stale_after_days": 7.0,
+    "latest_completed_scan": {
+      "run_id": 1,
+      "started_at": "2026-12-23T12:48:19.769898Z",
+      "finished_at": "2026-12-23T12:48:19.769898Z",
+      "status": "completed"
+    },
+    "latest_completed_scan_at": "2026-12-23T12:48:19.769898Z",
+    "active_file_count": 1,
+    "active_bytes": 1000
+  },
+  "items": [
+    {
+      "file_id": 1,
+      "path": "E:\\Archive\\docs\\report.pdf",
+      "name": "report.pdf",
+      "extension": ".pdf",
+      "size_bytes": 1000,
+      "mtime_utc": "2026-12-21T12:48:19.769898Z",
+      "drive": "E",
+      "status": "active",
+      "hashes": {
+        "partial": null,
+        "full": null
+      },
+      "duplicate_group_id": null,
+      "is_duplicate": false,
+      "is_canonical": false,
+      "decision": null
+    }
+  ],
+  "total": 1,
+  "page": 1,
+  "page_size": 25,
+  "total_pages": 1
+}
+```
+
+Limits and error behavior:
+
+- `page_size` is 1-200 (default 50); `page` is 1-based. Defaults are
+  `status=active`, `sort=path`, `order=asc`. `blocked_by_guardrail` is valid only
+  as `decision_status`, never `status`.
+- `freshness.state` is `no-scan` (no completed scan run), `empty` (completed scan
+  with zero active files), `stale` (latest completed scan older than
+  `stale_after_days`, default 7.0, or with an unparseable timestamp), or
+  `current`.
+- Invalid CLI parameters exit 1 with `error: <param>: <message>`, for example:
+  `error: status: must be one of: active, quarantined, restored, missing (blocked_by_guardrail is a decision status; use decision_status)`.
+- Invalid HTTP parameters return HTTP 400 with the failing parameter:
+
+  ```json
+  {
+    "error": "invalid_query",
+    "detail": "must be one of: active, quarantined, restored, missing (blocked_by_guardrail is a decision status; use decision_status)",
+    "param": "status"
+  }
+  ```
+
+- A missing inventory database is never created: the CLI exits 1 and
+  `GET /api/find` returns HTTP 404 `database_not_found`. Protected/secret paths
+  and `missing` rows are never returned; `NULL` hashes remain `null`. `POST
+  /api/find` is not routed, and the console remains loopback-only (`127.0.0.1`).
+
 ---
 
 ## 6. Recommended live-drive onboarding
