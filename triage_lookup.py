@@ -10,11 +10,14 @@ guarantee zero writes.
 
 Safety invariants enforced here:
 
-* protected/denied/secret paths and ``files.status = 'missing'`` rows are never
-  returned, even when a filter would otherwise select them;
+* protected/denied/secret paths (including configured guardrail policy extras)
+  and ``files.status = 'missing'`` rows are never returned, even when a filter
+  would otherwise select them;
 * ``blocked_by_guardrail`` is a ``triage_decisions.status`` value only and is
   filtered through ``decision_status``, never treated as a file status;
 * hashes preserve the NULL contract (``None`` means unknown, never coerced to 0);
+* credential-shaped strings in output payloads and query errors are redacted at
+  the boundary without changing response structure or valid ``param`` names;
 * all user input is bound as SQL parameters; sorting/ordering come from
   allow-lists; ``LIKE`` patterns escape ``\\``, ``%``, and ``_``.
 """
@@ -102,13 +105,29 @@ _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 _INT_PATTERN = re.compile(r"^[+-]?\d+$")
 
 
+def redact_payload(value: Any) -> Any:
+    """Recursively redact credential-shaped strings in a JSON-like payload.
+
+    Mapping keys and non-string scalars are preserved so response contracts,
+    ``param`` identifiers, and ``freshness`` fields stay intact.
+    """
+
+    if isinstance(value, str):
+        return guardrails.redact_text(value)
+    if isinstance(value, Mapping):
+        return {key: redact_payload(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [redact_payload(item) for item in value]
+    return value
+
+
 class InvalidQueryError(ValueError):
     """Raised when a ``find`` query parameter is invalid or out of bounds."""
 
     def __init__(self, param: str, message: str) -> None:
-        self.param = param
-        self.message = message
-        super().__init__(f"{param}: {message}")
+        self.param = guardrails.redact_text(str(param))
+        self.message = guardrails.redact_text(str(message))
+        super().__init__(f"{self.param}: {self.message}")
 
 
 @dataclass(frozen=True)
@@ -438,12 +457,23 @@ def _drive_of(path: str) -> str:
     return str(parts[0]).upper() if parts else ""
 
 
-def _is_hidden_path(path: Any) -> bool:
+def _is_hidden_path(
+    path: Any,
+    *,
+    policy: guardrails.GuardrailPolicy | None = None,
+) -> bool:
     if not isinstance(path, str) or not path:
         return True
     try:
-        blocked, _reason = guardrails.is_protected_path(path)
-        return bool(blocked) or bool(guardrails.is_secret_path(path))
+        blocked, _reason = guardrails.is_protected_path(path, policy=policy)
+        if blocked:
+            return True
+        extra_patterns = (
+            policy.extra_secret_patterns if policy is not None else None
+        )
+        return bool(
+            guardrails.is_secret_path(path, extra_patterns=extra_patterns)
+        )
     except Exception:
         # Fail closed: an unverifiable path is never surfaced.
         return True
@@ -638,12 +668,15 @@ def find_files(
     *,
     now: datetime | None = None,
     stale_after_days: float = DEFAULT_STALE_AFTER_DAYS,
+    policy: guardrails.GuardrailPolicy | None = None,
 ) -> dict[str, Any]:
     """Run one bounded, read-only metadata query and include freshness metadata.
 
     No user file is opened and no SQLite write is issued.  Protected/denied/
-    secret paths and ``missing`` files are filtered out before pagination, so
-    ``total`` and ``items`` reflect only returnable inventory rows.
+    secret paths (including configured policy extras) and ``missing`` files are
+    filtered out before pagination, so ``total`` and ``items`` reflect only
+    returnable inventory rows.  Credential-shaped strings in the returned
+    envelope are redacted without changing its structure.
     """
 
     query = parse_find_query(params)
@@ -662,7 +695,7 @@ def find_files(
     cursor = connection.execute(sql, sql_params)
     try:
         for row in cursor:
-            if _is_hidden_path(row["abs_path"]):
+            if _is_hidden_path(row["abs_path"], policy=policy):
                 continue
             if offset <= total < end:
                 items.append(_row_payload(row))
@@ -670,15 +703,17 @@ def find_files(
     finally:
         cursor.close()
 
-    return {
-        "query": query.as_filters(),
-        "freshness": freshness,
-        "items": items,
-        "total": total,
-        "page": query.page,
-        "page_size": query.page_size,
-        "total_pages": math.ceil(total / query.page_size) if total else 0,
-    }
+    return redact_payload(
+        {
+            "query": query.as_filters(),
+            "freshness": freshness,
+            "items": items,
+            "total": total,
+            "page": query.page,
+            "page_size": query.page_size,
+            "total_pages": math.ceil(total / query.page_size) if total else 0,
+        }
+    )
 
 
 __all__ = [
@@ -697,4 +732,5 @@ __all__ = [
     "find_files",
     "inventory_freshness",
     "parse_find_query",
+    "redact_payload",
 ]

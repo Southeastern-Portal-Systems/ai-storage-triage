@@ -2367,5 +2367,97 @@ class ServerTestCase(unittest.TestCase):
         self.assertEqual(extras, set())
 
 
+    def test_api_find_applies_configured_guardrail_policy(self) -> None:
+        now = datetime.now(timezone.utc)
+        stamp = now.strftime(self._FIND_UTC)
+        for path in (
+            r"E:\Archive\notes\ok.txt",
+            r"E:\Archive\CustomKeep\kept.txt",
+            r"E:\Archive\DeniedPrefix\denied.txt",
+            r"E:\Archive\notes\vault.custom-secret",
+        ):
+            insert_file_row(
+                self.connection,
+                path,
+                run_id=self.run_id,
+                size_bytes=10,
+                mtime_utc=stamp,
+            )
+        self.connection.commit()
+        policy = guardrails.GuardrailPolicy(
+            extra_deny=(r"E:\Archive\DeniedPrefix",),
+            extra_components=("CustomKeep",),
+            extra_secret_patterns=("*.custom-secret",),
+        )
+        self.start_server(policy=policy)
+
+        status, _headers, payload = self.json_call(
+            "GET", "/api/find?page_size=200"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            [item["name"] for item in payload["items"]], ["ok.txt"]
+        )
+        self.assertEqual(payload["total"], 1)
+        self.assertEqual(payload["freshness"]["state"], "current")
+
+    def test_api_find_redacts_output_and_error_payloads(self) -> None:
+        now = datetime.now(timezone.utc)
+        stamp = now.strftime(self._FIND_UTC)
+        file_id = insert_file_row(
+            self.connection,
+            r"E:\Archive\notes\api_key=placeholder-not-a-secret.txt",
+            run_id=self.run_id,
+            size_bytes=10,
+            mtime_utc=stamp,
+            partial_hash="a" * 64,
+            full_hash=None,
+        )
+        self.add_decision(
+            file_id,
+            verdict="keep",
+            confidence=1.0,
+            category="token=placeholder-not-a-secret",
+            status="pending",
+        )
+        self.start_server()
+
+        status, _headers, payload = self.json_call(
+            "GET", "/api/find?q=api_key%3Dplaceholder-not-a-secret"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["query"]["q"], "api_key=[REDACTED]")
+        self.assertEqual(payload["total"], 1)
+        item = payload["items"][0]
+        self.assertEqual(item["name"], "api_key=[REDACTED]")
+        self.assertEqual(item["path"], r"E:\Archive\notes\api_key=[REDACTED]")
+        self.assertEqual(item["decision"]["category"], "token=[REDACTED]")
+        self.assertIsNone(item["hashes"]["full"])
+        self.assertEqual(item["hashes"]["partial"], "a" * 64)
+        self.assertEqual(payload["freshness"]["state"], "current")
+        self.assertNotIn(
+            "placeholder-not-a-secret", json.dumps(payload)
+        )
+
+        status, _headers, query_echo = self.json_call(
+            "GET", "/api/find?q=Bearer%20placeholder-token-1234"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(query_echo["query"]["q"], "Bearer [REDACTED]")
+        self.assertNotIn(
+            "placeholder-token-1234", json.dumps(query_echo)
+        )
+
+        status, _headers, error_payload = self.json_call(
+            "GET", "/api/find?Bearer%20placeholder-token-1234=1"
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(error_payload["error"], "invalid_query")
+        self.assertEqual(error_payload["param"], "Bearer [REDACTED]")
+        self.assertNotIn(
+            "placeholder-token-1234", json.dumps(error_payload)
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

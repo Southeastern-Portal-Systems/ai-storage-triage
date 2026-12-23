@@ -450,5 +450,100 @@ class CliErrorAndReadOnlyTests(CliFindTestCase):
         self.assertEqual(extras, set())
 
 
+class CliPolicyAndRedactionTests(CliFindTestCase):
+    def write_custom_config(self) -> Path:
+        config = json.loads(cli.DEFAULT_CONFIG.read_text(encoding="utf-8"))
+        config["scan"]["extra_deny"] = [r"E:\Archive\CustomKeep"]
+        config["deny_list"]["secret_files"] = [
+            *config["deny_list"]["secret_files"],
+            "*.custom-secret",
+        ]
+        path = Path(self._tmp.name) / "custom-triage.config.json"
+        path.write_text(json.dumps(config), encoding="utf-8")
+        return path
+
+    def test_configured_policy_excludes_matching_rows(self) -> None:
+        self.seed_current()
+        self.add_file(r"E:\Archive\CustomKeep\kept.txt")
+        self.add_file(r"E:\Archive\notes\vault.custom-secret")
+        self.add_file(r"E:\Archive\notes\kept-visible.txt")
+
+        baseline = self.run_find_ok("--page-size", "200")
+        baseline_names = [item["name"] for item in baseline["items"]]
+        self.assertIn("kept.txt", baseline_names)
+        self.assertIn("vault.custom-secret", baseline_names)
+        self.assertIn("kept-visible.txt", baseline_names)
+
+        config_path = self.write_custom_config()
+        code, stdout, stderr = self.run_cli(
+            [
+                "find",
+                "--config",
+                str(config_path),
+                "--db",
+                str(self.db_path),
+                "--page-size",
+                "200",
+            ]
+        )
+        self.assertEqual(code, 0, stderr)
+        filtered = json.loads(stdout)
+        filtered_names = [item["name"] for item in filtered["items"]]
+        self.assertNotIn("kept.txt", filtered_names)
+        self.assertNotIn("vault.custom-secret", filtered_names)
+        self.assertIn("kept-visible.txt", filtered_names)
+        self.assertIn("report.pdf", filtered_names)
+
+    def test_find_output_and_error_redaction(self) -> None:
+        self.seed_current()
+        file_id = self.add_file(
+            r"E:\Archive\notes\api_key=placeholder-not-a-secret.txt"
+        )
+        self.add_decision(
+            file_id,
+            verdict="keep",
+            confidence=1.0,
+            category="token=placeholder-not-a-secret",
+            status="pending",
+        )
+
+        code, stdout, stderr = self.run_find(
+            "--q", "api_key=placeholder-not-a-secret"
+        )
+        self.assertEqual(code, 0, stderr)
+        self.assertNotIn("placeholder-not-a-secret", stdout)
+        payload = json.loads(stdout)
+        self.assertEqual(payload["query"]["q"], "api_key=[REDACTED]")
+        self.assertEqual(len(payload["items"]), 1)
+        item = payload["items"][0]
+        self.assertEqual(item["name"], "api_key=[REDACTED]")
+        self.assertEqual(item["path"], r"E:\Archive\notes\api_key=[REDACTED]")
+        self.assertEqual(item["decision"]["category"], "token=[REDACTED]")
+        self.assertIsNone(item["hashes"]["full"])
+        self.assertEqual(payload["freshness"]["state"], "current")
+
+        code, stdout, stderr = self.run_find(
+            "--q", "Bearer placeholder-token-1234"
+        )
+        self.assertEqual(code, 0, stderr)
+        self.assertNotIn("placeholder-token-1234", stdout)
+        self.assertEqual(
+            json.loads(stdout)["query"]["q"], "Bearer [REDACTED]"
+        )
+
+        missing_db = (
+            Path(self._tmp.name)
+            / "api_key=placeholder-not-a-secret"
+            / "missing.sqlite3"
+        )
+        code, stdout, stderr = self.run_find(db_path=missing_db)
+        self.assertEqual(code, 1)
+        self.assertEqual(stdout, "")
+        self.assertIn("[REDACTED]", stderr)
+        self.assertNotIn("placeholder-not-a-secret", stderr)
+        self.assertFalse(missing_db.exists())
+        self.assertFalse(missing_db.parent.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

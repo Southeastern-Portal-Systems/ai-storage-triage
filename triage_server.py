@@ -131,9 +131,9 @@ class ApiError(Exception):
     ) -> None:
         super().__init__(error)
         self.status = int(status)
-        self.error = str(error)
+        self.error = guardrails.redact_text(str(error))
         self.detail = guardrails.redact_text(detail) if detail else None
-        self.extra = dict(extra or {})
+        self.extra = lookup.redact_payload(dict(extra or {}))
 
     def as_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {"error": self.error}
@@ -1410,6 +1410,7 @@ class TriageRequestHandler(BaseHTTPRequestHandler):
                     connection,
                     find_params,
                     stale_after_days=stale_after_days,
+                    policy=self.server.policy,
                 )
             except lookup.InvalidQueryError as error:
                 raise ApiError(
@@ -1520,7 +1521,10 @@ class TriageRequestHandler(BaseHTTPRequestHandler):
 
     def _send_json(self, status: int, payload: Mapping[str, Any]) -> None:
         body = json.dumps(
-            payload, ensure_ascii=False, allow_nan=False, sort_keys=True
+            lookup.redact_payload(payload),
+            ensure_ascii=False,
+            allow_nan=False,
+            sort_keys=True,
         ).encode("utf-8")
         self.send_response(int(status))
         self._security_headers()

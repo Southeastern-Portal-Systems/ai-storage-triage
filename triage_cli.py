@@ -120,7 +120,11 @@ def _move_flags(parser: argparse.ArgumentParser) -> None:
 
 
 def _print(payload: Any) -> None:
-    print(json.dumps(payload, indent=2, ensure_ascii=True))
+    print(
+        json.dumps(
+            lookup.redact_payload(payload), indent=2, ensure_ascii=True
+        )
+    )
 
 
 class _ScanProgressPrinter:
@@ -752,12 +756,14 @@ def _run_find(args: argparse.Namespace, config: dict[str, Any]) -> int:
         if args.stale_after_days is None
         else args.stale_after_days
     )
+    policy = guardrails.policy_from_config(config)
     connection = schema.connect_readonly_database(_resolve_db(args, config))
     try:
         payload = lookup.find_files(
             connection,
             params,
             stale_after_days=stale_after_days,
+            policy=policy,
         )
     finally:
         connection.close()

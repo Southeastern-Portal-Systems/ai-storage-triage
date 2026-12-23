@@ -7,6 +7,7 @@ scanned and no user file is opened.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import sqlite3
 import tempfile
@@ -15,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+import triage_guardrails as guardrails
 import triage_lookup as lookup
 import triage_schema as schema
 
@@ -688,6 +690,155 @@ class SafetyFilteringTests(LookupTestCase):
                 ),
             )
         self.connection.rollback()
+
+
+class ConfiguredPolicyAndRedactionTests(LookupTestCase):
+    def test_configured_policy_excludes_matching_historical_rows(self) -> None:
+        self.add_file(r"E:\Archive\CustomKeep\kept.txt")
+        self.add_file(r"E:\Archive\DeniedPrefix\denied.txt")
+        self.add_file(r"E:\Archive\notes\ok.txt")
+        self.add_file(r"E:\Archive\notes\vault.custom-secret")
+        policy = guardrails.GuardrailPolicy(
+            extra_deny=(r"E:\Archive\DeniedPrefix",),
+            extra_components=("CustomKeep",),
+            extra_secret_patterns=("*.custom-secret",),
+        )
+
+        default = lookup.find_files(
+            self.connection, {"page_size": 200}, now=NOW
+        )
+        self.assertEqual(
+            sorted(item["name"] for item in default["items"]),
+            ["denied.txt", "kept.txt", "ok.txt", "vault.custom-secret"],
+        )
+        self.assertEqual(default["total"], 4)
+
+        empty_policy = lookup.find_files(
+            self.connection,
+            {"page_size": 200},
+            now=NOW,
+            policy=guardrails.GuardrailPolicy(),
+        )
+        self.assertEqual(
+            sorted(item["name"] for item in empty_policy["items"]),
+            ["denied.txt", "kept.txt", "ok.txt", "vault.custom-secret"],
+        )
+
+        filtered = lookup.find_files(
+            self.connection,
+            {"page_size": 200},
+            now=NOW,
+            policy=policy,
+        )
+        self.assertEqual(
+            [item["name"] for item in filtered["items"]], ["ok.txt"]
+        )
+        self.assertEqual(filtered["total"], 1)
+        self.assertEqual(filtered["total_pages"], 1)
+
+    def test_output_and_error_redaction_preserves_contracts(self) -> None:
+        file_id = self.add_file(
+            r"E:\Archive\notes\api_key=placeholder-not-a-secret.txt",
+            partial="p" * 64,
+            full=None,
+        )
+        self.add_decision(
+            file_id,
+            verdict="keep",
+            confidence=1.0,
+            category="token=placeholder-not-a-secret",
+            status="pending",
+        )
+
+        result = lookup.find_files(
+            self.connection,
+            {"q": "api_key=placeholder-not-a-secret"},
+            now=NOW,
+        )
+        self.assertEqual(result["query"]["q"], "api_key=[REDACTED]")
+        self.assertEqual(result["total"], 1)
+        item = result["items"][0]
+        self.assertEqual(item["name"], "api_key=[REDACTED]")
+        self.assertEqual(item["path"], r"E:\Archive\notes\api_key=[REDACTED]")
+        self.assertEqual(item["decision"]["category"], "token=[REDACTED]")
+        self.assertIsNone(item["hashes"]["full"])
+        self.assertEqual(item["hashes"]["partial"], "p" * 64)
+        self.assertEqual(result["freshness"]["state"], "current")
+        self.assertEqual(
+            set(result["freshness"]),
+            {
+                "state",
+                "is_current",
+                "is_stale",
+                "stale_after_days",
+                "latest_completed_scan",
+                "latest_completed_scan_at",
+                "active_file_count",
+                "active_bytes",
+            },
+        )
+        self.assertNotIn("placeholder-not-a-secret", json.dumps(result))
+
+        query_echo = lookup.find_files(
+            self.connection,
+            {"q": "Bearer placeholder-token-1234"},
+            now=NOW,
+        )
+        self.assertEqual(query_echo["query"]["q"], "Bearer [REDACTED]")
+        self.assertNotIn("placeholder-token-1234", json.dumps(query_echo))
+        self.assertEqual(query_echo["freshness"]["state"], "current")
+
+        with self.assertRaises(lookup.InvalidQueryError) as raised:
+            lookup.find_files(
+                self.connection,
+                {"Bearer placeholder-token-1234": "1"},
+                now=NOW,
+            )
+        self.assertEqual(raised.exception.param, "Bearer [REDACTED]")
+        self.assertNotIn("placeholder-token-1234", str(raised.exception))
+        with self.assertRaises(lookup.InvalidQueryError) as valid:
+            lookup.find_files(self.connection, {"bogus": "1"}, now=NOW)
+        self.assertEqual(valid.exception.param, "bogus")
+        self.assertEqual(
+            valid.exception.message, "unknown query parameter(s): bogus"
+        )
+
+    def test_readonly_connection_with_policy_and_redaction_stays_zero_write(
+        self,
+    ) -> None:
+        self.add_file(r"E:\Archive\CustomKeep\kept.txt")
+        self.add_file(r"E:\Archive\notes\ok.txt", partial="p" * 64)
+        self.add_file(r"E:\Archive\notes\api_key=placeholder-not-a-secret.txt")
+        self.connection.commit()
+        self.connection.close()
+        before_bytes = self.db_path.read_bytes()
+
+        policy = guardrails.GuardrailPolicy(extra_components=("CustomKeep",))
+        readonly = schema.connect_readonly_database(self.db_path)
+        try:
+            before_changes = readonly.total_changes
+            result = lookup.find_files(
+                readonly,
+                {"q": "api_key=placeholder-not-a-secret"},
+                now=NOW,
+                policy=policy,
+            )
+            self.assertEqual(
+                [item["name"] for item in result["items"]],
+                ["api_key=[REDACTED]"],
+            )
+            all_rows = lookup.find_files(
+                readonly, {"page_size": 200}, now=NOW, policy=policy
+            )
+            self.assertEqual(
+                sorted(item["name"] for item in all_rows["items"]),
+                ["api_key=[REDACTED]", "ok.txt"],
+            )
+            self.assertEqual(readonly.total_changes, before_changes)
+        finally:
+            readonly.close()
+
+        self.assertEqual(self.db_path.read_bytes(), before_bytes)
 
 
 class FreshnessTests(LookupTestCase):
