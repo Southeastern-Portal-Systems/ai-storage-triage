@@ -53,7 +53,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, unquote, unquote_plus, urlsplit
 
 import triage_executor as executor
 import triage_guardrails as guardrails
@@ -1412,7 +1412,7 @@ class TriageRequestHandler(BaseHTTPRequestHandler):
             stale_text = _first(query, "stale_after_days")
             stale_after_days: Any = (
                 lookup.DEFAULT_STALE_AFTER_DAYS
-                if stale_text in (None, "")
+                if stale_text is None or not stale_text.strip()
                 else stale_text
             )
             try:
@@ -1570,7 +1570,7 @@ class TriageRequestHandler(BaseHTTPRequestHandler):
             return
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-        decoded = unquote(format % args)
+        decoded = unquote_plus(format % args)
         safe = lookup.redact_text(decoded)
         logger.info("%s", safe)
 

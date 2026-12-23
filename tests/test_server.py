@@ -2516,7 +2516,7 @@ class ServerTestCase(unittest.TestCase):
     def test_custom_safe_batch_ids_are_preserved_for_listing_and_detail(
         self,
     ) -> None:
-        batch_id = "report.sk-1234567890"
+        batch_id = "batch-custom-2026"
         self.add_quarantine_action(
             file_id=None,
             original_path=str(self.drive / "Loose" / "note.txt"),
@@ -2539,6 +2539,40 @@ class ServerTestCase(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(detail["batch_id"], batch_id)
 
+    def test_credential_shaped_batch_ids_are_redacted_for_listing_and_detail(
+        self,
+    ) -> None:
+        batch_id = "report.sk-1234567890"
+        self.add_quarantine_action(
+            file_id=None,
+            original_path=str(self.drive / "Loose" / "note.txt"),
+            quarantine_path=str(
+                self.drive / executor.QUARANTINE_FOLDER_NAME / batch_id / "Loose" / "note.txt"
+            ),
+            batch_id=batch_id,
+        )
+        self.start_server()
+
+        status, _headers, listed = self.json_call(
+            "GET", "/api/quarantine/batches"
+        )
+        self.assertEqual(status, 200)
+        self.assertIn(
+            "report.[REDACTED]",
+            [item["batch_id"] for item in listed["batches"]],
+        )
+        self.assertNotIn("sk-1234567890", json.dumps(listed))
+
+        status, _headers, detail = self.json_call(
+            "GET", f"/api/quarantine/batches/{batch_id}"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(detail["batch_id"], "report.[REDACTED]")
+        self.assertEqual(
+            detail["actions"][0]["batch_id"], "report.[REDACTED]"
+        )
+        self.assertNotIn("sk-1234567890", json.dumps(detail))
+
     def test_api_find_validation_rejects_oversized_and_blank_edges(self) -> None:
         self.add_file("x.txt", content=b"x")
         self.start_server()
@@ -2559,26 +2593,42 @@ class ServerTestCase(unittest.TestCase):
                 self.assertEqual(payload["error"], "invalid_query")
                 self.assertEqual(payload["param"], expected_param)
 
-        status, _headers, blank = self.json_call(
-            "GET", "/api/find?stale_after_days="
-        )
-        self.assertEqual(status, 200)
-        self.assertEqual(
-            blank["freshness"]["stale_after_days"],
-            server.lookup.DEFAULT_STALE_AFTER_DAYS,
-        )
+        for blank in ("", "%20%20%20", "+"):
+            with self.subTest(stale_after_days=blank):
+                status, _headers, blank_payload = self.json_call(
+                    "GET", f"/api/find?stale_after_days={blank}"
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(
+                    blank_payload["freshness"]["stale_after_days"],
+                    server.lookup.DEFAULT_STALE_AFTER_DAYS,
+                )
 
     def test_access_log_redacts_url_encoded_credentials(self) -> None:
         self.start_server()
         secret = "placeholder-not-a-secret"
-        with self.assertLogs("triage_server", level="INFO") as captured:
-            status, _headers, _payload = self.json_call(
-                "GET", f"/api/find?q=api_key%3D{secret}"
-            )
-        self.assertEqual(status, 200)
-        logged = "\n".join(captured.output)
-        self.assertNotIn(secret, logged)
-        self.assertIn("[REDACTED]", logged)
+        queries = (
+            f"q=api_key%3D{secret}",
+            f"q=Bearer+{secret}",
+            f"q=Bearer%2B{secret}",
+            f"q=Bearer%00{secret}",
+            f"q=Bearer%0d%0a{secret}",
+        )
+        for query in queries:
+            with self.subTest(query=query):
+                with self.assertLogs("triage_server", level="INFO") as captured:
+                    status, _headers, payload = self.json_call(
+                        "GET", f"/api/find?{query}"
+                    )
+                self.assertEqual(status, 200)
+                self.assertNotIn(secret, json.dumps(payload))
+                logged = "\n".join(captured.output)
+                self.assertNotIn(secret, logged)
+                self.assertIn("[REDACTED]", logged)
+                self.assertNotIn("\x00", logged)
+                self.assertNotIn("\r", logged)
+                single_line = captured.output[0].rstrip("\n").splitlines()
+                self.assertEqual(len(single_line), 1)
 
     def test_head_and_options_require_loopback_host(self) -> None:
         self.start_server()

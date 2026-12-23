@@ -531,6 +531,15 @@ class CliPolicyAndRedactionTests(CliFindTestCase):
             json.loads(stdout)["query"]["q"], "Bearer [REDACTED]"
         )
 
+        code, stdout, stderr = self.run_find(
+            "--q", "Bearer+placeholder-token-1234"
+        )
+        self.assertEqual(code, 0, stderr)
+        self.assertNotIn("placeholder-token-1234", stdout)
+        self.assertEqual(
+            json.loads(stdout)["query"]["q"], "Bearer+[REDACTED]"
+        )
+
         missing_db = (
             Path(self._tmp.name)
             / "api_key=placeholder-not-a-secret"
@@ -579,11 +588,13 @@ class CliPolicyAndRedactionTests(CliFindTestCase):
                 self.assertIn(f"error: {expected_param}:", stderr)
                 self.assertNotIn("Traceback", stderr)
 
-        payload = self.run_find_ok("--stale-after-days", "")
-        self.assertEqual(
-            payload["freshness"]["stale_after_days"],
-            cli.lookup.DEFAULT_STALE_AFTER_DAYS,
-        )
+        for blank in ("", "   ", "\t\n"):
+            with self.subTest(stale_after_days=blank):
+                payload = self.run_find_ok("--stale-after-days", blank)
+                self.assertEqual(
+                    payload["freshness"]["stale_after_days"],
+                    cli.lookup.DEFAULT_STALE_AFTER_DAYS,
+                )
 
 
 if __name__ == "__main__":

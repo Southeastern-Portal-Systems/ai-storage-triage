@@ -131,8 +131,9 @@ _EXTRA_UNQUOTED_VALUE_ASSIGNMENT = re.compile(
     r"""(?!\[REDACTED\])(?!["'])(?P<val>[^\s,;"'\[\]{}#&]{1,4096})"""
 )
 _EXTRA_ENCODED_BEARER = re.compile(
-    r"(?i)\b(bearer(?:%20|\s)+)([A-Za-z0-9._~+/=-]{8,})"
+    r"(?i)\b(bearer(?:%20|\s|\+)+)([A-Za-z0-9._~+/=-]{8,})"
 )
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _EXTRA_REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         _EXTRA_QUOTED_VALUE_ASSIGNMENT,
@@ -155,7 +156,8 @@ def redact_text(text: Any) -> str:
 
     if not isinstance(text, str):
         return ""
-    redacted = guardrails.redact_text(text)
+    sanitized = _CONTROL_CHAR_RE.sub(" ", text)
+    redacted = guardrails.redact_text(sanitized)
     for pattern, replacement in _EXTRA_REDACTION_PATTERNS:
         redacted = pattern.sub(replacement, redacted)
     return redacted
@@ -168,9 +170,9 @@ def _is_safe_batch_id(value: Any) -> bool:
         from triage_executor_paths import validate_batch_id
 
         validate_batch_id(value)
-        return True
     except Exception:
         return False
+    return redact_text(value) == value
 
 
 def _merge_redacted_values(existing: Any, incoming: Any) -> Any:

@@ -897,9 +897,13 @@ class B42HardeningAndRedactionTests(LookupTestCase):
             },
             "items": [
                 {
-                    "batch_id": "report.sk-1234567890",
+                    "batch_id": "report-custom-2026",
                     "path": r"E:\Archive\api_key=placeholder-one.txt",
-                }
+                },
+                {
+                    "batch_id": "report.sk-1234567890",
+                    "quarantine_batch_id": "batch-custom-2026",
+                },
             ],
         }
         redacted = lookup.redact_payload(payload)
@@ -912,11 +916,18 @@ class B42HardeningAndRedactionTests(LookupTestCase):
         self.assertNotIn("placeholder-one", serialized)
         self.assertNotIn("placeholder-two", serialized)
         self.assertEqual(
-            redacted["items"][0]["batch_id"], "report.sk-1234567890"
+            redacted["items"][0]["batch_id"], "report-custom-2026"
         )
         self.assertEqual(
             redacted["items"][0]["path"], r"E:\Archive\api_key=[REDACTED]"
         )
+        self.assertEqual(
+            redacted["items"][1]["batch_id"], "report.[REDACTED]"
+        )
+        self.assertEqual(
+            redacted["items"][1]["quarantine_batch_id"], "batch-custom-2026"
+        )
+        self.assertNotIn("sk-1234567890", json.dumps(redacted))
 
     def test_oversized_numeric_date_and_blank_thresholds_validate(
         self,
@@ -991,6 +1002,45 @@ class B42HardeningAndRedactionTests(LookupTestCase):
         self.assertEqual(fresh["active_bytes"], 1250)
         self.assertEqual(fresh["active_physical_file_count"], 3)
         self.assertEqual(fresh["active_physical_bytes"], 750)
+
+    def test_encoded_bearer_and_control_characters_are_sanitized(self) -> None:
+        secret = "placeholder-token-1234"
+        self.assertEqual(
+            lookup.redact_text(f"Bearer+{secret}"),
+            "Bearer+[REDACTED]",
+        )
+        self.assertEqual(
+            lookup.redact_text(f"Bearer\x00{secret}"),
+            "Bearer [REDACTED]",
+        )
+        sanitized = lookup.redact_text(
+            f"line1\r\napi_key=placeholder-not-a-secret\x7fline2"
+        )
+        self.assertEqual(
+            sanitized, "line1 api_key=[REDACTED] line2"
+        )
+        self.assertNotIn("\r", sanitized)
+        self.assertNotIn("\n", sanitized)
+        self.assertNotIn("\x7f", sanitized)
+        self.assertNotIn("placeholder-not-a-secret", sanitized)
+
+    def test_credential_shaped_batch_ids_are_redacted_in_payloads(
+        self,
+    ) -> None:
+        payload = {
+            "batch_id": "report.sk-1234567890",
+            "items": [
+                {"batch_id": "sk-1234567890"},
+                {"batch_id": "batch-2026.12.23"},
+            ],
+        }
+        redacted = lookup.redact_payload(payload)
+        self.assertEqual(redacted["batch_id"], "report.[REDACTED]")
+        self.assertEqual(redacted["items"][0]["batch_id"], "[REDACTED]")
+        self.assertEqual(
+            redacted["items"][1]["batch_id"], "batch-2026.12.23"
+        )
+        self.assertNotIn("sk-1234567890", json.dumps(redacted))
 
 
 class FreshnessTests(LookupTestCase):
