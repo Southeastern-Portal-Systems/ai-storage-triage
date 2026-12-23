@@ -101,6 +101,7 @@ All endpoints are relative to `http://127.0.0.1:<port>`.
 | `GET` | `/api/summary` | Active/scanned bytes, reclaimable bytes, quarantined bytes, verdict/category/status counts, latest scan | no |
 | `GET` | `/api/queue` | Paginated decisions joined with file metadata and duplicate-group copies | no |
 | `GET` | `/api/preview` | Read-only grouped cleanup preview (`dry_run` by definition) | no |
+| `GET` | `/api/find` | Read-only filtered/paginated inventory metadata lookup with freshness metadata (`triage_lookup.find_files`) | no |
 | `POST` | `/api/decisions/<id>/override` | Operator verdict (`keep`, `quarantine`, `review`), optional rule log | yes |
 | `POST` | `/api/decisions/bulk-override` | All-or-nothing pending-decision bulk override; never moves files | yes |
 | `GET` | `/api/quarantine/batches` | Batch live counts/bytes and status totals | no |
@@ -113,6 +114,26 @@ All endpoints are relative to `http://127.0.0.1:<port>`.
 `verdict`, `drive`, `category`, `min_confidence`, `max_confidence`, `source`,
 `status`, `q` (filename/path search), `page`, `page_size` (max 200), `sort`
 (`confidence|size|age|path|decision`), `order` (`asc|desc`).
+
+### Find query parameters
+
+`GET /api/find` is a read-only, loopback-only metadata lookup that uses the same
+contract as `py triage_cli.py find` (`triage_lookup.parse_find_query` /
+`triage_lookup.find_files`). It accepts `q`, `extension`, `min_size`, `max_size`,
+`min_age_days`, `max_age_days`, `stale_days`, `drive`, `status` (default `active`),
+`verdict`, `category`, `decision_status`, `min_confidence`, `max_confidence`,
+`duplicate_only`, `canonical_only`, `sort` (`path|name|size|mtime|confidence`),
+`order` (`asc|desc`), `page`, `page_size` (1-200, default 50), and
+`stale_after_days` (default 7.0). Unknown keys, malformed values, or
+out-of-range values return HTTP 400 with `error: "invalid_query"`, `detail`, and
+`param`. `blocked_by_guardrail` is a valid `decision_status` filter value, never
+a `status` value. The HTTP 200 response is the JSON envelope `query`, `freshness`
+(`state` is `no-scan|empty|stale|current`), `items`, `total`, `page`, `page_size`,
+`total_pages`. Each item contains metadata only (`file_id`, `path`, `name`,
+`extension`, `size_bytes`, `mtime_utc`, `drive`, `status`, `hashes`, duplicate
+flags, and optional decision); protected/denied/secret paths and `missing` rows
+are never returned, `NULL` hashes stay `null`, and no file is opened or written.
+POST to `/api/find` is not routed.
 
 ### Override body
 

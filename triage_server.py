@@ -14,6 +14,8 @@ Endpoints
 * ``GET  /api/queue`` — paginated, filtered ``triage_decisions`` joined with file
   metadata, plus duplicate-group copies for side-by-side comparison.
 * ``GET  /api/preview`` — read-only grouped cleanup preview (zero writes).
+* ``GET  /api/find`` — read-only metadata lookup backed by ``triage_lookup``
+  (zero writes, bounded page size, invalid parameters return HTTP 400).
 * ``POST /api/decisions/<id>/override`` — operator verdict override.  A request to
   quarantine a protected path is refused by the same guardrails the executor uses.
 * ``POST /api/decisions/bulk-override`` — all-or-nothing pending-decision override;
@@ -56,6 +58,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import triage_executor as executor
 import triage_guardrails as guardrails
 import triage_identity as content_identity
+import triage_lookup as lookup
 import triage_preview as preview
 import triage_schema as schema
 
@@ -1381,6 +1384,43 @@ class TriageRequestHandler(BaseHTTPRequestHandler):
             finally:
                 connection.close()
             self._send_json(200, payload_preview)
+            return
+        if path == "/api/find":
+            find_params = {
+                name: _first(query, name)
+                for name in query
+                if name != "stale_after_days"
+            }
+            stale_text = _first(query, "stale_after_days")
+            stale_after_days: Any = (
+                lookup.DEFAULT_STALE_AFTER_DAYS
+                if stale_text in (None, "")
+                else stale_text
+            )
+            try:
+                connection = schema.connect_readonly_database(self.server.db_path)
+            except FileNotFoundError as error:
+                raise ApiError(
+                    404,
+                    "database_not_found",
+                    "inventory database not found",
+                ) from error
+            try:
+                payload_find = lookup.find_files(
+                    connection,
+                    find_params,
+                    stale_after_days=stale_after_days,
+                )
+            except lookup.InvalidQueryError as error:
+                raise ApiError(
+                    400,
+                    "invalid_query",
+                    error.message,
+                    extra={"param": error.param},
+                ) from error
+            finally:
+                connection.close()
+            self._send_json(200, payload_find)
             return
         if path == "/api/quarantine/batches":
             with open_database(self.server.db_path) as connection:

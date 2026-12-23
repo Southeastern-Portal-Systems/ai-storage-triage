@@ -246,6 +246,11 @@ contain HTML/script characters without becoming markup. Rollback endpoints defau
 preview; a real restore needs `{"dry_run": false, "confirm": true}`. There is no purge
 endpoint in the UI.
 
+For local agents, loopback `GET /api/find` exposes the same read-only metadata
+lookup as `py triage_cli.py find` (filters, sort/order, bounded `page_size` up to
+200, freshness metadata, and HTTP 400 on invalid query parameters). It uses a
+read-only SQLite connection, never opens user file contents, and never writes.
+
 API reference and the operator-run live-drive onboarding checklist live in
 `docs/ACCEPTANCE.md`.
 

@@ -12,10 +12,11 @@ import hashlib
 import http.client
 import json
 import os
+import stat
 import tempfile
 import threading
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -1969,6 +1970,401 @@ class ServerTestCase(unittest.TestCase):
             "SELECT status FROM quarantine_actions WHERE batch_id = 'e2e-batch'"
         ).fetchone()
         self.assertEqual(action["status"], "restored")
+
+    # -- Slice B3: read-only GET /api/find -------------------------------- #
+
+    _FIND_UTC = "%Y-%m-%dT%H:%M:%S.%fZ"
+
+    def seed_find_rows(self) -> dict[str, int]:
+        now = datetime.now(timezone.utc)
+        old = (now - timedelta(days=10)).strftime(self._FIND_UTC)
+        recent = (now - timedelta(days=1)).strftime(self._FIND_UTC)
+        ids: dict[str, int] = {}
+
+        def add(
+            path: str,
+            *,
+            size_bytes: int = 100,
+            mtime_utc: str = recent,
+            status: str = "active",
+            partial: str | None = None,
+            full: str | None = None,
+        ) -> int:
+            return insert_file_row(
+                self.connection,
+                path,
+                run_id=self.run_id,
+                size_bytes=size_bytes,
+                mtime_utc=mtime_utc,
+                status=status,
+                partial_hash=partial,
+                full_hash=full,
+            )
+
+        ids["report"] = add(
+            r"E:\Archive\docs\report.pdf",
+            size_bytes=1000,
+            partial="a" * 64,
+            full=None,
+        )
+        ids["summary"] = add(
+            r"E:\Archive\docs\summary.txt",
+            size_bytes=500,
+            mtime_utc=old,
+        )
+        ids["photo"] = add(
+            r"D:\Archive\media\photo.JPG",
+            size_bytes=2000,
+        )
+        ids["underscore"] = add(r"E:\Archive\notes\a_b.txt", size_bytes=120)
+        ids["axb"] = add(r"E:\Archive\notes\axb.txt", size_bytes=120)
+        ids["percent"] = add(
+            r"E:\Archive\notes\100%done.txt", size_bytes=120
+        )
+        ids["percent_x"] = add(
+            r"E:\Archive\notes\100Xdone.txt", size_bytes=120
+        )
+        ids["quarantined"] = add(
+            r"E:\Archive\misc\old.log",
+            size_bytes=300,
+            status="quarantined",
+        )
+        ids["missing"] = add(
+            r"E:\Archive\gone.txt",
+            size_bytes=10,
+            status="missing",
+        )
+        ids["protected"] = add(
+            r"C:\Windows\System32\cmd.exe",
+            size_bytes=10,
+        )
+        ids["secret"] = add(r"E:\Archive\.env", size_bytes=10)
+        ids["blocked"] = add(r"E:\Archive\blocked.txt", size_bytes=50)
+        self.add_decision(
+            ids["blocked"],
+            verdict="review",
+            confidence=0.4,
+            category=None,
+            status="blocked_by_guardrail",
+        )
+        return ids
+
+    def test_api_find_filters_pagination_and_row_exclusions(self) -> None:
+        self.seed_find_rows()
+        self.start_server()
+
+        status, _headers, payload = self.json_call("GET", "/api/find")
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            set(payload),
+            {
+                "query",
+                "freshness",
+                "items",
+                "total",
+                "page",
+                "page_size",
+                "total_pages",
+            },
+        )
+        self.assertEqual(payload["freshness"]["state"], "current")
+        self.assertTrue(payload["freshness"]["is_current"])
+        self.assertFalse(payload["freshness"]["is_stale"])
+        self.assertEqual(payload["query"]["status"], "active")
+        self.assertEqual(payload["query"]["sort"], "path")
+        self.assertEqual(payload["query"]["order"], "asc")
+        self.assertEqual(payload["page"], 1)
+        self.assertEqual(payload["page_size"], 50)
+        names = [item["name"] for item in payload["items"]]
+        self.assertEqual(payload["total"], 8)
+        self.assertEqual(payload["total_pages"], 1)
+        self.assertEqual(
+            names,
+            [
+                "photo.JPG",
+                "blocked.txt",
+                "report.pdf",
+                "summary.txt",
+                "100%done.txt",
+                "100Xdone.txt",
+                "a_b.txt",
+                "axb.txt",
+            ],
+        )
+        self.assertNotIn("cmd.exe", names)
+        self.assertNotIn(".env", names)
+        self.assertNotIn("gone.txt", names)
+        self.assertNotIn("old.log", names)
+
+        report = next(
+            item for item in payload["items"] if item["name"] == "report.pdf"
+        )
+        self.assertEqual(report["path"], r"E:\Archive\docs\report.pdf")
+        self.assertEqual(report["size_bytes"], 1000)
+        self.assertEqual(report["hashes"]["partial"], "a" * 64)
+        self.assertIsNone(report["hashes"]["full"])
+        self.assertNotIn("snippet", report)
+        blocked = next(
+            item for item in payload["items"] if item["name"] == "blocked.txt"
+        )
+        self.assertEqual(blocked["status"], "active")
+        self.assertEqual(
+            blocked["decision"]["status"], "blocked_by_guardrail"
+        )
+
+        status, _headers, blocked_only = self.json_call(
+            "GET", "/api/find?decision_status=blocked_by_guardrail"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            [item["name"] for item in blocked_only["items"]],
+            ["blocked.txt"],
+        )
+        status, _headers, missing = self.json_call(
+            "GET", "/api/find?status=missing"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(missing["items"], [])
+        self.assertEqual(missing["total"], 0)
+        status, _headers, quarantined = self.json_call(
+            "GET", "/api/find?status=quarantined"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            [item["name"] for item in quarantined["items"]],
+            ["old.log"],
+        )
+
+        status, _headers, search = self.json_call(
+            "GET", "/api/find?q=report"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            [item["name"] for item in search["items"]], ["report.pdf"]
+        )
+        status, _headers, underscore = self.json_call(
+            "GET", "/api/find?q=a_b"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            [item["name"] for item in underscore["items"]], ["a_b.txt"]
+        )
+        status, _headers, percent = self.json_call(
+            "GET", "/api/find?q=100%25"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            [item["name"] for item in percent["items"]], ["100%done.txt"]
+        )
+        status, _headers, extension = self.json_call(
+            "GET", "/api/find?extension=PDF"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            [item["name"] for item in extension["items"]], ["report.pdf"]
+        )
+        self.assertEqual(extension["query"]["extension"], ".pdf")
+        status, _headers, sized = self.json_call(
+            "GET", "/api/find?min_size=1000&max_size=2000&sort=size&order=desc"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            [item["name"] for item in sized["items"]],
+            ["photo.JPG", "report.pdf"],
+        )
+        status, _headers, aged = self.json_call(
+            "GET", "/api/find?min_age_days=5"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            [item["name"] for item in aged["items"]], ["summary.txt"]
+        )
+        status, _headers, page_two = self.json_call(
+            "GET", "/api/find?sort=name&order=asc&page=2&page_size=2"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(page_two["total"], 8)
+        self.assertEqual(page_two["page"], 2)
+        self.assertEqual(page_two["page_size"], 2)
+        self.assertEqual(page_two["total_pages"], 4)
+        self.assertEqual(
+            [item["name"] for item in page_two["items"]],
+            ["a_b.txt", "axb.txt"],
+        )
+        status, _headers, stale = self.json_call(
+            "GET", "/api/find?stale_after_days=0"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(stale["freshness"]["state"], "stale")
+        self.assertTrue(stale["freshness"]["is_stale"])
+        self.assertEqual(stale["freshness"]["stale_after_days"], 0.0)
+
+    def test_api_find_invalid_parameters_return_400_with_param(self) -> None:
+        self.seed_find_rows()
+        self.start_server()
+        cases = [
+            ("bogus=1", "bogus"),
+            ("page=0", "page"),
+            ("page=abc", "page"),
+            ("page_size=0", "page_size"),
+            ("page_size=201", "page_size"),
+            ("min_confidence=2", "min_confidence"),
+            ("max_confidence=nan", "max_confidence"),
+            ("min_size=100&max_size=50", "min_size"),
+            ("sort=bogus", "sort"),
+            ("order=up", "order"),
+            (
+                "status=blocked_by_guardrail",
+                "status",
+            ),
+            ("decision_status=bogus", "decision_status"),
+            ("extension=bad%20ext", "extension"),
+            ("drive=%3F%3F", "drive"),
+            ("stale_after_days=-1", "stale_after_days"),
+            ("stale_after_days=nope", "stale_after_days"),
+        ]
+        for query, expected_param in cases:
+            with self.subTest(query=query):
+                status, _headers, payload = self.json_call(
+                    "GET", f"/api/find?{query}"
+                )
+                self.assertEqual(status, 400)
+                self.assertEqual(payload["error"], "invalid_query")
+                self.assertEqual(payload["param"], expected_param)
+                self.assertTrue(payload["detail"])
+        status, _headers, payload = self.json_call(
+            "GET", "/api/find?status=blocked_by_guardrail"
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("decision_status", payload["detail"])
+
+    def test_api_find_requires_loopback_host_and_is_get_only(self) -> None:
+        self.start_server()
+        assert self.server is not None
+        self.assertEqual(self.server.server_address[0], "127.0.0.1")
+        connection = http.client.HTTPConnection(
+            "127.0.0.1", self.server.server_address[1], timeout=10
+        )
+        try:
+            connection.putrequest("GET", "/api/find", skip_host=True)
+            connection.putheader("Host", "evil.example")
+            connection.endheaders()
+            response = connection.getresponse()
+            body = json.loads(response.read().decode("utf-8"))
+            self.assertEqual(response.status, 403)
+            self.assertEqual(body["error"], "forbidden_host")
+        finally:
+            connection.close()
+
+        before = self.connection.execute(
+            "SELECT COUNT(*) AS count FROM files"
+        ).fetchone()["count"]
+        status, _headers, payload = self.json_call("POST", "/api/find", {})
+        self.assertEqual(status, 404)
+        self.assertEqual(payload["error"], "not_found")
+        after = self.connection.execute(
+            "SELECT COUNT(*) AS count FROM files"
+        ).fetchone()["count"]
+        self.assertEqual(after, before)
+
+    def test_api_find_missing_database_returns_clean_error_without_creation(
+        self,
+    ) -> None:
+        self.start_server()
+        assert self.server is not None
+        missing = self.root / "missing-dir" / "absent.sqlite3"
+        self.server.db_path = missing
+
+        status, _headers, payload = self.json_call("GET", "/api/find")
+        self.assertEqual(status, 404)
+        self.assertEqual(payload["error"], "database_not_found")
+        self.assertFalse(missing.exists())
+        self.assertFalse(missing.parent.exists())
+
+    def test_api_find_empty_and_no_scan_freshness_states(self) -> None:
+        no_scan_db = self.root / "no-scan.sqlite3"
+        schema.connect_database(no_scan_db).close()
+        empty_db = self.root / "empty.sqlite3"
+        empty_connection = schema.connect_database(empty_db)
+        try:
+            insert_scan_run(empty_connection)
+        finally:
+            empty_connection.close()
+
+        self.db_path = no_scan_db
+        self.start_server()
+        status, _headers, no_scan = self.json_call("GET", "/api/find")
+        self.assertEqual(status, 200)
+        self.assertEqual(no_scan["items"], [])
+        self.assertEqual(no_scan["total"], 0)
+        self.assertEqual(no_scan["total_pages"], 0)
+        self.assertEqual(no_scan["freshness"]["state"], "no-scan")
+        self.assertIsNone(no_scan["freshness"]["latest_completed_scan"])
+        self._stop_server()
+
+        self.db_path = empty_db
+        self.start_server()
+        status, _headers, empty = self.json_call("GET", "/api/find")
+        self.assertEqual(status, 200)
+        self.assertEqual(empty["items"], [])
+        self.assertEqual(empty["total"], 0)
+        self.assertEqual(empty["freshness"]["state"], "empty")
+        self.assertIsNotNone(empty["freshness"]["latest_completed_scan"])
+        self.assertEqual(empty["freshness"]["active_file_count"], 0)
+        self.assertEqual(empty["freshness"]["active_bytes"], 0)
+
+    def test_api_find_is_read_only_and_returns_metadata_only(self) -> None:
+        now = datetime.now(timezone.utc)
+        insert_file_row(
+            self.connection,
+            r"E:\Archive\docs\report.pdf",
+            run_id=self.run_id,
+            size_bytes=1000,
+            mtime_utc=(now - timedelta(days=1)).strftime(self._FIND_UTC),
+            partial_hash="a" * 64,
+            full_hash=None,
+        )
+        self.connection.commit()
+        self.connection.close()
+        self.start_server()
+
+        before_bytes = self.db_path.read_bytes()
+        before_hash = hashlib.sha256(before_bytes).hexdigest()
+        before_size = self.db_path.stat().st_size
+        original_mode = self.db_path.stat().st_mode
+        try:
+            os.chmod(self.db_path, stat.S_IREAD)
+            status, _headers, payload = self.json_call(
+                "GET", "/api/find?q=report"
+            )
+        finally:
+            os.chmod(self.db_path, original_mode)
+
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            [item["name"] for item in payload["items"]], ["report.pdf"]
+        )
+        item = payload["items"][0]
+        self.assertEqual(item["path"], r"E:\Archive\docs\report.pdf")
+        self.assertIsNone(item["hashes"]["full"])
+        self.assertNotIn("snippet", item)
+        self.assertEqual(payload["freshness"]["state"], "current")
+
+        after_bytes = self.db_path.read_bytes()
+        self.assertEqual(hashlib.sha256(after_bytes).hexdigest(), before_hash)
+        self.assertEqual(after_bytes, before_bytes)
+        self.assertEqual(self.db_path.stat().st_size, before_size)
+        allowed = {
+            self.db_path.name,
+            f"{self.db_path.name}-wal",
+            f"{self.db_path.name}-shm",
+        }
+        extras = {
+            path.name
+            for path in self.db_path.parent.iterdir()
+            if path.is_file()
+        } - allowed
+        self.assertEqual(extras, set())
 
 
 if __name__ == "__main__":
