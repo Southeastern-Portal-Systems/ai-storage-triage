@@ -12,6 +12,7 @@ Commands:
 * ``verify-quarantine-roots`` — verify or upgrade legacy quarantine root provenance.
 * ``reconcile`` — classify interrupted quarantine journal intents.
 * ``batches`` — read-only quarantine batch summary.
+* ``find`` — read-only metadata search over the inventory (zero writes).
 
 Secrets are never read from files.  Run the LLM commands under
 ``infisical run --path=/ai-storage-triage -- py triage_cli.py triage`` (or inject
@@ -33,6 +34,7 @@ from typing import Any
 import triage_dedupe as dedupe
 import triage_executor as executor
 import triage_guardrails as guardrails
+import triage_lookup as lookup
 import triage_preview as preview
 import triage_rules as rules
 import triage_scanner as scanner
@@ -40,6 +42,29 @@ import triage_schema as schema
 
 REPO_ROOT = Path(__file__).resolve().parent
 DEFAULT_CONFIG = REPO_ROOT / "config" / "triage.config.json"
+
+_FIND_QUERY_PARAMS: tuple[str, ...] = (
+    "q",
+    "extension",
+    "min_size",
+    "max_size",
+    "min_age_days",
+    "max_age_days",
+    "stale_days",
+    "drive",
+    "status",
+    "verdict",
+    "category",
+    "decision_status",
+    "min_confidence",
+    "max_confidence",
+    "duplicate_only",
+    "canonical_only",
+    "sort",
+    "order",
+    "page",
+    "page_size",
+)
 
 
 def _common_parser() -> argparse.ArgumentParser:
@@ -311,6 +336,99 @@ def build_parser() -> argparse.ArgumentParser:
 
     subparsers.add_parser(
         "batches", parents=[common], help="list quarantine batches (read-only)"
+    )
+
+    find = subparsers.add_parser(
+        "find",
+        parents=[common],
+        help="read-only metadata search over the inventory (zero writes)",
+    )
+    find.add_argument("--q", default=None, help="filename/path substring")
+    find.add_argument(
+        "--extension",
+        default=None,
+        help="file extension such as pdf or .pdf",
+    )
+    find.add_argument("--min-size", default=None, help="minimum size in bytes")
+    find.add_argument("--max-size", default=None, help="maximum size in bytes")
+    find.add_argument("--min-age-days", default=None, help="minimum age in days")
+    find.add_argument("--max-age-days", default=None, help="maximum age in days")
+    find.add_argument(
+        "--stale-days",
+        default=None,
+        help="additional minimum age in days",
+    )
+    find.add_argument(
+        "--drive",
+        default=None,
+        help="drive letter or volume label",
+    )
+    find.add_argument(
+        "--status",
+        default=None,
+        help="active|quarantined|restored|missing (default: active)",
+    )
+    find.add_argument(
+        "--verdict",
+        default=None,
+        help="keep|quarantine|review|unassigned",
+    )
+    find.add_argument(
+        "--category",
+        default=None,
+        help="decision category or 'uncategorized'",
+    )
+    find.add_argument(
+        "--decision-status",
+        default=None,
+        help="pending|applied|blocked_by_guardrail|dismissed",
+    )
+    find.add_argument(
+        "--min-confidence",
+        default=None,
+        help="minimum decision confidence (0.0-1.0)",
+    )
+    find.add_argument(
+        "--max-confidence",
+        default=None,
+        help="maximum decision confidence (0.0-1.0)",
+    )
+    find.add_argument(
+        "--duplicate-only",
+        action="store_true",
+        default=None,
+        help="only files in a duplicate group",
+    )
+    find.add_argument(
+        "--canonical-only",
+        action="store_true",
+        default=None,
+        help="only canonical keep files in a duplicate group",
+    )
+    find.add_argument(
+        "--sort",
+        default=None,
+        help="path|name|size|mtime|confidence (default: path)",
+    )
+    find.add_argument(
+        "--order",
+        default=None,
+        help="asc|desc (default: asc)",
+    )
+    find.add_argument(
+        "--page",
+        default=None,
+        help="1-based page number (default: 1)",
+    )
+    find.add_argument(
+        "--page-size",
+        default=None,
+        help="items per page 1-200 (default: 50)",
+    )
+    find.add_argument(
+        "--stale-after-days",
+        default=None,
+        help="freshness threshold in days (default: 7.0)",
     )
     return parser
 
@@ -623,6 +741,30 @@ def _run_batches(args: argparse.Namespace, config: dict[str, Any]) -> int:
     return 0
 
 
+def _run_find(args: argparse.Namespace, config: dict[str, Any]) -> int:
+    params = {
+        name: getattr(args, name)
+        for name in _FIND_QUERY_PARAMS
+        if getattr(args, name) is not None
+    }
+    stale_after_days = (
+        lookup.DEFAULT_STALE_AFTER_DAYS
+        if args.stale_after_days is None
+        else args.stale_after_days
+    )
+    connection = schema.connect_readonly_database(_resolve_db(args, config))
+    try:
+        payload = lookup.find_files(
+            connection,
+            params,
+            stale_after_days=stale_after_days,
+        )
+    finally:
+        connection.close()
+    _print(payload)
+    return 0
+
+
 _HANDLERS = {
     "scan": _run_scan,
     "analyze": _run_analyze,
@@ -635,6 +777,7 @@ _HANDLERS = {
     "verify-quarantine-roots": _run_verify_quarantine_roots,
     "reconcile": _run_reconcile,
     "batches": _run_batches,
+    "find": _run_find,
 }
 
 
