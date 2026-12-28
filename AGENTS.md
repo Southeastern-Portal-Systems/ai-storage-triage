@@ -86,6 +86,10 @@ not be committed.
 - `triage_llm.py` — OpenAI-compatible client, strict JSON validation, budget caps
 - `triage_executor.py` — confidence gate, guardrail re-check, atomic quarantine move
 - `triage_preview.py` — read-only grouped cleanup previews and preview fingerprints
+- `triage_sidecar.py` — read-only `triage-sidecar/1` derived-artifact JSON export
+  (SQLite may create transient `-wal`/`-shm` read scaffolding; `--output` creates a
+  new file)
+- `triage_sidecar_output.py` — create-only, link-safe sidecar output writer
 - `triage_server.py` — loopback-only review API and static frontend host
 - `triage_cli.py` — `scan`, `analyze`, `triage`, `preview`, `execute`, `rollback`, `purge-quarantine`
 - `frontend/` — `index.html`, `app.js`, `style.css` (safe DOM rendering only)
