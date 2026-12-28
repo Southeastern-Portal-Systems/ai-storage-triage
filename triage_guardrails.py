@@ -759,17 +759,19 @@ def _combined_extra_deny(
     return combined
 
 
-def _is_protected_path(
-    path: str | os.PathLike[str],
+def _is_protected_normalized(
+    normalized: str,
     extra_deny: Iterable[str | os.PathLike[str]] | None = None,
     *,
     policy: GuardrailPolicy | None = None,
-    include_cloud_placeholder: bool = True,
 ) -> tuple[bool, str]:
-    try:
-        normalized = canonicalize_policy_path(path)
-    except (TypeError, ValueError) as error:
-        return True, f"invalid path form: {error}"
+    """String-only deny-list/secret check over an already-normalized path.
+
+    This never touches the filesystem, so callers that must be reproducible (for
+    example offline derived-artifact exports) can rely on it.  Cloud-placeholder
+    inspection and short-name expansion are intentionally out of scope here.
+    """
+
     _drive, parts = _split_parts(normalized)
 
     for root_norm in _combined_extra_deny(extra_deny, policy):
@@ -810,6 +812,26 @@ def _is_protected_path(
     if _is_secret_path_normalized(normalized, extra_patterns=extra_patterns):
         return True, "protected location: secret-bearing file"
 
+    return False, ""
+
+
+def _is_protected_path(
+    path: str | os.PathLike[str],
+    extra_deny: Iterable[str | os.PathLike[str]] | None = None,
+    *,
+    policy: GuardrailPolicy | None = None,
+    include_cloud_placeholder: bool = True,
+) -> tuple[bool, str]:
+    try:
+        normalized = canonicalize_policy_path(path)
+    except (TypeError, ValueError) as error:
+        return True, f"invalid path form: {error}"
+    blocked, reason = _is_protected_normalized(
+        normalized, extra_deny, policy=policy
+    )
+    if blocked:
+        return True, reason
+
     if include_cloud_placeholder and is_cloud_placeholder(normalized):
         return True, "protected location: cloud placeholder"
 
@@ -832,6 +854,28 @@ def is_protected_path(
     """
 
     return _is_protected_path(path, extra_deny, policy=policy)
+
+
+def is_protected_path_name(
+    path: str | os.PathLike[str],
+    *,
+    policy: GuardrailPolicy | None = None,
+) -> tuple[bool, str]:
+    """Return ``(blocked, reason)`` using only the path string (no ``lstat``).
+
+    Unlike :func:`is_protected_path`, this helper never inspects the filesystem:
+    it skips cloud-placeholder detection and Windows short-name expansion because
+    both depend on live filesystem state that is not part of a stored database
+    snapshot.  It is intended for read-only derived exports that must render
+    byte-identical output for identical snapshots.  Callers that act on a real
+    path (scanner, executor) must keep using :func:`is_protected_path`.
+    """
+
+    try:
+        normalized = normalize_path(validate_path_form(path))
+    except (TypeError, ValueError) as error:
+        return True, f"invalid path form: {error}"
+    return _is_protected_normalized(normalized, policy=policy)
 
 
 def is_safe_to_traverse(

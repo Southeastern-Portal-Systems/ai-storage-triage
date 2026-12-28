@@ -179,8 +179,10 @@ triage_executor_rollback.py      no-overwrite rollback engine
 triage_executor_purge.py         approval-gated purge engine
 triage_executor_verify.py        legacy hash and quarantine-provenance upgrade helpers
 triage_preview.py                read-only grouped cleanup previews and preview fingerprints
-triage_server.py                 loopback-only review API and static frontend host
-triage_cli.py                    scan, analyze, triage, execute, rollback, purge, batches
+triage_sidecar.py                read-only triage-sidecar/1 derived-artifact JSON export
+triage_sidecar_output.py         create-only, link-safe sidecar output writer
+triage_server.py                  loopback-only review API and static frontend host
+triage_cli.py                    scan, analyze, triage, execute, rollback, purge, batches, find, export
 frontend/                        index.html, app.js, style.css (safe DOM rendering only)
 config/triage.config.json        thresholds, drive priority, deny-list, Infisical references
 tests/helpers.py                 synthetic C_mock / D_mock / E_mock fixture builder
@@ -192,6 +194,8 @@ tests/test_dossier.py            rollup, redaction, and batching tests
 tests/test_llm.py                verdict schema, budget, retry, egress, and secret tests
 tests/test_executor.py           confidence, guardrail, journal, move, rollback, purge tests
 tests/test_server.py             loopback, XSS, override, rollback, and E2E fixture tests
+tests/test_sidecar.py            sidecar schema, explicit nulls, redaction, determinism, read-only
+tests/test_sidecar_output.py     sidecar output-path safety, create-only writer, WAL snapshot
 tests/test_adversarial.py        consolidated Phase 7 adversarial and crash-regression suite
 tests/test_stress_release.py     release stress: resume/--fresh, stale bindings, fail-closed, journal, loopback
 docs/ACCEPTANCE.md               console API, acceptance checklist, live-drive onboarding
@@ -341,6 +345,68 @@ read-only SQLite connection, never opens user file contents, and never writes.
 API reference and the operator-run live-drive onboarding checklist live in
 `docs/ACCEPTANCE.md`.
 
+## Derived-artifact sidecar export
+
+`triage_sidecar.py` exports a small, stable JSON contract (`schema_version:
+"triage-sidecar/1"`) for external consumers such as discovery-dossier tools. It
+projects clean triage metadata from the existing inventory and never asks those
+consumers to parse raw snapshots or reimplement triage logic.
+
+```powershell
+py triage_cli.py export-sidecar --output .runtime\triage-sidecar.json
+py triage_cli.py export-sidecar --root "D:\Archive" --output .runtime\archive-sidecar.json
+py triage_cli.py export-sidecar --path-prefix "D:\Archive\docs" --batch <batch_id>
+```
+
+The export opens the database through a read-only SQLite connection, issues only
+`SELECT`/`PRAGMA` reads, and never opens, moves, or deletes a scanned file. Every
+read happens inside one explicit SQLite read transaction, so artifacts,
+timestamps, and provenance describe a single snapshot even while a writer is
+active. SQLite may create its standard `-shm`/`-wal` scaffolding next to a
+WAL-mode database while that transaction is open; inventory rows and the
+database file are never modified. Rows for protected, denied, secret-bearing
+(including `.env*`), and `missing` paths are omitted using a string-only
+deny-list (`triage_guardrails.is_protected_path_name`), so the export never
+calls `os.lstat` or otherwise reads live filesystem state. Every emitted text
+field passes through `triage_guardrails.redact_text()`.
+
+A decision is exported only while it is authoritative: its status is `pending`
+or `applied` and its content-identity binding still matches the current inventory
+row. Stale, dismissed, blocked-by-guardrail, and legacy-unbound decisions are
+downgraded to `unassigned`; `decision_status` and `decision_suppressed_reason`
+say why, and `decision_source`, `confidence`, `category`, and
+`triage_binding_digest` stay `null` so they cannot look approved.
+
+Top-level fields are `schema_version`, `generated_at` (RFC 3339 UTC),
+`source_tool`, `triage_db_sha256`, a `snapshot` provenance block (`snapshot_id`,
+database schema version, latest completed scan, artifact count, projection
+digest, filters), a `provenance` block (`is_derived`, `derivation`,
+`input_snapshot_ids`), and an `artifacts` array. Each artifact carries
+`raw_path`, `volume_serial`, `size_bytes`, `sha256`, `content_generation`,
+`decision`, `decision_status`, `decision_authoritative`,
+`decision_suppressed_reason`, `decision_source`, `confidence`, `category`,
+`quarantined_path`, `is_derived: true`, `derivation`,
+`triage_binding_digest`, and `input_snapshot_ids`. The snapshot ids reference
+the logical database snapshot (`triage-database:<sha256>`), the inventory scan
+(`inventory-scan:<run_id>`), the decision (`triage-decision:<decision_id>`), and
+the quarantine action (`quarantine-action:<action_id>`), matching the NEO
+derived-value provenance convention. Unknown values stay explicit JSON `null`;
+a missing decision is reported as `unassigned`, never as an empty string or `0`.
+
+`triage_db_sha256` is a digest of the logical snapshot read in the transaction
+(the `scan_runs`, `files`, `triage_decisions`, and `quarantine_actions` rows),
+not a hash of the live database or WAL files, so a concurrent checkpoint cannot
+make the digest and the artifacts disagree.
+
+Output is deterministic: keys are sorted, artifacts are ordered by path, and
+`generated_at` is derived from the newest inventory/decision/quarantine timestamp
+(or the Unix epoch for an empty database) instead of the wall clock. Identical
+database state therefore renders byte-identical JSON. `--output` (implemented by
+`triage_sidecar_output.py`) creates a new file exclusively (`O_CREAT|O_EXCL`
+plus the shared guardrail ancestry check): it refuses an existing file,
+hardlink, symlink or junction parent, the triage database (and WAL/SHM/journal/
+lock companions), a `.env` name, or a protected/secret location.
+
 ## Verify
 
 ```powershell
@@ -351,7 +417,7 @@ py -m unittest tests.test_executor tests.test_server -q
 git diff --check
 ```
 
-The full synthetic suite is 388 tests and uses temporary trees, injected LLM transports,
+The full synthetic suite is 407 tests and uses temporary trees, injected LLM transports,
 and ephemeral loopback-only server bindings. It never scans a live volume or makes a live
 network request. `tests/test_adversarial.py` is the dedicated Phase 7 hardening suite
 covering path/guardrail bypasses, dry-run and AI approval gates, crash/reconciliation

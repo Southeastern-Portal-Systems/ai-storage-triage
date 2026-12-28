@@ -13,6 +13,9 @@ Commands:
 * ``reconcile`` — classify interrupted quarantine journal intents.
 * ``batches`` — read-only quarantine batch summary.
 * ``find`` — read-only metadata search over the inventory (zero writes).
+* ``export-sidecar`` — read-only derived-artifact JSON export. SQLite may create
+  transient ``-wal``/``-shm`` read scaffolding, and ``--output`` optionally
+  creates a new file, but no inventory, decision, or quarantine row is written.
 
 Secrets are never read from files.  Run the LLM commands under
 ``infisical run --path=/ai-storage-triage -- py triage_cli.py triage`` (or inject
@@ -39,6 +42,8 @@ import triage_preview as preview
 import triage_rules as rules
 import triage_scanner as scanner
 import triage_schema as schema
+import triage_sidecar as sidecar
+import triage_sidecar_output as sidecar_output
 
 REPO_ROOT = Path(__file__).resolve().parent
 DEFAULT_CONFIG = REPO_ROOT / "config" / "triage.config.json"
@@ -443,6 +448,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="freshness threshold in days (default: 7.0)",
     )
+
+    sidecar.add_cli_arguments(subparsers, common)
     return parser
 
 
@@ -780,6 +787,30 @@ def _run_find(args: argparse.Namespace, config: dict[str, Any]) -> int:
     return 0
 
 
+def _run_export_sidecar(args: argparse.Namespace, config: dict[str, Any]) -> int:
+    database = _resolve_db(args, config)
+    policy = guardrails.policy_from_config(config)
+    payload = sidecar.export_from_path(
+        database,
+        path_prefix=args.path_prefix,
+        root=args.root,
+        batch=args.batch,
+        policy=policy,
+    )
+
+    rendered = sidecar.render_sidecar(payload)
+    if args.output is None:
+        sys.stdout.write(rendered)
+        return 0
+    sidecar_output.write_sidecar_output(
+        args.output,
+        rendered,
+        database_path=database,
+        policy=policy,
+    )
+    return 0
+
+
 _HANDLERS = {
     "scan": _run_scan,
     "analyze": _run_analyze,
@@ -793,6 +824,7 @@ _HANDLERS = {
     "reconcile": _run_reconcile,
     "batches": _run_batches,
     "find": _run_find,
+    "export-sidecar": _run_export_sidecar,
 }
 
 
