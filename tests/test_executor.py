@@ -34,8 +34,10 @@ import triage_schema as schema
 from tests.helpers import (
     create_junction,
     insert_file_row,
+    insert_quarantine_action_row,
     insert_scan_run,
     remove_junction,
+    set_file_path,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -293,36 +295,25 @@ class ExecutorTestCase(unittest.TestCase):
         resolved_serial = (
             "FAKE-D" if drive_serial is _AUTO else drive_serial
         )
-        cursor = self.connection.execute(
-            "INSERT INTO quarantine_actions ("
-            "batch_id, file_id, original_path, quarantine_path, size_bytes, "
-            "decision_source, confidence, reason, status, moved_at, sha256, "
-            "drive_root, drive_serial, quarantine_root, batch_rel_path"
-            ") VALUES (?, NULL, ?, ?, ?, 'operator', 1.0, 'fixture', ?, ?, ?, "
-            "?, ?, ?, ?)",
-            (
-                batch_id,
-                original_path,
-                quarantine_path,
-                size_bytes,
-                status,
-                moved_at
-                or (
-                    schema.to_utc_iso(NOW.timestamp())
-                    or schema.utc_now_iso()
-                ),
-                sha256,
-                resolved_root,
-                resolved_serial,
-                resolved_qroot,
-                resolved_rel,
-            ),
+        return insert_quarantine_action_row(
+            self.connection,
+            None,
+            original_path=original_path,
+            batch_id=batch_id,
+            moved_at=moved_at
+            or (schema.to_utc_iso(NOW.timestamp()) or schema.utc_now_iso()),
+            quarantine_path=quarantine_path,
+            status=status,
+            size_bytes=size_bytes,
+            source="operator",
+            confidence=1.0,
+            reason="fixture",
+            sha256=sha256,
+            drive_root=resolved_root,
+            drive_serial=resolved_serial,
+            quarantine_root=resolved_qroot,
+            batch_rel_path=resolved_rel,
         )
-        self.connection.commit()
-        action_id = cursor.lastrowid
-        if action_id is None:
-            raise RuntimeError("SQLite did not return an action id")
-        return int(action_id)
 
     # -- tests -----------------------------------------------------------
 
@@ -452,11 +443,12 @@ class ExecutorTestCase(unittest.TestCase):
         raw_traversal = os.path.join(
             str(self.drive), "Archive", "nested", "..", "victim.txt"
         )
-        self.connection.execute(
-            "UPDATE files SET abs_path = ? WHERE file_id = ?",
-            (raw_traversal, traversal_id),
+        set_file_path(
+            self.connection,
+            traversal_id,
+            raw_traversal,
+            rel_path=path,
         )
-        self.connection.commit()
 
         reserved_id = self.add_decision(
             str(self.drive / "Archive" / "CON" / "victim.txt"), absolute=True
@@ -479,17 +471,21 @@ class ExecutorTestCase(unittest.TestCase):
     def test_shared_path_validator_blocks_ads_and_destination_forms(self) -> None:
         path = self.write("Archive/validator-victim.txt", b"victim")
         ads_id = self.add_decision(path)
-        self.connection.execute(
-            "UPDATE files SET abs_path = ? WHERE file_id = ?",
-            (str(path) + ":stream", ads_id),
+        set_file_path(
+            self.connection,
+            ads_id,
+            str(path) + ":stream",
+            rel_path=path,
         )
         trailing_id = self.add_decision(path, absolute=True, drive_serial=None)
         trailing_path = os.path.join(
             str(self.drive), "Archive", "trailing.", "victim.txt"
         )
-        self.connection.execute(
-            "UPDATE files SET abs_path = ? WHERE file_id = ?",
-            (trailing_path, trailing_id),
+        set_file_path(
+            self.connection,
+            trailing_id,
+            trailing_path,
+            rel_path=path,
         )
         self.connection.commit()
 
@@ -1453,13 +1449,18 @@ class ExecutorTestCase(unittest.TestCase):
         ctime_text = schema.to_utc_iso(info.st_ctime)
         self.assertIsNotNone(mtime_text)
         self.assertIsNotNone(ctime_text)
+        set_file_path(
+            self.connection,
+            file_id,
+            path,
+            rel_path="Archive/refreshed-inventory.bin",
+        )
         self.connection.execute(
-            "UPDATE files SET drive_serial = ?, rel_path = ?, size_bytes = ?, "
-            "mtime_utc = ?, ctime_utc = ?, inode_id = ?, full_hash = ?, "
+            "UPDATE files SET drive_serial = ?, size_bytes = ?, mtime_utc = ?, "
+            "ctime_utc = ?, inode_id = ?, full_hash = ?, "
             "content_generation = 2 WHERE file_id = ?",
             (
                 "FAKE-D",
-                "Archive/refreshed-inventory.bin",
                 int(info.st_size),
                 mtime_text,
                 ctime_text,

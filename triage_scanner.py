@@ -33,6 +33,8 @@ from typing import Any
 
 import triage_guardrails as guardrails
 import triage_identity as content_identity
+import triage_platform
+import triage_schema_v5
 from triage_schema import connect_database, to_utc_iso, utc_now_iso
 
 logger = logging.getLogger(__name__)
@@ -389,6 +391,8 @@ class _FileRecord:
     ctime_utc: str
     inode_id: str | None
     nlink: int
+    path_key: str
+    rel_path_key: str
 
 
 _COMPARED_COLUMNS = (
@@ -428,8 +432,14 @@ class InventoryScanner:
         volume_resolver: VolumeResolver | None = None,
         policy: guardrails.GuardrailPolicy | None = None,
         checkpoint_batch_size: int | None = None,
+        platform_kind: str | None = None,
     ) -> None:
         self.connection = connection
+        # The scan's platform kind drives the path keys and the recorded platform.
+        # It defaults to the host kind; a test pins ``posix``/``windows`` explicitly
+        # rather than consulting ``sys.platform`` at each call site.
+        self.profile = triage_platform.get_profile(platform_kind)
+        self.platform_kind = self.profile.kind
         self.settings = settings or ScanSettings()
         self.policy = policy if policy is not None else self.settings.policy
         self.extra_deny = tuple(
@@ -457,10 +467,18 @@ class InventoryScanner:
             raise ValueError("checkpoint_batch_size must be a positive integer")
         self.checkpoint_batch_size = int(batch_size)
         self.volume_resolver: VolumeResolver = volume_resolver or resolve_volume
-        self._database_artifacts = self._resolve_database_artifacts()
+        (
+            self._database_artifacts,
+            self._database_backup_prefixes,
+        ) = self._resolve_database_artifacts()
 
-    def _resolve_database_artifacts(self) -> frozenset[str]:
-        """Return normalized paths of the active database and its sidecar files."""
+    def _resolve_database_artifacts(self) -> tuple[frozenset[str], frozenset[str]]:
+        """Return normalized paths of the active database and its sidecar files.
+
+        The pre-v5 backups written by the migration (``<db stem>.pre-v5-*``) live
+        beside the database, so they are matched by prefix as well: a backup inside
+        a scanned root must never be inventoried or proposed for quarantine (§0.2).
+        """
 
         candidates: set[str] = set()
         configured = self.settings.database_path
@@ -481,13 +499,22 @@ class InventoryScanner:
             if isinstance(value, str) and value and not _is_memory_database(value):
                 candidates.add(os.path.abspath(value))
         artifacts: set[str] = set()
+        backup_prefixes: set[str] = set()
         for base in candidates:
             for suffix in _DATABASE_ARTIFACT_SUFFIXES:
                 artifacts.add(os.path.normcase(base + suffix))
-        return frozenset(artifacts)
+            stem = os.path.splitext(base)[0]
+            backup_prefixes.add(os.path.normcase(stem + ".pre-v5-"))
+        return frozenset(artifacts), frozenset(backup_prefixes)
 
     def _is_database_artifact(self, path: str) -> bool:
-        return os.path.normcase(os.path.abspath(path)) in self._database_artifacts
+        normalized = os.path.normcase(os.path.abspath(path))
+        if normalized in self._database_artifacts:
+            return True
+        return any(
+            normalized.startswith(prefix)
+            for prefix in self._database_backup_prefixes
+        )
 
     # -- public API -------------------------------------------------------- #
 
@@ -562,13 +589,13 @@ class InventoryScanner:
 
     # -- scan-run checkpoint bookkeeping ---------------------------------- #
 
-    @staticmethod
-    def _root_entry(root: str, volume: VolumeIdentity) -> dict[str, Any]:
+    def _root_entry(self, root: str, volume: VolumeIdentity) -> dict[str, Any]:
         return {
             "path": root,
             "volume_root": volume.root,
             "drive_serial": volume.serial,
             "drive_label": volume.label,
+            "platform": self.platform_kind,
         }
 
     @staticmethod
@@ -597,9 +624,13 @@ class InventoryScanner:
         now = utc_now_iso()
         with self.connection:
             cursor = self.connection.execute(
-                "INSERT INTO scan_runs (started_at, roots_json, status) "
-                "VALUES (?, ?, 'running')",
-                (now, json.dumps(list(root_entries), sort_keys=True)),
+                "INSERT INTO scan_runs (started_at, roots_json, status, platform) "
+                "VALUES (?, ?, 'running', ?)",
+                (
+                    now,
+                    json.dumps(list(root_entries), sort_keys=True),
+                    self.platform_kind,
+                ),
             )
             run_id = cursor.lastrowid
             if run_id is None:
@@ -712,6 +743,38 @@ class InventoryScanner:
             reconcile_last_file_id=int(checkpoint_row["reconcile_last_file_id"] or 0),
         )
 
+    @staticmethod
+    def _stored_run_platform(
+        run_row: sqlite3.Row, root_entries: tuple[dict[str, Any], ...]
+    ) -> str:
+        """Resolve a run's recorded platform: column, then ``roots_json``, then windows.
+
+        A column value wins over the JSON declaration (roadmap §2.3.1).  A NULL or
+        absent value can only be a pre-v5 Windows row, so it resolves to ``windows``.
+        Any other value is refused rather than defaulted.
+        """
+
+        raw: Any = None
+        keys = run_row.keys() if hasattr(run_row, "keys") else ()
+        if "platform" in keys:
+            raw = run_row["platform"]
+        if raw is None:
+            for entry in root_entries:
+                candidate = entry.get("platform")
+                if candidate is not None:
+                    raw = candidate
+                    break
+        if raw is None:
+            return triage_platform.PLATFORM_WINDOWS
+        if raw not in (
+            triage_platform.PLATFORM_WINDOWS,
+            triage_platform.PLATFORM_POSIX,
+        ):
+            raise triage_platform.PlatformError(
+                f"scan run {run_row['run_id']} records an unsupported platform: {raw!r}"
+            )
+        return str(raw)
+
     def _load_resume_state(
         self, run_id: int, root_list: tuple[str, ...]
     ) -> _RunState:
@@ -742,6 +805,12 @@ class InventoryScanner:
             entry for entry in entries if isinstance(entry, dict)
         )
         roots = tuple(str(entry["path"]) for entry in root_entries)
+        stored_kind = self._stored_run_platform(run_row, root_entries)
+        if stored_kind != self.platform_kind:
+            raise triage_platform.PlatformError(
+                f"scan run {run_id} recorded platform {stored_kind!r}, which does not "
+                f"match this scan's {self.platform_kind!r}"
+            )
         volumes = self._validated_resume_volumes(roots, root_entries)
         state = self._state_from_rows(run_row, checkpoint, volumes=volumes)
         now = utc_now_iso()
@@ -1351,12 +1420,14 @@ class InventoryScanner:
         else:
             stats.bytes_scanned += size_bytes
 
+        abs_path = os.path.abspath(path)
+        rel_path = _relative_to_volume(path, volume.root)
         record = _FileRecord(
             drive_serial=volume.serial,
             drive_label=volume.label,
-            rel_path=_relative_to_volume(path, volume.root),
-            abs_path=os.path.abspath(path),
-            parent_dir=os.path.dirname(os.path.abspath(path)),
+            rel_path=rel_path,
+            abs_path=abs_path,
+            parent_dir=os.path.dirname(abs_path),
             filename=filename,
             ext=os.path.splitext(filename)[1].lower(),
             size_bytes=size_bytes,
@@ -1364,6 +1435,10 @@ class InventoryScanner:
             ctime_utc=to_utc_iso(stat_result.st_ctime) or "",
             inode_id=inode_id,
             nlink=max(1, int(getattr(stat_result, "st_nlink", 1) or 1)),
+            path_key=triage_schema_v5.compute_path_key(abs_path, self.platform_kind),
+            rel_path_key=triage_schema_v5.compute_rel_path_key(
+                rel_path, self.platform_kind
+            ),
         )
         self.connection.execute(
             "INSERT OR IGNORE INTO scan_seen_paths "
@@ -1395,14 +1470,14 @@ class InventoryScanner:
         if record.drive_serial is not None:
             row = self.connection.execute(
                 f"SELECT {_EXISTING_COLUMNS} FROM files "
-                "WHERE drive_serial = ? AND rel_path = ?",
-                (record.drive_serial, record.rel_path),
+                "WHERE drive_serial = ? AND rel_path_key = ?",
+                (record.drive_serial, record.rel_path_key),
             ).fetchone()
             if row is not None:
                 return row
         return self.connection.execute(
-            f"SELECT {_EXISTING_COLUMNS} FROM files WHERE abs_path = ?",
-            (record.abs_path,),
+            f"SELECT {_EXISTING_COLUMNS} FROM files WHERE path_key = ?",
+            (record.path_key,),
         ).fetchone()
 
     @staticmethod
@@ -1429,8 +1504,10 @@ class InventoryScanner:
             "INSERT INTO files ("
             "drive_serial, drive_label, rel_path, abs_path, parent_dir, filename, "
             "ext, size_bytes, mtime_utc, ctime_utc, inode_id, nlink, is_reparse, "
-            "partial_hash, full_hash, scan_run_id, status, content_generation"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, ?, 'active', 1)",
+            "partial_hash, full_hash, scan_run_id, status, content_generation, "
+            "path_key, rel_path_key"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, ?, 'active', 1, "
+            "?, ?)",
             (
                 record.drive_serial,
                 record.drive_label,
@@ -1445,6 +1522,8 @@ class InventoryScanner:
                 record.inode_id,
                 record.nlink,
                 run_id,
+                record.path_key,
+                record.rel_path_key,
             ),
         )
 
@@ -1462,6 +1541,7 @@ class InventoryScanner:
             "drive_serial = ?, drive_label = ?, rel_path = ?, abs_path = ?, "
             "parent_dir = ?, filename = ?, ext = ?, size_bytes = ?, mtime_utc = ?, "
             "ctime_utc = ?, inode_id = ?, nlink = ?, is_reparse = 0, "
+            "path_key = ?, rel_path_key = ?, "
             "partial_hash = CASE WHEN size_bytes != ? OR mtime_utc != ? "
             "THEN NULL ELSE partial_hash END, "
             "full_hash = CASE WHEN size_bytes != ? OR mtime_utc != ? "
@@ -1482,6 +1562,8 @@ class InventoryScanner:
                 record.ctime_utc,
                 record.inode_id,
                 record.nlink,
+                record.path_key,
+                record.rel_path_key,
                 record.size_bytes,
                 record.mtime_utc,
                 record.size_bytes,
@@ -1519,7 +1601,7 @@ class InventoryScanner:
         last_id = max(0, int(state.reconcile_last_file_id or 0))
         while True:
             rows = self.connection.execute(
-                "SELECT file_id, abs_path, content_generation FROM files "
+                "SELECT file_id, abs_path, path_key, content_generation FROM files "
                 "WHERE status = 'active' AND file_id > ? "
                 "ORDER BY file_id LIMIT ?",
                 (last_id, _MISSING_BATCH_SIZE),
@@ -1536,10 +1618,12 @@ class InventoryScanner:
                     _is_within(abs_norm, root_norm) for root_norm in root_norms
                 ):
                     continue
+                # Scoped by the platform identity key, so two POSIX case variants
+                # never mark each other missing.
                 seen = self.connection.execute(
                     "SELECT 1 FROM scan_seen_paths "
                     "WHERE run_id = ? AND path_key = ? LIMIT 1",
-                    (state.run_id, abs_norm),
+                    (state.run_id, str(row["path_key"])),
                 ).fetchone()
                 if seen is not None:
                     continue

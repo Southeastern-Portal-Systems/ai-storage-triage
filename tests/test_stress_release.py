@@ -45,7 +45,12 @@ import triage_preview as preview
 import triage_scanner as scanner
 import triage_schema as schema
 import triage_server as server
-from tests.helpers import insert_file_row, insert_scan_run
+from tests.helpers import (
+    insert_file_row,
+    insert_quarantine_action_row,
+    insert_scan_run,
+    set_file_path,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CONFIG_PATH = REPO_ROOT / "config" / "triage.config.json"
@@ -242,30 +247,24 @@ class StressReleaseTestCase(unittest.TestCase):
         sha256: str | None = None,
         moved_at: str | None = None,
     ) -> int:
-        cursor = connection.execute(
-            "INSERT INTO quarantine_actions ("
-            "batch_id, file_id, original_path, quarantine_path, size_bytes, "
-            "decision_source, confidence, reason, status, moved_at, sha256, "
-            "drive_root, drive_serial, quarantine_root, batch_rel_path"
-            ") VALUES (?, NULL, ?, ?, 0, 'operator', 1.0, 'fixture', ?, ?, ?, "
-            "?, 'FAKE-D', ?, ?)",
-            (
-                batch_id,
-                os.fspath(original_path),
-                os.fspath(quarantine_path),
-                status,
-                moved_at or schema.utc_now_iso(),
-                sha256,
-                os.fspath(self.drive),
-                os.fspath(self.drive / executor.QUARANTINE_FOLDER_NAME),
-                "Loose",
-            ),
+        return insert_quarantine_action_row(
+            connection,
+            None,
+            original_path=original_path,
+            batch_id=batch_id,
+            moved_at=moved_at or schema.utc_now_iso(),
+            quarantine_path=quarantine_path,
+            status=status,
+            size_bytes=0,
+            source="operator",
+            confidence=1.0,
+            reason="fixture",
+            sha256=sha256,
+            drive_root=self.drive,
+            drive_serial="FAKE-D",
+            quarantine_root=self.drive / executor.QUARANTINE_FOLDER_NAME,
+            batch_rel_path="Loose",
         )
-        connection.commit()
-        action_id = cursor.lastrowid
-        if action_id is None:
-            raise RuntimeError("SQLite did not return an action id")
-        return int(action_id)
 
     def selection_binding(
         self, connection: sqlite3.Connection, decision_id: int
@@ -878,9 +877,11 @@ class StressReleaseTestCase(unittest.TestCase):
             "SELECT * FROM files WHERE file_id = ?", (file_id,)
         ).fetchone()
         self.assertIsNotNone(file_row)
-        self.connection.execute(
-            "UPDATE files SET filename = ?, abs_path = ? WHERE file_id = ?",
-            (EVIL_FILENAME, str(self.drive / "Loose" / EVIL_FILENAME), file_id),
+        set_file_path(
+            self.connection,
+            file_id,
+            self.drive / "Loose" / EVIL_FILENAME,
+            rel_path=file_row["rel_path"],
         )
         secret_batch = "report.sk-1234567890"
         self.add_quarantine_action(

@@ -23,6 +23,10 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
+
+import triage_platform
+import triage_schema_v5
 
 DUPLICATE_PAYLOAD = b"triage synthetic duplicate payload v1\n" * 8
 FAKE_ENV_PLACEHOLDER = "TRIAGE_FIXTURE_ONLY=placeholder-not-a-secret\n"
@@ -45,6 +49,105 @@ def _fixture_parent() -> Path:
 
     _FIXTURE_PARENT.mkdir(parents=True, exist_ok=True)
     return _FIXTURE_PARENT
+
+
+def _fixture_base(tmp_path: Path) -> Path:
+    """Return a writable fixture base that is not on a deny-listed segment."""
+
+    candidate = Path(tmp_path).expanduser()
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        resolved = candidate.absolute()
+    parts = resolved.parts
+    denied = "appdata" in {part.casefold() for part in parts}
+    if not denied and len(parts) >= 2 and parts[0] == "/":
+        denied = parts[1] in {"tmp", "proc", "sys", "dev"} or (
+            len(parts) >= 3 and parts[1] == "var" and parts[2] == "tmp"
+        )
+    if denied:
+        base = _fixture_parent() / "roots"
+    else:
+        base = resolved
+    base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
+def make_test_root(tmp_path: Path, name: str = "root") -> Path:
+    """Return a resolved, guardrail-safe synthetic scan root inside ``tmp_path``.
+
+    ``tmp_path`` is normally pytest's per-test temporary directory, but any
+    writable directory works.  A parent that the guardrails deny (``AppData`` on
+    Windows, ``/tmp`` / ``/proc`` / ``/sys`` / ``/dev`` on POSIX) is redirected to
+    the repository's ``.runtime/test-tmp`` tree, so a synthetic root never lands
+    inside a deny-listed segment.  The returned path is resolved so two spellings
+    of the same directory compare equal.
+    """
+
+    base = _fixture_base(Path(tmp_path))
+    root = base / name
+    root.mkdir(parents=True, exist_ok=True)
+    return root.resolve()
+
+
+def make_mock_volume(
+    root: str | os.PathLike[str],
+    *,
+    serial: str | None = "TEST1234",
+    label: str = "TESTVOL",
+) -> triage_platform.VolumeIdentity:
+    """Build a deterministic :class:`triage_platform.VolumeIdentity` for ``root``.
+
+    The identity is synthetic: it is never read from a live Windows volume or a
+    POSIX mount, so a fixture can assert serial/label behaviour on any host.
+    """
+
+    return triage_platform.VolumeIdentity(
+        root=os.path.abspath(os.fspath(root)),
+        serial=serial,
+        label=label,
+    )
+
+
+@contextlib.contextmanager
+def mock_platform_serial(
+    serial: str | None = "TEST1234",
+    *,
+    kind: str | None = None,
+) -> Iterator[None]:
+    """Patch ``triage_scanner.resolve_volume`` with a synthetic identity.
+
+    Every call returns a :class:`triage_platform.VolumeIdentity` bound to the
+    requested path.  ``triage_executor._resolve_volume`` delegates to the scanner
+    resolver at call time, so patching the scanner also covers the executor.  No
+    live volume serial is probed and neither ``/proc`` nor ``/dev/disk`` is read.
+    """
+
+    import triage_scanner as scanner
+
+    def _resolve(path: str | os.PathLike[str]) -> triage_platform.VolumeIdentity:
+        identity = make_mock_volume(path, serial=serial)
+        if kind is None:
+            return identity
+        return triage_platform.VolumeIdentity(
+            identity.root, identity.serial, identity.label, kind
+        )
+
+    with mock.patch.object(scanner, "resolve_volume", side_effect=_resolve):
+        yield
+
+
+def host_protected_path(name: str) -> str:
+    """Return a guardrail-protected absolute path that is native to this host.
+
+    Windows uses ``C:\\Windows``; POSIX uses ``/proc``.  Both are on the static
+    deny-list, so a test can assert "protected" refusal without hardcoding a
+    Windows-only path.
+    """
+
+    if os.name == "nt":
+        return "C:\\Windows\\System32\\" + name
+    return "/proc/" + name
 
 
 @dataclass(frozen=True)
@@ -222,21 +325,83 @@ def utc_days_ago(days: float) -> str:
 
 
 def insert_scan_run(connection: sqlite3.Connection) -> int:
-    """Insert a completed synthetic scan run and return its id."""
+    """Insert a completed synthetic scan run and return its id.
 
-    cursor = connection.execute(
-        "INSERT INTO scan_runs (started_at, finished_at, status) "
-        "VALUES (?, ?, 'completed')",
-        (
-            datetime.now(timezone.utc).strftime(_UTC_FORMAT),
-            datetime.now(timezone.utc).strftime(_UTC_FORMAT),
-        ),
-    )
+    The run is stamped with the host's platform when the v5 ``platform`` column is
+    present, so a Linux fixture does not silently resolve to ``windows`` (§2.3.5).
+    """
+
+    now = datetime.now(timezone.utc).strftime(_UTC_FORMAT)
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(scan_runs)")}
+    if "platform" in columns:
+        cursor = connection.execute(
+            "INSERT INTO scan_runs (started_at, finished_at, status, platform) "
+            "VALUES (?, ?, 'completed', ?)",
+            (now, now, triage_platform.platform_kind()),
+        )
+    else:
+        cursor = connection.execute(
+            "INSERT INTO scan_runs (started_at, finished_at, status) "
+            "VALUES (?, ?, 'completed')",
+            (now, now),
+        )
     connection.commit()
     run_id = cursor.lastrowid
     if run_id is None:
         raise RuntimeError("SQLite did not return a scan run id")
     return int(run_id)
+
+
+def _resolved_platform(value: str | None) -> str:
+    """Map a stored ``scan_runs.platform`` to a key kind (``NULL`` -> windows)."""
+
+    if value is None:
+        return "windows"
+    if value in ("windows", "posix"):
+        return value
+    raise triage_platform.PlatformError(f"unsupported scan platform: {value!r}")
+
+
+def _scan_run_platform_kind(connection: sqlite3.Connection, run_id: int) -> str:
+    row = connection.execute(
+        "SELECT platform FROM scan_runs WHERE run_id = ?", (int(run_id),)
+    ).fetchone()
+    return _resolved_platform(None if row is None else row[0])
+
+
+def _file_platform_kind(connection: sqlite3.Connection, file_id: int) -> str:
+    row = connection.execute(
+        "SELECT r.platform FROM files f "
+        "JOIN scan_runs r ON r.run_id = f.scan_run_id WHERE f.file_id = ?",
+        (int(file_id),),
+    ).fetchone()
+    return _resolved_platform(None if row is None else row[0])
+
+
+def file_identity_columns(
+    abs_path: str | os.PathLike[str],
+    rel_path: str | os.PathLike[str] | None = None,
+    *,
+    platform_kind: str = "windows",
+) -> dict[str, str]:
+    """Return the identity columns for a raw ``files`` insert.
+
+    v5 identity is the key pair: ``path_key`` for ``abs_path`` and
+    ``rel_path_key`` for ``(drive_serial, rel_path)``.  The result is an ordered
+    ``dict`` (``rel_path``, ``abs_path``, ``path_key``, ``rel_path_key``); build
+    the statement with ``", ".join(identity)`` and bind ``tuple(identity.values())``.
+    A POSIX-pinned fixture passes ``platform_kind="posix"`` to keep case variants
+    distinct.
+    """
+
+    absolute = os.path.abspath(os.fspath(abs_path))
+    relative = os.fspath(rel_path) if rel_path is not None else absolute
+    return {
+        "rel_path": relative,
+        "abs_path": absolute,
+        "path_key": triage_schema_v5.compute_path_key(absolute, platform_kind),
+        "rel_path_key": triage_schema_v5.compute_rel_path_key(relative, platform_kind),
+    }
 
 
 def insert_file_row(
@@ -247,18 +412,23 @@ def insert_file_row(
     size_bytes: int | None = None,
     inode_id: str | None = None,
     mtime_utc: str | None = None,
+    ctime_utc: str | None = None,
     full_hash: str | None = None,
     partial_hash: str | None = None,
     filename: str | None = None,
     drive_serial: str | None = None,
-    rel_path: str | None = None,
+    drive_label: str | None = None,
+    rel_path: str | os.PathLike[str] | None = None,
     status: str = "active",
     nlink: int = 1,
+    ext: str | None = None,
 ) -> int:
     """Insert one synthetic inventory row without scanning a real directory.
 
     The file does not need to exist on disk, but hashing tests should point
-    ``abs_path`` at a real temporary file.
+    ``abs_path`` at a real temporary file.  Path identity is built through
+    :func:`file_identity_columns` with the run's recorded platform, so the
+    mandatory ``path_key`` / ``rel_path_key`` columns always agree with the run.
     """
 
     path = os.path.abspath(os.fspath(abs_path))
@@ -275,35 +445,199 @@ def insert_file_row(
             ).strftime(_UTC_FORMAT)
         except OSError:
             mtime_utc = datetime.now(timezone.utc).strftime(_UTC_FORMAT)
+    if ctime_utc is None:
+        ctime_utc = datetime.now(timezone.utc).strftime(_UTC_FORMAT)
+    identity = file_identity_columns(
+        path, rel_path, platform_kind=_scan_run_platform_kind(connection, run_id)
+    )
+    columns = [
+        "drive_serial",
+        "drive_label",
+        *identity.keys(),
+        "parent_dir",
+        "filename",
+        "ext",
+        "size_bytes",
+        "mtime_utc",
+        "ctime_utc",
+        "inode_id",
+        "nlink",
+        "is_reparse",
+        "partial_hash",
+        "full_hash",
+        "scan_run_id",
+        "status",
+    ]
+    values = [
+        drive_serial,
+        drive_label,
+        *identity.values(),
+        os.path.dirname(path),
+        name,
+        ext if ext is not None else os.path.splitext(name)[1].lower(),
+        size_bytes,
+        mtime_utc,
+        ctime_utc,
+        inode_id,
+        max(1, int(nlink)),
+        0,
+        partial_hash,
+        full_hash,
+        run_id,
+        status,
+    ]
+    placeholders = ", ".join("?" for _ in columns)
     cursor = connection.execute(
-        "INSERT INTO files ("
-        "drive_serial, drive_label, rel_path, abs_path, parent_dir, filename, ext, "
-        "size_bytes, mtime_utc, ctime_utc, inode_id, nlink, is_reparse, "
-        "partial_hash, full_hash, scan_run_id, status"
-        ") VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
-        (
-            drive_serial,
-            rel_path if rel_path is not None else path,
-            path,
-            os.path.dirname(path),
-            name,
-            os.path.splitext(name)[1].lower(),
-            size_bytes,
-            mtime_utc,
-            datetime.now(timezone.utc).strftime(_UTC_FORMAT),
-            inode_id,
-            max(1, int(nlink)),
-            partial_hash,
-            full_hash,
-            run_id,
-            status,
-        ),
+        f"INSERT INTO files ({', '.join(columns)}) VALUES ({placeholders})",
+        values,
     )
     connection.commit()
     file_id = cursor.lastrowid
     if file_id is None:
         raise RuntimeError("SQLite did not return a file id")
     return int(file_id)
+
+
+def insert_quarantine_action_row(
+    connection: sqlite3.Connection,
+    file_id: int | None,
+    *,
+    original_path: str | os.PathLike[str],
+    batch_id: str,
+    moved_at: str,
+    quarantine_path: str | os.PathLike[str],
+    status: str = "quarantined",
+    size_bytes: int = 100,
+    source: str = "llm",
+    confidence: float = 0.95,
+    reason: str = "fixture quarantine action",
+    sha256: str | None = None,
+    drive_root: str | os.PathLike[str] | None = None,
+    drive_serial: str | None = None,
+    quarantine_root: str | os.PathLike[str] | None = None,
+    batch_rel_path: str | os.PathLike[str] | None = None,
+) -> int:
+    """Insert one synthetic ``quarantine_actions`` row and return its id.
+
+    The four volume-identity columns default to ``NULL``; a fixture that already
+    models a batch passes them explicitly.  Slice 4f extends this helper to also
+    bind ``original_path_key``; every direct insert site calls it so the key
+    trigger never surprises a fixture.
+    """
+
+    cursor = connection.execute(
+        "INSERT INTO quarantine_actions ("
+        "batch_id, file_id, original_path, quarantine_path, size_bytes, "
+        "decision_source, confidence, reason, status, moved_at, sha256, "
+        "drive_root, drive_serial, quarantine_root, batch_rel_path"
+        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            batch_id,
+            file_id,
+            os.fspath(original_path),
+            os.fspath(quarantine_path),
+            size_bytes,
+            source,
+            confidence,
+            reason,
+            status,
+            moved_at,
+            sha256,
+            os.fspath(drive_root) if drive_root is not None else None,
+            drive_serial,
+            os.fspath(quarantine_root) if quarantine_root is not None else None,
+            os.fspath(batch_rel_path) if batch_rel_path is not None else None,
+        ),
+    )
+    connection.commit()
+    action_id = cursor.lastrowid
+    if action_id is None:
+        raise RuntimeError("SQLite did not return a quarantine action id")
+    return int(action_id)
+
+
+def set_file_path(
+    connection: sqlite3.Connection,
+    file_id: int,
+    abs_path: str | os.PathLike[str],
+    *,
+    rel_path: str | os.PathLike[str] | None = None,
+    status: str | None = None,
+    platform_kind: str | None = None,
+) -> None:
+    """Repoint one ``files`` row without hand-writing its path columns.
+
+    The stored path keeps the exact form it is given: a fixture that forges a
+    traversal or alternate-data-stream value must be able to persist that form,
+    so only a *relative* input is made absolute.  ``path_key`` / ``rel_path_key``
+    are recomputed too, from the file's run platform unless ``platform_kind`` is
+    given, so a direct path update never leaves a stale identity key.
+    """
+
+    absolute = os.fspath(abs_path)
+    if not os.path.isabs(absolute):
+        absolute = os.path.abspath(absolute)
+    relative = os.fspath(rel_path) if rel_path is not None else absolute
+    kind = (
+        platform_kind
+        if platform_kind is not None
+        else _file_platform_kind(connection, file_id)
+    )
+    name = os.path.basename(absolute)
+    assignments = [
+        "rel_path = ?",
+        "abs_path = ?",
+        "parent_dir = ?",
+        "filename = ?",
+        "ext = ?",
+        "path_key = ?",
+        "rel_path_key = ?",
+    ]
+    values: list[object] = [
+        relative,
+        absolute,
+        os.path.dirname(absolute),
+        name,
+        os.path.splitext(name)[1].lower(),
+        triage_schema_v5.compute_path_key(absolute, kind),
+        triage_schema_v5.compute_rel_path_key(relative, kind),
+    ]
+    if status is not None:
+        assignments.append("status = ?")
+        values.append(status)
+    values.append(file_id)
+    connection.execute(
+        f"UPDATE files SET {', '.join(assignments)} WHERE file_id = ?", values
+    )
+    connection.commit()
+
+
+#: Derived sidecar fields that are *expected* to change when the database moves from
+#: v4 to v5 (roadmap §2.4): the schema stamp and every digest that folds it in.  The
+#: golden replay masks exactly these so the frozen pre-v5 payload stays useful for the
+#: stable keys and values around them.
+V5_DERIVED_KEYS = frozenset(
+    {
+        "database_schema_version",
+        "triage_db_sha256",
+        "snapshot_id",
+        "projection_sha256",
+        "input_snapshot_ids",
+    }
+)
+
+
+def mask_v5_derived(value: object) -> object:
+    """Replace the documented v5-derived fields with a stable sentinel."""
+
+    if isinstance(value, dict):
+        return {
+            key: "<v5-derived>" if key in V5_DERIVED_KEYS else mask_v5_derived(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [mask_v5_derived(item) for item in value]
+    return value
 
 
 @contextlib.contextmanager

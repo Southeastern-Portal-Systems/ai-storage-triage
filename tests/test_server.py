@@ -34,6 +34,7 @@ import triage_server as server
 from tests.helpers import (
     create_junction,
     insert_file_row,
+    insert_quarantine_action_row,
     insert_scan_run,
     remove_junction,
     synthetic_drives,
@@ -285,31 +286,24 @@ class ServerTestCase(unittest.TestCase):
         resolved_serial = (
             "FAKE-D" if drive_serial is _AUTO else drive_serial
         )
-        action_id = int(
-            self.connection.execute(
-                "INSERT INTO quarantine_actions ("
-                "batch_id, file_id, original_path, quarantine_path, size_bytes, "
-                "decision_source, confidence, reason, status, moved_at, sha256, "
-                "drive_root, drive_serial, quarantine_root, batch_rel_path) "
-                "VALUES (?, ?, ?, ?, ?, 'llm', 0.97, 'fixture', ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    batch_id,
-                    file_id,
-                    original_path,
-                    quarantine_path,
-                    size_bytes,
-                    status,
-                    schema.utc_now_iso(),
-                    sha256,
-                    resolved_root,
-                    resolved_serial,
-                    resolved_qroot,
-                    resolved_rel,
-                ),
-            ).lastrowid
+        return insert_quarantine_action_row(
+            self.connection,
+            file_id,
+            original_path=original_path,
+            batch_id=batch_id,
+            moved_at=schema.utc_now_iso(),
+            quarantine_path=quarantine_path,
+            status=status,
+            size_bytes=size_bytes,
+            source="llm",
+            confidence=0.97,
+            reason="fixture",
+            sha256=sha256,
+            drive_root=resolved_root,
+            drive_serial=resolved_serial,
+            quarantine_root=resolved_qroot,
+            batch_rel_path=resolved_rel,
         )
-        self.connection.commit()
-        return action_id
 
     def start_server(
         self, *, policy: guardrails.GuardrailPolicy | None = None

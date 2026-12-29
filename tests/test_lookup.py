@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import sqlite3
 import tempfile
 import unittest
@@ -19,6 +18,7 @@ from typing import Any
 import triage_guardrails as guardrails
 import triage_lookup as lookup
 import triage_schema as schema
+from tests import helpers
 
 UTC_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
 NOW = datetime(2026, 12, 23, 12, 0, 0, tzinfo=timezone.utc)
@@ -78,39 +78,23 @@ class LookupTestCase(unittest.TestCase):
         inode_id: str | None = None,
     ) -> int:
         run_id = scan_run_id if scan_run_id is not None else self.ensure_scan()
-        filename = name if name is not None else path.rsplit("\\", 1)[-1]
-        extension = (
-            ext
-            if ext is not None
-            else os.path.splitext(filename)[1].lower()
+        mtime_value = _iso(mtime)
+        return helpers.insert_file_row(
+            self.connection,
+            path,
+            run_id=run_id,
+            size_bytes=size,
+            inode_id=inode_id,
+            mtime_utc=mtime_value,
+            ctime_utc=mtime_value,
+            full_hash=full,
+            partial_hash=partial,
+            filename=name,
+            drive_label=drive_label,
+            rel_path=path,
+            status=status,
+            ext=ext,
         )
-        parent = path.rsplit("\\", 1)[0] if "\\" in path else ""
-        cursor = self.connection.execute(
-            "INSERT INTO files ("
-            "drive_serial, drive_label, rel_path, abs_path, parent_dir, "
-            "filename, ext, size_bytes, mtime_utc, ctime_utc, inode_id, nlink, "
-            "is_reparse, partial_hash, full_hash, scan_run_id, status"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?)",
-            (
-                None,
-                drive_label,
-                path,
-                path,
-                parent,
-                filename,
-                extension,
-                size,
-                _iso(mtime),
-                _iso(mtime),
-                inode_id,
-                partial,
-                full,
-                run_id,
-                status,
-            ),
-        )
-        self.connection.commit()
-        return int(cursor.lastrowid)
 
     def add_group(
         self, full_hash: str, *, size: int = 100, file_count: int = 2
@@ -610,7 +594,7 @@ class PaginationAndInvalidParamTests(LookupTestCase):
 class SafetyFilteringTests(LookupTestCase):
     def test_protected_secret_and_missing_rows_are_never_returned(self) -> None:
         ok_id = self.add_file(r"E:\Archive\ok.txt")
-        self.add_file(r"C:\Windows\System32\cmd.exe")
+        self.add_file(helpers.host_protected_path("cmd.exe"))
         self.add_file(r"E:\Archive\.env")
         self.add_file(r"E:\Archive\repo\.git\config")
         blocked_id = self.add_file(r"E:\Archive\blocked.txt")
@@ -672,25 +656,41 @@ class SafetyFilteringTests(LookupTestCase):
 
     def test_blocked_by_guardrail_is_not_a_file_status_in_schema(self) -> None:
         self.add_file(r"E:\Archive\ok.txt")
-        with self.assertRaises(sqlite3.IntegrityError):
+        identity = helpers.file_identity_columns(
+            r"E:\Archive\bad.txt", r"E:\Archive\bad.txt"
+        )
+        columns = [
+            *identity,
+            "parent_dir",
+            "filename",
+            "ext",
+            "size_bytes",
+            "mtime_utc",
+            "ctime_utc",
+            "scan_run_id",
+            "status",
+        ]
+        values = [
+            *identity.values(),
+            r"E:\Archive",
+            "bad.txt",
+            ".txt",
+            1,
+            _iso(NOW),
+            _iso(NOW),
+            self.ensure_scan(),
+            "blocked_by_guardrail",
+        ]
+        placeholders = ", ".join("?" for _ in columns)
+        with self.assertRaises(sqlite3.IntegrityError) as caught:
             self.connection.execute(
-                "INSERT INTO files ("
-                "rel_path, abs_path, parent_dir, filename, ext, size_bytes, "
-                "mtime_utc, ctime_utc, scan_run_id, status"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    r"E:\Archive\bad.txt",
-                    r"E:\Archive\bad.txt",
-                    r"E:\Archive",
-                    "bad.txt",
-                    ".txt",
-                    1,
-                    _iso(NOW),
-                    _iso(NOW),
-                    self.ensure_scan(),
-                    "blocked_by_guardrail",
-                ),
+                f"INSERT INTO files ({', '.join(columns)}) VALUES ({placeholders})",
+                values,
             )
+        self.assertEqual(
+            caught.exception.sqlite_errorname, "SQLITE_CONSTRAINT_CHECK"
+        )
+        self.assertIn("status", str(caught.exception))
         self.connection.rollback()
 
 

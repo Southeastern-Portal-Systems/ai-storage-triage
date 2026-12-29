@@ -200,27 +200,18 @@ class SidecarTestCase(unittest.TestCase):
         confidence: float = 0.95,
     ) -> int:
         assert self.connection is not None
-        cursor = self.connection.execute(
-            "INSERT INTO quarantine_actions ("
-            "batch_id, file_id, original_path, quarantine_path, size_bytes, "
-            "decision_source, confidence, reason, status, moved_at, sha256"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                batch_id,
-                file_id,
-                original_path,
-                quarantine_path,
-                size_bytes,
-                source,
-                confidence,
-                "fixture quarantine action",
-                status,
-                FIXTURE_TS,
-                None,
-            ),
+        return helpers.insert_quarantine_action_row(
+            self.connection,
+            file_id,
+            original_path=original_path,
+            batch_id=batch_id,
+            quarantine_path=quarantine_path,
+            status=status,
+            size_bytes=size_bytes,
+            source=source,
+            confidence=confidence,
+            moved_at=FIXTURE_TS,
         )
-        self.connection.commit()
-        return int(cursor.lastrowid)
 
     def table_counts(self) -> dict[str, int]:
         connection = self.connection

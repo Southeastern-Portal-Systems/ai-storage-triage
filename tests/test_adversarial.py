@@ -37,8 +37,10 @@ import triage_server as server
 from tests.helpers import (
     create_junction,
     insert_file_row,
+    insert_quarantine_action_row,
     insert_scan_run,
     remove_junction,
+    set_file_path,
     synthetic_drives,
     utc_days_ago,
 )
@@ -272,32 +274,24 @@ def add_action(
         default_serial_for(drive) if drive_serial is _AUTO else drive_serial
     )
     moved_value = moved_at or schema.to_utc_iso(NOW.timestamp()) or schema.utc_now_iso()
-    cursor = connection.execute(
-        "INSERT INTO quarantine_actions ("
-        "batch_id, file_id, original_path, quarantine_path, size_bytes, "
-        "decision_source, confidence, reason, status, moved_at, sha256, "
-        "drive_root, drive_serial, quarantine_root, batch_rel_path"
-        ") VALUES (?, NULL, ?, ?, ?, 'operator', 1.0, 'fixture', ?, ?, ?, "
-        "?, ?, ?, ?)",
-        (
-            batch_id,
-            original_path,
-            quarantine_path,
-            size_bytes,
-            status,
-            moved_value,
-            sha256,
-            resolved_root,
-            resolved_serial,
-            resolved_qroot,
-            resolved_rel,
-        ),
+    return insert_quarantine_action_row(
+        connection,
+        None,
+        original_path=original_path,
+        batch_id=batch_id,
+        moved_at=moved_value,
+        quarantine_path=quarantine_path,
+        status=status,
+        size_bytes=size_bytes,
+        source="operator",
+        confidence=1.0,
+        reason="fixture",
+        sha256=sha256,
+        drive_root=resolved_root,
+        drive_serial=resolved_serial,
+        quarantine_root=resolved_qroot,
+        batch_rel_path=resolved_rel,
     )
-    connection.commit()
-    action_id = cursor.lastrowid
-    if action_id is None:
-        raise RuntimeError("SQLite did not return an action id")
-    return int(action_id)
 
 
 def selection_binding(connection: sqlite3.Connection, decision_id: int) -> dict[str, object]:
@@ -813,9 +807,11 @@ class AdversarialTestCase(unittest.TestCase):
         # The executor must refuse database-forged ADS/reserved source forms too.
         path = write_file(self.drive, "Archive/validator-victim.txt", b"victim")
         ads_id = add_decision(self.connection, self.run_id, self.drive, path)
-        self.connection.execute(
-            "UPDATE files SET abs_path = ? WHERE file_id = ?",
-            (str(path) + ":stream", ads_id),
+        set_file_path(
+            self.connection,
+            ads_id,
+            str(path) + ":stream",
+            rel_path=path,
         )
         reserved_id = add_decision(
             self.connection,

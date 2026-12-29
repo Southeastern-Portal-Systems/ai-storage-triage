@@ -26,6 +26,8 @@ import triage_schema as schema
 from tests.helpers import (
     DUPLICATE_PAYLOAD,
     create_junction,
+    file_identity_columns,
+    insert_file_row,
     remove_junction,
     synthetic_drives,
 )
@@ -33,6 +35,7 @@ from tests.helpers import (
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CONFIG_PATH = REPO_ROOT / "config" / "triage.config.json"
 FIXTURE_PARENT = REPO_ROOT / ".runtime" / "test-tmp"
+SCHEMA_V4_PATH = Path(__file__).resolve().parent / "fixtures" / "schema_v4.sql"
 
 PROTECTED_NAMES = {".env", ".git", ".ssh", "AppData", "Windows", "known_hosts", "session.tmp"}
 
@@ -161,6 +164,8 @@ class SchemaTests(DatabaseTestCase):
             "scan_run_id",
             "status",
             "content_generation",
+            "path_key",
+            "rel_path_key",
         }
         self.assertEqual(columns, expected)
 
@@ -173,11 +178,12 @@ class SchemaTests(DatabaseTestCase):
             "idx_files_full_hash",
             "idx_files_parent_dir",
             "idx_files_status",
-            "ux_files_volume_rel_path",
+            "ux_files_path_key",
+            "ux_files_volume_rel_path_key",
         ):
             self.assertIn(required, indexes)
 
-    def test_v1_database_upgrades_additively_to_v4(self) -> None:
+    def test_v1_database_upgrades_additively_to_v5(self) -> None:
         legacy_path = self.db_path.parent / "legacy-v1.sqlite3"
         legacy = sqlite3.connect(legacy_path)
         legacy.executescript(
@@ -300,7 +306,7 @@ class SchemaTests(DatabaseTestCase):
 
         upgraded = schema.connect_database(legacy_path)
         self.addCleanup(upgraded.close)
-        self.assertEqual(schema.schema_version(upgraded), 4)
+        self.assertEqual(schema.schema_version(upgraded), 5)
         schema.verify_schema(upgraded)
         checkpoint_tables = {
             row["name"]
@@ -319,7 +325,12 @@ class SchemaTests(DatabaseTestCase):
         file_columns = {
             row["name"] for row in upgraded.execute("PRAGMA table_info('files')")
         }
-        self.assertIn("content_generation", file_columns)
+        for column in ("content_generation", "path_key", "rel_path_key"):
+            self.assertIn(column, file_columns)
+        run_columns = {
+            row["name"] for row in upgraded.execute("PRAGMA table_info('scan_runs')")
+        }
+        self.assertIn("platform", run_columns)
         action_columns = {
             row["name"] for row in upgraded.execute("PRAGMA table_info('quarantine_actions')")
         }
@@ -381,15 +392,23 @@ class SchemaTests(DatabaseTestCase):
             "SELECT * FROM files WHERE file_id = 1"
         ).fetchone()
         self.assertEqual(legacy_file["content_generation"], 1)
+        self.assertTrue(legacy_file["path_key"])
+        self.assertTrue(legacy_file["rel_path_key"])
+        self.assertEqual(
+            upgraded.execute(
+                "SELECT platform FROM scan_runs WHERE run_id = 1"
+            ).fetchone()["platform"],
+            "windows",
+        )
 
         schema.initialize_schema(upgraded)
-        self.assertEqual(schema.schema_version(upgraded), 4)
+        self.assertEqual(schema.schema_version(upgraded), 5)
         preserved = upgraded.execute(
             "SELECT COUNT(*) FROM quarantine_actions WHERE batch_id = 'batch-v1'"
         ).fetchone()[0]
         self.assertEqual(preserved, 1)
 
-    def test_v2_database_upgrades_additively_to_v4(self) -> None:
+    def test_v2_database_upgrades_additively_to_v5(self) -> None:
         legacy_path = self.db_path.parent / "legacy-v2.sqlite3"
         legacy = sqlite3.connect(legacy_path)
         legacy.executescript(
@@ -534,7 +553,7 @@ class SchemaTests(DatabaseTestCase):
 
         upgraded = schema.connect_database(legacy_path)
         self.addCleanup(upgraded.close)
-        self.assertEqual(schema.schema_version(upgraded), 4)
+        self.assertEqual(schema.schema_version(upgraded), 5)
         schema.verify_schema(upgraded)
 
         file_row = upgraded.execute(
@@ -542,6 +561,8 @@ class SchemaTests(DatabaseTestCase):
         ).fetchone()
         self.assertEqual(file_row["content_generation"], 1)
         self.assertEqual(file_row["full_hash"], "hash-v2")
+        self.assertTrue(file_row["path_key"])
+        self.assertTrue(file_row["rel_path_key"])
         decision = upgraded.execute(
             "SELECT * FROM triage_decisions WHERE file_id = 1"
         ).fetchone()
@@ -551,22 +572,286 @@ class SchemaTests(DatabaseTestCase):
         self.assertIsNone(decision["source_content_identity"])
 
         schema.initialize_schema(upgraded)
-        self.assertEqual(schema.schema_version(upgraded), 4)
+        self.assertEqual(schema.schema_version(upgraded), 5)
         self.assertEqual(
             upgraded.execute("SELECT COUNT(*) FROM files").fetchone()[0], 1
         )
 
     def test_foreign_key_and_status_constraints_are_enforced(self) -> None:
-        with self.assertRaises(sqlite3.IntegrityError):
+        identity = file_identity_columns(r"C:\a", "a")
+        columns = [
+            *identity,
+            "parent_dir",
+            "filename",
+            "ext",
+            "size_bytes",
+            "mtime_utc",
+            "ctime_utc",
+            "scan_run_id",
+        ]
+        values = [
+            *identity.values(),
+            "C:\\",
+            "a",
+            "",
+            1,
+            "now",
+            "now",
+            999,
+        ]
+        placeholders = ", ".join("?" for _ in columns)
+        with self.assertRaises(sqlite3.IntegrityError) as caught:
             self.connection.execute(
-                "INSERT INTO files (rel_path, abs_path, parent_dir, filename, ext, "
-                "size_bytes, mtime_utc, ctime_utc, scan_run_id) "
-                "VALUES ('a', 'C:\\a', 'C:\\', 'a', '', 1, 'now', 'now', 999)"
+                f"INSERT INTO files ({', '.join(columns)}) VALUES ({placeholders})",
+                values,
             )
+        self.assertEqual(
+            caught.exception.sqlite_errorname, "SQLITE_CONSTRAINT_FOREIGNKEY"
+        )
         with self.assertRaises(sqlite3.IntegrityError):
             self.connection.execute(
                 "INSERT INTO scan_runs (started_at, status) VALUES ('now', 'bogus')"
             )
+
+
+class SchemaV4MigrationTest(DatabaseTestCase):
+    """Slice 4d: a populated v4 database migrates to v5 on ``connect_database``."""
+
+    def _build_v4_database(self) -> Path:
+        path = self.db_path.parent / "populated-v4.sqlite3"
+        legacy = sqlite3.connect(path)
+        try:
+            legacy.executescript(SCHEMA_V4_PATH.read_text(encoding="utf-8"))
+            legacy.execute(
+                "INSERT INTO schema_meta(key, value) VALUES ('schema_version', '4')"
+            )
+            legacy.execute(
+                "INSERT INTO scan_runs(run_id, started_at, status) "
+                "VALUES (1, '2026-01-01T00:00:00.000000Z', 'completed')"
+            )
+            legacy.execute(
+                "INSERT INTO files (file_id, rel_path, abs_path, parent_dir, filename, "
+                "size_bytes, mtime_utc, ctime_utc, scan_run_id) VALUES "
+                "(1, 'Old\\a.txt', 'C:\\Old\\a.txt', 'C:\\Old', 'a.txt', 3, "
+                "'2026-01-01T00:00:00.000000Z', '2026-01-01T00:00:00.000000Z', 1)"
+            )
+            legacy.execute(
+                "INSERT INTO quarantine_actions (batch_id, file_id, original_path, "
+                "quarantine_path, size_bytes, decision_source, confidence, reason, "
+                "status, moved_at) VALUES ('batch-v4', 1, 'C:\\Old\\a.txt', "
+                "'C:\\_QUARANTINE\\batch-v4\\Old\\a.txt', 3, 'rule', 1.0, 'legacy', "
+                "'quarantined', '2026-01-01T00:00:00.000000Z')"
+            )
+            legacy.execute("PRAGMA user_version = 4")
+            legacy.commit()
+        finally:
+            legacy.close()
+        return path
+
+    def test_v4_database_backs_up_and_migrates_to_v5(self) -> None:
+        path = self._build_v4_database()
+        upgraded = schema.connect_database(path)
+        self.addCleanup(upgraded.close)
+
+        self.assertEqual(schema.schema_version(upgraded), 5)
+        schema.verify_schema(upgraded)
+        backups = sorted(path.parent.glob("*.pre-v5-*.sqlite3"))
+        self.assertEqual(len(backups), 1)
+        self.assertGreater(backups[0].stat().st_size, 0)
+
+        file_row = upgraded.execute(
+            "SELECT * FROM files WHERE file_id = 1"
+        ).fetchone()
+        self.assertTrue(file_row["path_key"])
+        self.assertTrue(file_row["rel_path_key"])
+        self.assertEqual(
+            upgraded.execute(
+                "SELECT platform FROM scan_runs WHERE run_id = 1"
+            ).fetchone()["platform"],
+            "windows",
+        )
+        action_indexes = {
+            row["name"]
+            for row in upgraded.execute("PRAGMA index_list('quarantine_actions')")
+        }
+        self.assertIn("ux_quarantine_actions_live_path", action_indexes)
+        file_indexes = {
+            row["name"] for row in upgraded.execute("PRAGMA index_list('files')")
+        }
+        self.assertIn("ux_files_path_key", file_indexes)
+        self.assertNotIn("ux_files_volume_rel_path", file_indexes)
+        self.assertEqual(
+            upgraded.execute(
+                "SELECT COUNT(*) FROM quarantine_actions WHERE batch_id = 'batch-v4'"
+            ).fetchone()[0],
+            1,
+        )
+
+    def test_corrupt_and_newer_databases_raise_and_close(self) -> None:
+        corrupt = self.db_path.parent / "corrupt.sqlite3"
+        corrupt.write_bytes(b"not a sqlite database\n" * 200)
+        with self.assertRaises(schema.SchemaMigrationError):
+            schema.connect_database(corrupt)
+        os.replace(corrupt, corrupt.with_name("corrupt.moved"))
+
+        newer = self.db_path.parent / "newer.sqlite3"
+        schema.connect_database(newer).close()
+        raw = sqlite3.connect(newer)
+        try:
+            raw.execute("PRAGMA user_version = 6")
+            raw.commit()
+        finally:
+            raw.close()
+        with self.assertRaises(schema.SchemaMigrationError):
+            schema.connect_database(newer)
+        os.replace(newer, newer.with_name("newer.moved"))
+
+
+class ScannerPlatformKeyTest(DatabaseTestCase):
+    """Slice 4d: a scan records its platform and binds both identity keys."""
+
+    def test_scan_records_platform_and_keys_and_rescan_is_idempotent(self) -> None:
+        with synthetic_drives() as fixtures:
+            stats = self.scan_all(fixtures)
+            self.assertEqual(stats.status, "completed")
+            run = self.connection.execute(
+                "SELECT platform, roots_json FROM scan_runs WHERE run_id = ?",
+                (stats.run_id,),
+            ).fetchone()
+            self.assertEqual(run["platform"], "windows")
+            self.assertEqual(
+                {entry.get("platform") for entry in json.loads(run["roots_json"])},
+                {"windows"},
+            )
+            missing_keys = self.connection.execute(
+                "SELECT COUNT(*) FROM files WHERE path_key IS NULL OR path_key = '' "
+                "OR rel_path_key IS NULL OR rel_path_key = ''"
+            ).fetchone()[0]
+            self.assertEqual(missing_keys, 0)
+            before = self.connection.execute(
+                "SELECT COUNT(*) FROM files"
+            ).fetchone()[0]
+
+            again = self.scan_all(fixtures)
+            self.assertEqual(again.inserted, 0)
+            self.assertEqual(again.updated, 0)
+            self.assertEqual(again.unchanged, before)
+            self.assertEqual(
+                self.connection.execute("SELECT COUNT(*) FROM files").fetchone()[0],
+                before,
+            )
+
+
+class CaseSensitivePathTest(DatabaseTestCase):
+    """M2.2c: keys keep POSIX case variants distinct and fold them on Windows."""
+
+    @staticmethod
+    def _record(abs_path: str, rel_path: str, kind: str) -> scanner._FileRecord:
+        return scanner._FileRecord(
+            drive_serial=None,
+            drive_label=None,
+            rel_path=rel_path,
+            abs_path=abs_path,
+            parent_dir=os.path.dirname(abs_path),
+            filename=os.path.basename(abs_path),
+            ext=".txt",
+            size_bytes=1,
+            mtime_utc="2026-01-01T00:00:00.000000Z",
+            ctime_utc="2026-01-01T00:00:00.000000Z",
+            inode_id=None,
+            nlink=1,
+            path_key=schema.compute_path_key(abs_path, kind),
+            rel_path_key=schema.compute_rel_path_key(rel_path, kind),
+        )
+
+    def _posix_run(self) -> int:
+        cursor = self.connection.execute(
+            "INSERT INTO scan_runs (started_at, status, platform) "
+            "VALUES ('2026-01-01T00:00:00.000000Z', 'running', 'posix')"
+        )
+        run_id = int(cursor.lastrowid)
+        self.connection.execute(
+            "INSERT INTO scan_checkpoints "
+            "(run_id, status, phase, created_at, updated_at) "
+            "VALUES (?, 'running', 'reconciling', 'x', 'x')",
+            (run_id,),
+        )
+        self.connection.commit()
+        return run_id
+
+    def test_posix_case_variants_coexist_and_both_survive_reconciliation(self) -> None:
+        root = str(self.db_path.parent / "loose")
+        upper = os.path.join(root, "Report.txt")
+        lower = os.path.join(root, "report.txt")
+        run_id = self._posix_run()
+        upper_id = insert_file_row(self.connection, upper, run_id=run_id)
+        lower_id = insert_file_row(self.connection, lower, run_id=run_id)
+
+        rows = self.connection.execute(
+            "SELECT file_id, path_key, rel_path_key, status FROM files ORDER BY file_id"
+        ).fetchall()
+        self.assertEqual([row["file_id"] for row in rows], [upper_id, lower_id])
+        self.assertNotEqual(rows[0]["path_key"], rows[1]["path_key"])
+        self.assertNotEqual(rows[0]["rel_path_key"], rows[1]["rel_path_key"])
+
+        inventory = scanner.InventoryScanner(self.connection, platform_kind="posix")
+        self.assertEqual(
+            inventory._find_existing(
+                self._record(upper, "Report.txt", "posix")
+            )["file_id"],
+            upper_id,
+        )
+        self.assertEqual(
+            inventory._find_existing(
+                self._record(lower, "report.txt", "posix")
+            )["file_id"],
+            lower_id,
+        )
+
+        # A real POSIX scan records each exact path in scan_seen_paths, so neither
+        # case variant marks the other missing.
+        for path in (upper, lower):
+            self.connection.execute(
+                "INSERT INTO scan_seen_paths (run_id, path_key, abs_path) "
+                "VALUES (?, ?, ?)",
+                (run_id, schema.compute_path_key(path, "posix"), path),
+            )
+        state = scanner._RunState(
+            run_id=run_id,
+            roots=(root,),
+            root_entries=(),
+            volumes={},
+            stats=scanner.ScanStats(run_id=run_id, roots=(root,)),
+            scanned_roots=[root],
+        )
+        inventory._reconcile_missing(state, None, 0.0, False)
+        self.assertEqual(
+            self.connection.execute(
+                "SELECT COUNT(*) FROM files WHERE status = 'missing'"
+            ).fetchone()[0],
+            0,
+        )
+
+    def test_windows_case_variants_fold_to_one_row(self) -> None:
+        root = str(self.db_path.parent / "loose")
+        upper = os.path.join(root, "Report.txt")
+        lower = os.path.join(root, "report.txt")
+        cursor = self.connection.execute(
+            "INSERT INTO scan_runs (started_at, status, platform) "
+            "VALUES ('2026-01-01T00:00:00.000000Z', 'running', 'windows')"
+        )
+        run_id = int(cursor.lastrowid)
+        self.connection.commit()
+        insert_file_row(self.connection, upper, run_id=run_id)
+        with self.assertRaises(sqlite3.IntegrityError) as caught:
+            insert_file_row(self.connection, lower, run_id=run_id)
+        self.assertEqual(
+            caught.exception.sqlite_errorname, "SQLITE_CONSTRAINT_UNIQUE"
+        )
+        self.connection.rollback()
+        self.assertEqual(
+            self.connection.execute("SELECT COUNT(*) FROM files").fetchone()[0], 1
+        )
 
 
 class ScannerInventoryTests(DatabaseTestCase):
@@ -734,6 +1019,10 @@ class ScannerInventoryTests(DatabaseTestCase):
             ]
             for name in artifact_names:
                 (fixtures.c_mock / name).write_bytes(b"synthetic database artifact")
+            backup = (
+                fixtures.c_mock / "triage-state.pre-v5-20261229T000000000000Z.sqlite3"
+            )
+            backup.write_bytes(b"synthetic pre-v5 backup")
             settings = scanner.ScanSettings(database_path=str(db_base))
             inventory = scanner.InventoryScanner(
                 self.connection,
@@ -750,6 +1039,7 @@ class ScannerInventoryTests(DatabaseTestCase):
             self.assertIn("README.md", filenames)
             for name in artifact_names:
                 self.assertNotIn(name, filenames)
+            self.assertNotIn(backup.name, filenames)
 
     def test_connection_database_artifacts_are_excluded_from_scan(self) -> None:
         with synthetic_drives() as fixtures:

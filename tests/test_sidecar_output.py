@@ -19,6 +19,7 @@ from tests.sidecar_fixtures import (
     FIXTURE_TS,
     SidecarTestCase,
     _sha256_file,
+    helpers,
 )
 
 
@@ -90,7 +91,7 @@ class OutputSafetyTests(SidecarTestCase):
                 "--db",
                 str(self.db_path),
                 "--output",
-                r"C:\Windows\System32\sidecar.json",
+                helpers.host_protected_path("sidecar.json"),
             ]
         )
         self.assertEqual(code, 1)
@@ -231,24 +232,18 @@ class SnapshotConsistencyTests(SidecarTestCase):
                             "SELECT last_insert_rowid()"
                         ).fetchone()[0]
                     )
-                    writer.execute(
-                        "INSERT INTO files (drive_serial, rel_path, abs_path, "
-                        "parent_dir, filename, ext, size_bytes, mtime_utc, "
-                        "ctime_utc, scan_run_id) "
-                        "VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?)",
-                        (
-                            "VOL-E-0002",
-                            r"Archive\new.txt",
-                            r"E:\Archive\new.txt",
-                            r"E:\Archive",
-                            "new.txt",
-                            10,
-                            "2026-12-24T12:00:00.000000Z",
-                            "2026-12-24T12:00:00.000000Z",
-                            new_run,
-                        ),
+                    helpers.insert_file_row(
+                        writer,
+                        r"E:\Archive\new.txt",
+                        run_id=new_run,
+                        drive_serial="VOL-E-0002",
+                        rel_path=r"Archive\new.txt",
+                        filename="new.txt",
+                        ext="",
+                        size_bytes=10,
+                        mtime_utc="2026-12-24T12:00:00.000000Z",
+                        ctime_utc="2026-12-24T12:00:00.000000Z",
                     )
-                    writer.commit()
                 finally:
                     writer.close()
             return original_latest_scan(connection)
