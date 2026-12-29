@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import triage_guardrails as guardrails
+import triage_platform
 import triage_schema as schema
 
 from triage_executor_models import (
@@ -37,6 +38,48 @@ def _journal_path_key(value: Any) -> str | None:
         return guardrails.normalize_path(value)
     except (TypeError, ValueError):
         return None
+
+
+def _quarantine_platform_kind(
+    connection: sqlite3.Connection, file_id: int | None
+) -> str:
+    """The key kind a ``quarantine_actions`` write must use (Slice 4f).
+
+    A linked file decides: its ``scan_runs.platform`` is the recorded kind, and
+    ``NULL`` resolves to ``windows`` exactly as the trigger does.  An orphan write
+    (``file_id`` is ``NULL``) may use either form, so it takes this host's kind.
+    An unrecognised platform fails closed instead of guessing.
+    """
+
+    if file_id is None:
+        return triage_platform.platform_kind()
+    row = connection.execute(
+        "SELECT r.platform FROM files f "
+        "JOIN scan_runs r ON r.run_id = f.scan_run_id WHERE f.file_id = ?",
+        (int(file_id),),
+    ).fetchone()
+    stored = None if row is None else row[0]
+    if stored is None:
+        return triage_platform.PLATFORM_WINDOWS
+    if stored not in (
+        triage_platform.PLATFORM_WINDOWS,
+        triage_platform.PLATFORM_POSIX,
+    ):
+        raise triage_platform.PlatformError(
+            f"scan platform {stored!r} cannot derive a quarantine path key"
+        )
+    return str(stored)
+
+
+def _quarantine_original_path_key(
+    connection: sqlite3.Connection,
+    file_id: int | None,
+    original_path: str | os.PathLike[str],
+) -> str:
+    """Compute ``original_path_key`` exactly as the v5 trigger validates it."""
+
+    kind = _quarantine_platform_kind(connection, file_id)
+    return schema.compute_path_key(os.fspath(original_path), kind)
 
 def _journal_conflict_index(
     connection: sqlite3.Connection, *, exclude_journal_id: int | None = None
@@ -375,17 +418,21 @@ def _finalize_move_audit(
     batch_rel_path: str,
     now_iso: str,
 ) -> int:
+    original_path_key = _quarantine_original_path_key(
+        connection, file_id, original_path
+    )
     with connection:
         cursor = connection.execute(
             "INSERT INTO quarantine_actions ("
-            "batch_id, file_id, original_path, quarantine_path, size_bytes, "
-            "decision_source, confidence, reason, status, moved_at, sha256, "
-            "drive_root, drive_serial, quarantine_root, batch_rel_path"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'quarantined', ?, ?, ?, ?, ?, ?)",
+            "batch_id, file_id, original_path, original_path_key, quarantine_path, "
+            "size_bytes, decision_source, confidence, reason, status, moved_at, "
+            "sha256, drive_root, drive_serial, quarantine_root, batch_rel_path"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'quarantined', ?, ?, ?, ?, ?, ?)",
             (
                 batch_id,
                 file_id,
                 original_path,
+                original_path_key,
                 quarantine_path,
                 size_bytes,
                 decision_source,

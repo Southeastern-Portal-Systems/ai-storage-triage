@@ -516,38 +516,74 @@ def insert_quarantine_action_row(
     drive_serial: str | None = None,
     quarantine_root: str | os.PathLike[str] | None = None,
     batch_rel_path: str | os.PathLike[str] | None = None,
+    original_path_key: str | None = None,
+    platform_kind: str | None = None,
 ) -> int:
     """Insert one synthetic ``quarantine_actions`` row and return its id.
 
     The four volume-identity columns default to ``NULL``; a fixture that already
-    models a batch passes them explicitly.  Slice 4f extends this helper to also
-    bind ``original_path_key``; every direct insert site calls it so the key
-    trigger never surprises a fixture.
+    models a batch passes them explicitly.  Slice 4f binds ``original_path_key`` so
+    the v5 key trigger accepts the row: an explicit ``original_path_key`` is bound
+    verbatim (for a deliberate bad-key case), otherwise the key is computed with the
+    explicit ``platform_kind``, else the linked file's recorded ``scan_runs.platform``,
+    else ``windows``.  The column is added to the statement only when
+    ``quarantine_actions`` has it, so the helper still works on a v4 database.
     """
 
+    original = os.fspath(original_path)
+    columns = [
+        "batch_id",
+        "file_id",
+        "original_path",
+        "quarantine_path",
+        "size_bytes",
+        "decision_source",
+        "confidence",
+        "reason",
+        "status",
+        "moved_at",
+        "sha256",
+        "drive_root",
+        "drive_serial",
+        "quarantine_root",
+        "batch_rel_path",
+    ]
+    values = [
+        batch_id,
+        file_id,
+        original,
+        os.fspath(quarantine_path),
+        size_bytes,
+        source,
+        confidence,
+        reason,
+        status,
+        moved_at,
+        sha256,
+        os.fspath(drive_root) if drive_root is not None else None,
+        drive_serial,
+        os.fspath(quarantine_root) if quarantine_root is not None else None,
+        os.fspath(batch_rel_path) if batch_rel_path is not None else None,
+    ]
+    action_columns = {
+        row[1] for row in connection.execute("PRAGMA table_info('quarantine_actions')")
+    }
+    if "original_path_key" in action_columns:
+        if original_path_key is None:
+            if platform_kind is not None:
+                kind = platform_kind
+            elif file_id is not None:
+                kind = _file_platform_kind(connection, file_id)
+            else:
+                kind = "windows"
+            original_path_key = triage_schema_v5.compute_path_key(original, kind)
+        columns.append("original_path_key")
+        values.append(original_path_key)
+    placeholders = ", ".join("?" for _ in columns)
     cursor = connection.execute(
-        "INSERT INTO quarantine_actions ("
-        "batch_id, file_id, original_path, quarantine_path, size_bytes, "
-        "decision_source, confidence, reason, status, moved_at, sha256, "
-        "drive_root, drive_serial, quarantine_root, batch_rel_path"
-        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (
-            batch_id,
-            file_id,
-            os.fspath(original_path),
-            os.fspath(quarantine_path),
-            size_bytes,
-            source,
-            confidence,
-            reason,
-            status,
-            moved_at,
-            sha256,
-            os.fspath(drive_root) if drive_root is not None else None,
-            drive_serial,
-            os.fspath(quarantine_root) if quarantine_root is not None else None,
-            os.fspath(batch_rel_path) if batch_rel_path is not None else None,
-        ),
+        f"INSERT INTO quarantine_actions ({', '.join(columns)}) "
+        f"VALUES ({placeholders})",
+        values,
     )
     connection.commit()
     action_id = cursor.lastrowid

@@ -217,6 +217,25 @@ class ExecutorTestCase(unittest.TestCase):
             raise RuntimeError("SQLite did not return a group id")
         return int(group_id)
 
+    def add_run_for_platform(self, platform: str) -> int:
+        """Insert a completed run pinned to ``platform`` and return its id.
+
+        Used to exercise cross-platform quarantine identity without depending on
+        the host's own platform.
+        """
+
+        now = schema.utc_now_iso()
+        cursor = self.connection.execute(
+            "INSERT INTO scan_runs (started_at, finished_at, status, platform) "
+            "VALUES (?, ?, 'completed', ?)",
+            (now, now, platform),
+        )
+        self.connection.commit()
+        run_id = cursor.lastrowid
+        if run_id is None:
+            raise RuntimeError("SQLite did not return a scan run id")
+        return int(run_id)
+
     @staticmethod
     def digest(payload: bytes) -> str:
         return hashlib.sha256(payload).hexdigest()
@@ -2218,7 +2237,8 @@ class ExecutorTestCase(unittest.TestCase):
                 "SELECT name FROM sqlite_master WHERE type = 'index'"
             ).fetchall()
         }
-        self.assertIn("ux_quarantine_actions_live_path", indexes)
+        self.assertIn("ux_quarantine_actions_live_path_key", indexes)
+        self.assertNotIn("ux_quarantine_actions_live_path", indexes)
         self.assertEqual(
             self.connection.execute("PRAGMA foreign_keys").fetchone()[0], 1
         )
@@ -2290,6 +2310,114 @@ class ExecutorTestCase(unittest.TestCase):
                 ") VALUES ('batch-schema', 'move', 'prepared', '', 'now', 'now')"
             )
         self.connection.rollback()
+
+    def test_live_move_writes_a_valid_original_path_key(self) -> None:
+        path = self.write("Archive/keyed-move.bin", b"keyed move payload")
+        self.add_decision(path)
+
+        result = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-keyed-move",
+            now=NOW,
+        )
+
+        self.assertEqual(result.moved, 1)
+        action = self.actions("batch-keyed-move")[0]
+        platform = self.connection.execute(
+            "SELECT platform FROM scan_runs WHERE run_id = ?", (self.run_id,)
+        ).fetchone()["platform"]
+        self.assertTrue(action["original_path_key"])
+        self.assertEqual(
+            action["original_path_key"],
+            schema.compute_path_key(action["original_path"], platform),
+        )
+        schema.verify_schema(self.connection)
+
+    def test_crash_recovery_reconcile_binds_original_path_key(self) -> None:
+        path = self.write("Archive/reconcile-key.bin", b"reconcile key payload")
+        self.add_decision(path)
+
+        with mock.patch.object(
+            executor,
+            "_finalize_move_audit",
+            side_effect=CrashInjected("before finalize"),
+        ):
+            with self.assertRaises(CrashInjected):
+                executor.execute_quarantine(
+                    self.connection,
+                    dry_run=False,
+                    drive_root=self.drive,
+                    batch_id="batch-keyed-recovery",
+                    now=NOW,
+                )
+        self.assertEqual(self.actions("batch-keyed-recovery"), [])
+
+        reconciled = executor.reconcile_quarantine_journal(self.connection, now=NOW)
+        self.assertEqual(reconciled.items[0].phase, "moved")
+        action = self.actions("batch-keyed-recovery")[0]
+        platform = self.connection.execute(
+            "SELECT platform FROM scan_runs WHERE run_id = ?", (self.run_id,)
+        ).fetchone()["platform"]
+        self.assertTrue(action["original_path_key"])
+        self.assertEqual(
+            action["original_path_key"],
+            schema.compute_path_key(action["original_path"], platform),
+        )
+        schema.verify_schema(self.connection)
+
+    def test_posix_case_variants_quarantine_together_windows_folds(self) -> None:
+        posix_run = self.add_run_for_platform("posix")
+        upper_path = "/mnt/d/Report.txt"
+        lower_path = "/mnt/d/report.txt"
+        upper_id = insert_file_row(self.connection, upper_path, run_id=posix_run)
+        lower_id = insert_file_row(self.connection, lower_path, run_id=posix_run)
+        for file_id, original, batch in (
+            (upper_id, upper_path, "batch-posix-upper"),
+            (lower_id, lower_path, "batch-posix-lower"),
+        ):
+            insert_quarantine_action_row(
+                self.connection,
+                file_id,
+                original_path=original,
+                batch_id=batch,
+                moved_at=schema.utc_now_iso(),
+                quarantine_path=original.replace("/mnt/d/", "/mnt/q/"),
+                status="quarantined",
+            )
+        self.assertEqual(
+            self.connection.execute(
+                "SELECT COUNT(*) FROM quarantine_actions WHERE status = 'quarantined' "
+                "AND original_path IN (?, ?)",
+                (upper_path, lower_path),
+            ).fetchone()[0],
+            2,
+        )
+
+        windows_run = self.add_run_for_platform("windows")
+        windows_file = insert_file_row(
+            self.connection, "D:\\Loose\\Report.txt", run_id=windows_run
+        )
+        insert_quarantine_action_row(
+            self.connection,
+            windows_file,
+            original_path="D:\\Loose\\Report.txt",
+            batch_id="batch-win-upper",
+            moved_at=schema.utc_now_iso(),
+            quarantine_path="D:\\_QUARANTINE\\batch-win-upper\\Loose\\Report.txt",
+            status="quarantined",
+        )
+        with self.assertRaises(sqlite3.IntegrityError):
+            insert_quarantine_action_row(
+                self.connection,
+                windows_file,
+                original_path="D:\\Loose\\report.txt",
+                batch_id="batch-win-lower",
+                moved_at=schema.utc_now_iso(),
+                quarantine_path="D:\\_QUARANTINE\\batch-win-lower\\Loose\\report.txt",
+                status="quarantined",
+            )
 
     def test_move_and_purge_use_full_synchronous_and_restore(self) -> None:
         path = self.write("Archive/durable.bin", b"durable payload")

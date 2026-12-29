@@ -20,6 +20,7 @@ from triage_executor_journal_records import (
     _mark_journal_needs_operator,
     _mark_journal_terminal,
     _observe_journal_path,
+    _quarantine_original_path_key,
     _reconcile_action_hash,
     _validated_journal_paths,
     _verify_journal_file,
@@ -183,18 +184,23 @@ def _reconcile_move_entry(
         batch_rel_path = (
             relative_destination.as_posix() if relative_destination is not None else ""
         )
+        original_path_key = _quarantine_original_path_key(
+            connection, file_id, validated["original"]
+        )
         with schema.durable_write(connection):
             with connection:
                 cursor = connection.execute(
                     "INSERT INTO quarantine_actions ("
-                    "batch_id, file_id, original_path, quarantine_path, size_bytes, "
-                    "decision_source, confidence, reason, status, moved_at, sha256, "
-                    "drive_root, drive_serial, quarantine_root, batch_rel_path"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'quarantined', ?, ?, ?, ?, ?, ?)",
+                    "batch_id, file_id, original_path, original_path_key, "
+                    "quarantine_path, size_bytes, decision_source, confidence, reason, "
+                    "status, moved_at, sha256, drive_root, drive_serial, "
+                    "quarantine_root, batch_rel_path"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'quarantined', ?, ?, ?, ?, ?, ?)",
                     (
                         validated["batch_id"],
                         file_id,
                         validated["original"],
+                        original_path_key,
                         validated["quarantine"],
                         int(row["size_bytes"]),
                         str(decision["decision_source"]),

@@ -21,6 +21,7 @@ from unittest import mock
 
 import triage_guardrails as guardrails
 import triage_identity as identity
+import triage_platform
 import triage_scanner as scanner
 import triage_schema as schema
 from tests.helpers import (
@@ -674,7 +675,8 @@ class SchemaV4MigrationTest(DatabaseTestCase):
             row["name"]
             for row in upgraded.execute("PRAGMA index_list('quarantine_actions')")
         }
-        self.assertIn("ux_quarantine_actions_live_path", action_indexes)
+        self.assertIn("ux_quarantine_actions_live_path_key", action_indexes)
+        self.assertNotIn("ux_quarantine_actions_live_path", action_indexes)
         file_indexes = {
             row["name"] for row in upgraded.execute("PRAGMA index_list('files')")
         }
@@ -852,6 +854,240 @@ class CaseSensitivePathTest(DatabaseTestCase):
         self.assertEqual(
             self.connection.execute("SELECT COUNT(*) FROM files").fetchone()[0], 1
         )
+
+
+class FakePosixProfile:
+    """Minimal injected ``posix`` profile for the Slice 4e scanner tests.
+
+    It models exactly the two platform decisions the scanner consumes: the root
+    scope (with a serial) and a per-entry mount gate.  A test can make a path a
+    nested mount (``nested``), drift its device (``drifted``) or make the root
+    identity unresolvable (``unknown_roots``).  ``serial`` is what
+    ``volume_identity`` reports (the legacy resume claim); ``root_serial`` is what
+    ``begin_root`` reports, so a test can prove the Slice 4e revalidation.
+    """
+
+    kind = "posix"
+
+    def __init__(
+        self,
+        root: str | os.PathLike[str],
+        *,
+        serial: str = "UUID-TEST",
+        root_serial: str | None = None,
+        nested: tuple[str | os.PathLike[str], ...] = (),
+        drifted: tuple[str | os.PathLike[str], ...] = (),
+        unknown_roots: tuple[str | os.PathLike[str], ...] = (),
+    ) -> None:
+        self.root = os.path.abspath(os.fspath(root))
+        self.serial = serial
+        self.root_serial = serial if root_serial is None else root_serial
+        self.device = int(os.stat(self.root).st_dev)
+        self.nested = tuple(os.path.abspath(os.fspath(path)) for path in nested)
+        self.drifted = frozenset(
+            os.path.abspath(os.fspath(path)) for path in drifted
+        )
+        self.unknown_roots = frozenset(
+            os.path.abspath(os.fspath(path)) for path in unknown_roots
+        )
+        self.begin_root_calls = 0
+
+    def volume_identity(self, path: str | os.PathLike[str]) -> triage_platform.VolumeIdentity:
+        return triage_platform.VolumeIdentity(
+            self.root, self.serial, "Fake volume", "fs-uuid"
+        )
+
+    def begin_root(self, root: str) -> triage_platform.RootScope:
+        absolute = os.path.abspath(os.fspath(root))
+        self.begin_root_calls += 1
+        if absolute in self.unknown_roots:
+            raise triage_platform.MountIdentityUnknown("synthetic unknown mount")
+        return triage_platform.RootScope(
+            root=absolute,
+            mount_point=self.root,
+            mount_id=1,
+            device=self.device,
+            nested_mounts=(),
+            serial=self.root_serial,
+            kind="posix",
+        )
+
+    def check_entry(
+        self,
+        scope: triage_platform.RootScope,
+        path: str,
+        stat_result: object | None = None,
+    ) -> triage_platform.MountCheck:
+        absolute = os.path.abspath(os.fspath(path))
+        for nested in self.nested:
+            if absolute == nested or absolute.startswith(nested + os.sep):
+                return triage_platform.MountCheck(
+                    False, "nested mount point", nested
+                )
+        if absolute in self.drifted:
+            return triage_platform.MountCheck(
+                False, "device mismatch", scope.mount_point
+            )
+        device = getattr(stat_result, "st_dev", None)
+        if device is not None and int(device) != int(scope.device or 0):
+            return triage_platform.MountCheck(
+                False, "device mismatch", scope.mount_point
+            )
+        return triage_platform.MountCheck(True, "")
+
+
+class ScannerMountBoundaryTest(DatabaseTestCase):
+    """Slice 4e: a POSIX scan never crosses a mount; Windows output is unchanged."""
+
+    def make_root(self, name: str) -> Path:
+        root = Path(self._temp.name) / name
+        root.mkdir()
+        return root
+
+    def rewind_to_resume(self, run_id: int, root: Path) -> None:
+        """Turn a completed run back into a resumable one after traversal."""
+
+        self.connection.execute(
+            "UPDATE scan_checkpoints SET status = 'failed', phase = 'reconciling', "
+            "scanned_roots_json = ?, finished_at = NULL WHERE run_id = ?",
+            (json.dumps([str(root)]), run_id),
+        )
+        self.connection.execute(
+            "UPDATE scan_runs SET status = 'failed', finished_at = NULL "
+            "WHERE run_id = ?",
+            (run_id,),
+        )
+        self.connection.commit()
+
+    def test_skipped_mount_is_a_separate_bucket_and_never_inserted(self) -> None:
+        root = self.make_root("mount-drive")
+        (root / "kept.txt").write_text("kept\n", encoding="utf-8")
+        nested = root / "nested"
+        nested.mkdir()
+        (nested / "inside.txt").write_text("inside\n", encoding="utf-8")
+
+        profile = FakePosixProfile(root, nested=(nested,))
+        stats = scanner.InventoryScanner(self.connection, profile=profile).scan([root])
+
+        self.assertEqual(stats.status, "completed")
+        self.assertEqual(stats.skipped_mount, 1)
+        self.assertEqual(stats.skipped_protected, 0)
+        self.assertEqual(stats.skipped_reparse, 0)
+        names = {row["filename"] for row in self.rows("SELECT filename FROM files")}
+        self.assertEqual(names, {"kept.txt"})
+        checkpoint = self.rows(
+            "SELECT skipped_mount FROM scan_checkpoints WHERE run_id = ?",
+            (stats.run_id,),
+        )[0]
+        self.assertEqual(checkpoint["skipped_mount"], 1)
+        self.assertEqual(stats.as_dict()["skipped_mount"], 1)
+
+    def test_windows_result_omits_the_mount_bucket(self) -> None:
+        payload = scanner.ScanStats().as_dict()
+        self.assertNotIn("skipped_mount", payload)
+        self.assertIn("skipped_protected", payload)
+        posix_payload = scanner.ScanStats(platform="posix").as_dict()
+        self.assertEqual(posix_payload["skipped_mount"], 0)
+
+    def test_mid_scan_device_drift_is_skipped_and_not_inserted(self) -> None:
+        root = self.make_root("drift-drive")
+        (root / "stable.txt").write_text("stable\n", encoding="utf-8")
+        drifted = root / "drifted.txt"
+        drifted.write_text("drifted\n", encoding="utf-8")
+
+        profile = FakePosixProfile(root, drifted=(drifted,))
+        stats = scanner.InventoryScanner(self.connection, profile=profile).scan([root])
+
+        self.assertEqual(stats.skipped_mount, 1)
+        self.assertEqual(stats.files_scanned, 1)
+        names = {row["filename"] for row in self.rows("SELECT filename FROM files")}
+        self.assertEqual(names, {"stable.txt"})
+
+    def test_unknown_root_identity_fails_closed_without_reconciling(self) -> None:
+        root = self.make_root("unknown-mount")
+        existing = root / "existing.txt"
+        existing.write_text("existing\n", encoding="utf-8")
+        cursor = self.connection.execute(
+            "INSERT INTO scan_runs (started_at, status, platform, roots_json) "
+            "VALUES ('2026-01-01T00:00:00.000000Z', 'completed', 'posix', ?)",
+            (
+                json.dumps(
+                    [
+                        {
+                            "path": str(root),
+                            "drive_serial": "UUID-TEST",
+                            "platform": "posix",
+                        }
+                    ]
+                ),
+            ),
+        )
+        run_id = int(cursor.lastrowid or 0)
+        self.connection.commit()
+        file_id = insert_file_row(
+            self.connection,
+            existing,
+            run_id=run_id,
+            drive_serial="UUID-TEST",
+            rel_path="existing.txt",
+        )
+
+        profile = FakePosixProfile(root, unknown_roots=(root,))
+        stats = scanner.InventoryScanner(self.connection, profile=profile).scan([root])
+
+        self.assertEqual(stats.status, "completed")
+        self.assertEqual(stats.skipped_mount, 1)
+        self.assertEqual(stats.files_scanned, 0)
+        self.assertEqual(stats.missing_marked, 0)
+        row = self.connection.execute(
+            "SELECT status FROM files WHERE file_id = ?", (file_id,)
+        ).fetchone()
+        self.assertEqual(row["status"], "active")
+
+    def test_resume_reacquires_the_scope_and_restores_skipped_mount(self) -> None:
+        root = self.make_root("resume-mount")
+        (root / "kept.txt").write_text("kept\n", encoding="utf-8")
+        nested = root / "nested"
+        nested.mkdir()
+        (nested / "inside.txt").write_text("inside\n", encoding="utf-8")
+
+        first = scanner.InventoryScanner(
+            self.connection, profile=FakePosixProfile(root, nested=(nested,))
+        ).scan([root])
+        self.assertEqual(first.skipped_mount, 1)
+        self.rewind_to_resume(first.run_id, root)
+
+        probe = FakePosixProfile(root, nested=(nested,))
+        resumed = scanner.InventoryScanner(self.connection, profile=probe).scan(
+            [root], resume_run_id=first.run_id
+        )
+
+        self.assertEqual(resumed.status, "completed")
+        self.assertEqual(resumed.skipped_mount, 1)
+        self.assertGreaterEqual(probe.begin_root_calls, 1)
+        checkpoint = self.rows(
+            "SELECT skipped_mount FROM scan_checkpoints WHERE run_id = ?",
+            (first.run_id,),
+        )[0]
+        self.assertEqual(checkpoint["skipped_mount"], 1)
+
+    def test_resume_refuses_when_the_root_scope_serial_changed(self) -> None:
+        root = self.make_root("changed-mount")
+        (root / "kept.txt").write_text("kept\n", encoding="utf-8")
+
+        first = scanner.InventoryScanner(
+            self.connection, profile=FakePosixProfile(root, serial="UUID-OLD")
+        ).scan([root])
+        self.rewind_to_resume(first.run_id, root)
+
+        # The legacy volume resolver still reports the old serial, so only the
+        # Slice 4e RootScope re-acquisition can see the swap.
+        changed = FakePosixProfile(root, serial="UUID-OLD", root_serial="UUID-NEW")
+        with self.assertRaises(scanner.ScanResumeError) as caught:
+            scanner.InventoryScanner(self.connection, profile=changed).scan(
+                [root], resume_run_id=first.run_id
+            )
+        self.assertIn("mount identity changed", str(caught.exception))
 
 
 class ScannerInventoryTests(DatabaseTestCase):

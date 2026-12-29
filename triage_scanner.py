@@ -263,6 +263,7 @@ class ScanStats:
     run_id: int = 0
     roots: tuple[str, ...] = ()
     status: str = "running"
+    platform: str = triage_platform.PLATFORM_WINDOWS
     files_scanned: int = 0
     bytes_scanned: int = 0
     inserted: int = 0
@@ -271,13 +272,14 @@ class ScanStats:
     missing_marked: int = 0
     skipped_protected: int = 0
     skipped_reparse: int = 0
+    skipped_mount: int = 0
     skipped_roots: int = 0
     hardlink_paths: int = 0
     hardlink_bytes: int = 0
     errors: int = 0
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        payload = {
             "run_id": self.run_id,
             "roots": list(self.roots),
             "status": self.status,
@@ -294,6 +296,11 @@ class ScanStats:
             "hardlink_bytes": self.hardlink_bytes,
             "errors": self.errors,
         }
+        # The mount bucket is POSIX-only (roadmap Slice 4e): a Windows scan can never
+        # produce one, so omitting the key keeps the Windows result byte-identical.
+        if self.platform == triage_platform.PLATFORM_POSIX:
+            payload["skipped_mount"] = self.skipped_mount
+        return payload
 
 
 @dataclass(frozen=True)
@@ -375,6 +382,9 @@ class _RunState:
     pending_directories: int = 0
     directories_processed: int = 0
     reconcile_last_file_id: int = 0
+    # One mount scope per root, resolved once and reused for every entry.  Scopes
+    # are runtime-only: a resume re-acquires them and revalidates the serial.
+    root_scopes: dict[int, triage_platform.RootScope] = field(default_factory=dict)
 
 
 @dataclass
@@ -433,12 +443,22 @@ class InventoryScanner:
         policy: guardrails.GuardrailPolicy | None = None,
         checkpoint_batch_size: int | None = None,
         platform_kind: str | None = None,
+        profile: triage_platform.PlatformProfile | None = None,
     ) -> None:
         self.connection = connection
-        # The scan's platform kind drives the path keys and the recorded platform.
-        # It defaults to the host kind; a test pins ``posix``/``windows`` explicitly
-        # rather than consulting ``sys.platform`` at each call site.
-        self.profile = triage_platform.get_profile(platform_kind)
+        # The scan's platform kind drives the path keys, the recorded platform and
+        # the mount boundary.  It defaults to the host kind; a test pins ``posix``/
+        # ``windows`` explicitly, or injects a synthetic profile (Slice 4e), rather
+        # than consulting ``sys.platform`` at each call site.
+        if profile is not None:
+            if platform_kind is not None and platform_kind != profile.kind:
+                raise triage_platform.PlatformError(
+                    f"profile kind {profile.kind!r} does not match the requested "
+                    f"platform_kind {platform_kind!r}"
+                )
+            self.profile = profile
+        else:
+            self.profile = triage_platform.get_profile(platform_kind)
         self.platform_kind = self.profile.kind
         self.settings = settings or ScanSettings()
         self.policy = policy if policy is not None else self.settings.policy
@@ -466,7 +486,16 @@ class InventoryScanner:
         if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
             raise ValueError("checkpoint_batch_size must be a positive integer")
         self.checkpoint_batch_size = int(batch_size)
-        self.volume_resolver: VolumeResolver = volume_resolver or resolve_volume
+        if volume_resolver is not None:
+            self.volume_resolver: VolumeResolver = volume_resolver
+        elif self.platform_kind == triage_platform.PLATFORM_POSIX:
+            # A POSIX volume's durable identity is the filesystem UUID, which only
+            # the profile resolves.  ``resolve_volume`` is the Windows serial probe
+            # and returns ``serial=None`` off Windows, which would make the run
+            # un-resumable and the stored identity claim meaningless.
+            self.volume_resolver = self.profile.volume_identity
+        else:
+            self.volume_resolver = resolve_volume
         (
             self._database_artifacts,
             self._database_backup_prefixes,
@@ -642,7 +671,9 @@ class InventoryScanner:
                 "VALUES (?, 'running', 'scanning', ?, ?)",
                 (run_id, now, now),
             )
-        stats = ScanStats(run_id=run_id, roots=root_list, status="running")
+        stats = ScanStats(
+            run_id=run_id, roots=root_list, status="running", platform=self.platform_kind
+        )
         return _RunState(
             run_id=run_id,
             roots=root_list,
@@ -684,6 +715,48 @@ class InventoryScanner:
             volumes[root] = current
         return volumes
 
+    def _reacquire_resume_scopes(
+        self,
+        roots: tuple[str, ...],
+        root_entries: tuple[dict[str, Any], ...],
+    ) -> dict[int, triage_platform.RootScope]:
+        """Re-acquire every root's :class:`RootScope` before a resume walks it.
+
+        The stored serial is only a claim from the interrupted run.  On POSIX the
+        profile re-reads mountinfo and the filesystem UUID; if either the probe
+        fails or the live UUID differs, the resume is refused rather than mixing
+        two mounts in one inventory (Slice 4e).
+        """
+
+        scopes: dict[int, triage_platform.RootScope] = {}
+        if not self._mount_gate_enabled():
+            return scopes
+        for index, (root, entry) in enumerate(zip(roots, root_entries)):
+            try:
+                scope = self.profile.begin_root(root)
+            except triage_platform.MountIdentityUnknown as error:
+                raise ScanResumeError(
+                    "cannot resume scan run: mount identity is unknown for root "
+                    f"{guardrails.redact_text(root)!r}; start a fresh scan with "
+                    "resume=False after verifying the mount"
+                ) from error
+            stored_serial = _normalized_serial(entry.get("drive_serial"))
+            current_serial = _normalized_serial(scope.serial)
+            if stored_serial is None or current_serial is None:
+                raise ScanResumeError(
+                    "cannot resume scan run: mount identity is unavailable for "
+                    f"root {guardrails.redact_text(root)!r}; start a fresh scan "
+                    "with resume=False after verifying the mount"
+                )
+            if stored_serial != current_serial:
+                raise ScanResumeError(
+                    "cannot resume scan run: mount identity changed for root "
+                    f"{guardrails.redact_text(root)!r}; start a fresh scan with "
+                    "resume=False after verifying the mount"
+                )
+            scopes[index] = scope
+        return scopes
+
     def _state_from_rows(
         self,
         run_row: sqlite3.Row,
@@ -712,6 +785,7 @@ class InventoryScanner:
             run_id=int(run_row["run_id"]),
             roots=roots,
             status="running",
+            platform=self.platform_kind,
             files_scanned=int(checkpoint_row["files_scanned"] or 0),
             bytes_scanned=int(checkpoint_row["bytes_scanned"] or 0),
             inserted=int(checkpoint_row["inserted"] or 0),
@@ -720,6 +794,7 @@ class InventoryScanner:
             missing_marked=int(checkpoint_row["missing_marked"] or 0),
             skipped_protected=int(checkpoint_row["skipped_protected"] or 0),
             skipped_reparse=int(checkpoint_row["skipped_reparse"] or 0),
+            skipped_mount=int(checkpoint_row["skipped_mount"] or 0),
             skipped_roots=int(checkpoint_row["skipped_roots"] or 0),
             hardlink_paths=int(checkpoint_row["hardlink_paths"] or 0),
             hardlink_bytes=int(checkpoint_row["hardlink_bytes"] or 0),
@@ -813,6 +888,9 @@ class InventoryScanner:
             )
         volumes = self._validated_resume_volumes(roots, root_entries)
         state = self._state_from_rows(run_row, checkpoint, volumes=volumes)
+        state.root_scopes.update(
+            self._reacquire_resume_scopes(roots, root_entries)
+        )
         now = utc_now_iso()
         with self.connection:
             self.connection.execute(
@@ -904,7 +982,8 @@ class InventoryScanner:
             "pending_directories = ?, directories_processed = ?, "
             "reconcile_last_file_id = ?, files_scanned = ?, bytes_scanned = ?, "
             "inserted = ?, updated = ?, unchanged = ?, missing_marked = ?, "
-            "skipped_protected = ?, skipped_reparse = ?, skipped_roots = ?, "
+            "skipped_protected = ?, skipped_reparse = ?, skipped_mount = ?, "
+            "skipped_roots = ?, "
             "hardlink_paths = ?, hardlink_bytes = ?, errors = ?, updated_at = ?"
         )
         params: list[Any] = [
@@ -926,6 +1005,7 @@ class InventoryScanner:
             stats.missing_marked,
             stats.skipped_protected,
             stats.skipped_reparse,
+            stats.skipped_mount,
             stats.skipped_roots,
             stats.hardlink_paths,
             stats.hardlink_bytes,
@@ -1073,6 +1153,52 @@ class InventoryScanner:
             return "reparse"
         return "protected"
 
+    def _mount_gate_enabled(self) -> bool:
+        """True when entries must stay inside the root's mount (POSIX only)."""
+
+        return self.platform_kind == triage_platform.PLATFORM_POSIX
+
+    def _root_scope(
+        self, state: _RunState, root_index: int
+    ) -> triage_platform.RootScope | None:
+        scope = state.root_scopes.get(root_index)
+        if scope is None:
+            try:
+                scope = self.profile.begin_root(state.roots[root_index])
+            except triage_platform.MountIdentityUnknown:
+                return None
+            state.root_scopes[root_index] = scope
+        return scope
+
+    def _allows_mount_entry(
+        self,
+        state: _RunState,
+        root_index: int,
+        path: str,
+        info: os.stat_result,
+    ) -> bool:
+        """Gate one entry against the root scope (Slice 4e).
+
+        Returns ``True`` on Windows without touching the profile, so the Windows
+        walk and its output are unchanged.  On POSIX a nested mount, a changed
+        ``st_dev`` or an unresolvable identity returns ``False``: the caller counts
+        it in ``skipped_mount`` and never enqueues, inserts or hashes it.
+        """
+
+        if not self._mount_gate_enabled():
+            return True
+        scope = self._root_scope(state, root_index)
+        if scope is None:
+            return False
+        check = self.profile.check_entry(scope, path, info)
+        if not check.allowed:
+            logger.debug(
+                "skipping mount boundary entry %s: %s",
+                guardrails.redact_text(str(path)),
+                guardrails.redact_text(str(check.reason)),
+            )
+        return bool(check.allowed)
+
     def _root_is_scan_eligible(
         self, root: str, volume: VolumeIdentity, stats: ScanStats
     ) -> bool:
@@ -1150,7 +1276,18 @@ class InventoryScanner:
         volume = state.volumes[root]
         with self.connection:
             state.next_root_index = index + 1
-            if self._root_is_scan_eligible(root, volume, state.stats):
+            eligible = self._root_is_scan_eligible(root, volume, state.stats)
+            if eligible and self._mount_gate_enabled():
+                try:
+                    state.root_scopes[index] = self.profile.begin_root(root)
+                except triage_platform.MountIdentityUnknown:
+                    state.stats.skipped_mount += 1
+                    logger.warning(
+                        "skipping scan root with unknown mount identity: %s",
+                        guardrails.redact_text(str(root)),
+                    )
+                    eligible = False
+            if eligible:
                 state.scanned_roots.append(root)
                 self._enqueue_directory(state, index, os.path.abspath(root))
             self._persist_state(state)
@@ -1246,6 +1383,16 @@ class InventoryScanner:
                 "skipping unsafe directory during scan: %s",
                 guardrails.redact_text(str(current_result.reason)),
             )
+            with self.connection:
+                self._clear_active(state)
+                self._persist_state(state)
+            self._emit_progress(state, progress_callback, started, resumed)
+            return
+
+        if not self._allows_mount_entry(
+            state, root_index, directory, current_result.info
+        ):
+            stats.skipped_mount += 1
             with self.connection:
                 self._clear_active(state)
                 self._persist_state(state)
@@ -1368,6 +1515,9 @@ class InventoryScanner:
             )
             return
         if result.info is None:
+            return
+        if not self._allows_mount_entry(state, root_index, path, result.info):
+            stats.skipped_mount += 1
             return
         if stat.S_ISDIR(result.info.st_mode):
             self._enqueue_directory(state, root_index, path)

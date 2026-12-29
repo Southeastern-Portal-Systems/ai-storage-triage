@@ -22,10 +22,12 @@ deliberately left ``NULL`` until computed: per the project contract, ``NULL``
 means "not computed or unknown", while ``0`` means a verified zero-byte value.
 
 The connection helper enables WAL journaling and foreign-key enforcement on every
-connection.  Schema creation and every v1-v4 upgrade now run through
-:func:`triage_schema_v5.migrate_v4_to_v5` in one transaction; the files-only shape
-(``include_quarantine=False``) is used until Slice 4f moves the quarantine writers.
-This module is the stable facade: it re-exports the v5 path-key helpers and the
+connection.  Schema creation and every v1-v4 upgrade run through
+:func:`triage_schema_v5.migrate_v4_to_v5` in one transaction.  Slice 4f turns on the
+quarantine phase (``include_quarantine=True``): ``quarantine_actions.original_path_key``,
+its live-key unique index and both key triggers are created beside the ``files`` keys,
+and the legacy ``ux_quarantine_actions_live_path`` index is dropped.  This module is the
+stable facade: it re-exports the v5 path-key helpers and the
 :class:`SchemaMigrationError` that the migration raises.
 """
 
@@ -172,17 +174,19 @@ def connect_readonly_database(
 
 
 def initialize_schema(connection: sqlite3.Connection) -> None:
-    """Create or upgrade the database to the v5 schema in one transaction.
+    """Create or upgrade the database to the complete v5 schema in one transaction.
 
     Safe to call repeatedly.  New, v1, v2, v3 and v4 databases all take the same
     ``migrate_v4_to_v5`` path; an already-complete database returns without writing.
     ``default_platform="windows"`` is deliberate (R1): a pre-v5 database could only
     have been written by a Windows build, so unannotated historical runs resolve to
-    ``windows``.  ``include_quarantine=False`` keeps the quarantine part for Slice 4f.
+    ``windows``.  ``include_quarantine=True`` adds ``quarantine_actions.original_path_key``,
+    its live-key index and both key triggers, and drops v4's ``NOCASE`` live-path index
+    (Slice 4f).
     """
 
     migrate_v4_to_v5(
-        connection, default_platform="windows", include_quarantine=False
+        connection, default_platform="windows", include_quarantine=True
     )
 
 
@@ -312,12 +316,13 @@ def schema_version(connection: sqlite3.Connection) -> int:
 
 
 def verify_schema(connection: sqlite3.Connection) -> None:
-    """Fail loudly unless ``connection`` is the complete files-only v5 schema.
+    """Fail loudly unless ``connection`` is the complete v5 schema with quarantine keys.
 
     Runs the same structure check as the migration, so the key columns, key
-    indexes, ``files`` guards and the downgrade trigger are all required, and any
-    leftover UNIQUE index over a ``NOCASE`` path column is rejected.  Raises
+    indexes, ``files`` guards, the ``quarantine_actions`` key guards and the downgrade
+    trigger are all required, and any leftover UNIQUE index over a ``NOCASE`` path
+    column (including ``ux_quarantine_actions_live_path``) is rejected.  Raises
     :class:`triage_schema_v5.SchemaMigrationError` (a ``RuntimeError``) on drift.
     """
 
-    verify_v5_schema(connection, include_quarantine=False)
+    verify_v5_schema(connection, include_quarantine=True)
