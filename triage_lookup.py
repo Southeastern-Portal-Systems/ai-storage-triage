@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 import triage_guardrails as guardrails
+import triage_platform as platform
 import triage_schema as schema
 
 MAX_PAGE_SIZE = 200
@@ -81,12 +82,47 @@ _ALLOWED_PARAMS = frozenset(
     }
 )
 
+# Windows keeps the v4 sort text byte-for-byte: ``f.abs_path`` relies on the
+# column's implicit NOCASE and the filename sort spells NOCASE out.  POSIX pins
+# the exact BINARY collation D2-C requires (roadmap §2.3.3).
 _SORT_COLUMNS = {
-    "path": "f.abs_path",
-    "name": "f.filename COLLATE NOCASE",
-    "size": "f.size_bytes",
-    "mtime": "f.mtime_utc",
+    "path": ("f.abs_path", "f.abs_path COLLATE BINARY"),
+    "name": ("f.filename COLLATE NOCASE", "f.filename COLLATE BINARY"),
+    "size": ("f.size_bytes", "f.size_bytes"),
+    "mtime": ("f.mtime_utc", "f.mtime_utc"),
 }
+
+
+def resolve_platform_kind(
+    connection: Any, platform_kind: str | None = None
+) -> str:
+    """The collation kind a read surface must use (D2-C).
+
+    An explicit ``platform_kind`` wins.  Otherwise the recorded inventory decides:
+    the newest ``scan_runs.platform``, with ``NULL`` resolving to ``windows`` (D2-A)
+    and an unrecognised stored value failing closed exactly like the v5 triggers.
+    """
+
+    if platform_kind is not None:
+        if platform_kind not in (
+            platform.PLATFORM_WINDOWS,
+            platform.PLATFORM_POSIX,
+        ):
+            raise platform.PlatformError(
+                f"unsupported platform kind: {platform_kind!r}"
+            )
+        return platform_kind
+    row = connection.execute(
+        "SELECT platform FROM scan_runs "
+        "ORDER BY COALESCE(finished_at, started_at) DESC, run_id DESC LIMIT 1"
+    ).fetchone()
+    stored = None if row is None else row[0]
+    if stored is None:
+        return platform.PLATFORM_WINDOWS
+    if stored not in (platform.PLATFORM_WINDOWS, platform.PLATFORM_POSIX):
+        raise platform.PlatformError(f"unsupported scan platform: {stored!r}")
+    return str(stored)
+
 
 _SELECT_SQL = (
     "SELECT f.file_id, f.abs_path, f.filename, f.ext, f.size_bytes, "
@@ -704,7 +740,7 @@ def _build_where(query: FindQuery, *, now: datetime) -> tuple[str, list[Any]]:
     return " WHERE " + " AND ".join(clauses), params
 
 
-def _build_order(query: FindQuery) -> str:
+def _build_order(query: FindQuery, kind: str) -> str:
     direction = "ASC" if query.order == "asc" else "DESC"
     if query.sort == "confidence":
         # Unknown confidence sorts last in either direction; NULL is never 0.
@@ -712,7 +748,8 @@ def _build_order(query: FindQuery) -> str:
             " ORDER BY (d.confidence IS NULL) ASC, "
             f"d.confidence {direction}, f.file_id ASC"
         )
-    column = _SORT_COLUMNS[query.sort]
+    windows_column, posix_column = _SORT_COLUMNS[query.sort]
+    column = windows_column if kind == platform.PLATFORM_WINDOWS else posix_column
     return f" ORDER BY {column} {direction}, f.file_id ASC"
 
 
@@ -846,6 +883,7 @@ def find_files(
     now: datetime | None = None,
     stale_after_days: float = DEFAULT_STALE_AFTER_DAYS,
     policy: guardrails.GuardrailPolicy | None = None,
+    platform_kind: str | None = None,
 ) -> dict[str, Any]:
     """Run one bounded, read-only metadata query and include freshness metadata.
 
@@ -858,12 +896,13 @@ def find_files(
 
     query = parse_find_query(params)
     current = _resolve_now(now)
+    kind = resolve_platform_kind(connection, platform_kind)
     # Validate freshness threshold before querying so bad input fails cleanly.
     freshness = inventory_freshness(
         connection, now=current, stale_after_days=stale_after_days
     )
     where, sql_params = _build_where(query, now=current)
-    sql = _SELECT_SQL + where + _build_order(query)
+    sql = _SELECT_SQL + where + _build_order(query, kind)
 
     offset = (query.page - 1) * query.page_size
     end = offset + query.page_size

@@ -27,6 +27,7 @@ import triage_executor as executor
 import triage_guardrails as guardrails
 import triage_identity as identity
 import triage_llm as llm
+import triage_lookup as lookup
 import triage_rules as rules
 import triage_scanner as scanner
 import triage_schema as schema
@@ -2667,6 +2668,185 @@ class ServerTestCase(unittest.TestCase):
         for rendered in (str(error), repr(error), repr(error.args)):
             self.assertNotIn(secret, rendered)
         self.assertNotIn(secret, json.dumps(error.as_dict()))
+
+
+class PathCollationParityTest(unittest.TestCase):
+    """D2-C: read-surface sorts follow the pinned inventory platform."""
+
+    def setUp(self) -> None:
+        FIXTURE_PARENT.mkdir(parents=True, exist_ok=True)
+        self._temp = tempfile.TemporaryDirectory(
+            prefix="triage-collation-", dir=FIXTURE_PARENT
+        )
+        self.addCleanup(self._temp.cleanup)
+        self.db_path = Path(self._temp.name) / "triage.sqlite3"
+        self.connection = schema.connect_database(self.db_path)
+        self.addCleanup(self.connection.close)
+
+    def _seed(self, platform_kind: str, names: list[str]) -> None:
+        cursor = self.connection.execute(
+            "INSERT INTO scan_runs (started_at, finished_at, status, platform) "
+            "VALUES (?, ?, 'completed', ?)",
+            (
+                "2026-12-29T00:00:00.000000Z",
+                "2026-12-29T00:00:00.000000Z",
+                platform_kind,
+            ),
+        )
+        self.connection.commit()
+        run_id = int(cursor.lastrowid)
+        for name in names:
+            insert_file_row(
+                self.connection,
+                "C:\\Archive\\" + name,
+                run_id=run_id,
+                size_bytes=1,
+                mtime_utc="2026-12-29T00:00:00.000000Z",
+            )
+
+    def test_windows_order_by_is_byte_identical_to_the_baseline(self) -> None:
+        path_query = lookup.parse_find_query({"sort": "path"})
+        name_query = lookup.parse_find_query({"sort": "name"})
+        self.assertEqual(
+            lookup._build_order(path_query, "windows"),
+            " ORDER BY f.abs_path ASC, f.file_id ASC",
+        )
+        self.assertEqual(
+            lookup._build_order(name_query, "windows"),
+            " ORDER BY f.filename COLLATE NOCASE ASC, f.file_id ASC",
+        )
+
+    def test_posix_order_by_uses_binary_collation(self) -> None:
+        path_query = lookup.parse_find_query({"sort": "path"})
+        name_query = lookup.parse_find_query({"sort": "name"})
+        self.assertEqual(
+            lookup._build_order(path_query, "posix"),
+            " ORDER BY f.abs_path COLLATE BINARY ASC, f.file_id ASC",
+        )
+        self.assertEqual(
+            lookup._build_order(name_query, "posix"),
+            " ORDER BY f.filename COLLATE BINARY ASC, f.file_id ASC",
+        )
+
+    def test_lookup_sorts_case_insensitively_on_windows_and_binary_on_posix(
+        self,
+    ) -> None:
+        self._seed("windows", ["alpha.txt", "Beta.txt", "gamma.txt"])
+        windows = lookup.find_files(
+            self.connection, {"sort": "name"}, platform_kind="windows"
+        )
+        self.assertEqual(
+            [item["name"] for item in windows["items"]],
+            ["alpha.txt", "Beta.txt", "gamma.txt"],
+        )
+        posix = lookup.find_files(
+            self.connection, {"sort": "name"}, platform_kind="posix"
+        )
+        self.assertEqual(
+            [item["name"] for item in posix["items"]],
+            ["Beta.txt", "alpha.txt", "gamma.txt"],
+        )
+
+
+class QueueCollationTests(unittest.TestCase):
+    """D2-C: the console queue and its copy lists take the same collation."""
+
+    def setUp(self) -> None:
+        FIXTURE_PARENT.mkdir(parents=True, exist_ok=True)
+        self._temp = tempfile.TemporaryDirectory(
+            prefix="triage-queue-collation-", dir=FIXTURE_PARENT
+        )
+        self.addCleanup(self._temp.cleanup)
+        self.root = Path(self._temp.name)
+        self.db_path = self.root / "triage.sqlite3"
+        self.connection = schema.connect_database(self.db_path)
+        self.addCleanup(self.connection.close)
+        self.run_id = insert_scan_run(self.connection)
+
+    def _add_file(self, name: str) -> int:
+        return insert_file_row(
+            self.connection,
+            str(self.root / name),
+            run_id=self.run_id,
+            size_bytes=64,
+            mtime_utc="2026-12-29T00:00:00.000000Z",
+        )
+
+    def _add_decision(self, file_id: int, *, group_id: int | None = None) -> None:
+        row = self.connection.execute(
+            "SELECT * FROM files WHERE file_id = ?", (file_id,)
+        ).fetchone()
+        generation, binding = identity.decision_binding(row)
+        self.connection.execute(
+            "INSERT INTO triage_decisions ("
+            "file_id, group_id, verdict, confidence, category, reason, "
+            "decision_source, status, created_at, updated_at, target_type, "
+            "source_content_generation, source_content_identity"
+            ") VALUES (?, ?, 'review', 0.4, 'ambiguous_data', 'fixture', "
+            "'llm', 'pending', ?, ?, 'file', ?, ?)",
+            (
+                file_id,
+                group_id,
+                schema.utc_now_iso(),
+                schema.utc_now_iso(),
+                generation,
+                binding,
+            ),
+        )
+        self.connection.commit()
+
+    def _duplicate_group(self) -> int:
+        group_id = self.connection.execute(
+            "INSERT INTO duplicate_groups (full_hash, size_bytes, file_count, "
+            "reclaimable_bytes, created_at, updated_at) "
+            "VALUES ('fixture', 100, 2, 100, ?, ?)",
+            (schema.utc_now_iso(), schema.utc_now_iso()),
+        ).lastrowid
+        self.connection.commit()
+        return int(group_id)
+
+    def test_queue_path_sort_follows_the_explicit_kind(self) -> None:
+        for name in ("alpha.txt", "Beta.txt", "gamma.txt"):
+            self._add_decision(self._add_file(name))
+        windows = server.query_queue(
+            self.connection,
+            {"sort": ["path"], "order": ["asc"]},
+            platform_kind="windows",
+        )
+        self.assertEqual(
+            [item["filename"] for item in windows["items"]],
+            ["alpha.txt", "Beta.txt", "gamma.txt"],
+        )
+        posix = server.query_queue(
+            self.connection,
+            {"sort": ["path"], "order": ["asc"]},
+            platform_kind="posix",
+        )
+        self.assertEqual(
+            [item["filename"] for item in posix["items"]],
+            ["Beta.txt", "alpha.txt", "gamma.txt"],
+        )
+
+    def test_group_copy_sort_follows_the_explicit_kind(self) -> None:
+        first = self._add_file("alpha.txt")
+        second = self._add_file("Beta.txt")
+        group_id = self._duplicate_group()
+        self._add_decision(first, group_id=group_id)
+        self._add_decision(second, group_id=group_id)
+        windows = server._group_payloads(
+            self.connection, [group_id], platform_kind="windows"
+        )
+        self.assertEqual(
+            [copy["filename"] for copy in windows[group_id]["copies"]],
+            ["alpha.txt", "Beta.txt"],
+        )
+        posix = server._group_payloads(
+            self.connection, [group_id], platform_kind="posix"
+        )
+        self.assertEqual(
+            [copy["filename"] for copy in posix[group_id]["copies"]],
+            ["Beta.txt", "alpha.txt"],
+        )
 
 
 if __name__ == "__main__":

@@ -59,6 +59,7 @@ import triage_executor as executor
 import triage_guardrails as guardrails
 import triage_identity as content_identity
 import triage_lookup as lookup
+import triage_platform as platform
 import triage_preview as preview
 import triage_schema as schema
 
@@ -326,11 +327,17 @@ def build_summary(connection: sqlite3.Connection) -> dict[str, Any]:
 
 
 def _group_payloads(
-    connection: sqlite3.Connection, group_ids: Iterable[int]
+    connection: sqlite3.Connection,
+    group_ids: Iterable[int],
+    *,
+    platform_kind: str | None = None,
 ) -> dict[int, dict[str, Any]]:
     ids = sorted({int(value) for value in group_ids})
     if not ids:
         return {}
+    collation = platform.path_collation(
+        lookup.resolve_platform_kind(connection, platform_kind)
+    )
     placeholders = ",".join("?" for _ in ids)
     meta = {
         int(row["group_id"]): {
@@ -352,7 +359,7 @@ def _group_payloads(
         "       f.size_bytes, f.drive_label, f.mtime_utc "
         "FROM triage_decisions d JOIN files f ON f.file_id = d.file_id "
         f"WHERE d.group_id IN ({placeholders}) AND f.status = 'active' "
-        "ORDER BY f.abs_path COLLATE NOCASE",
+        f"ORDER BY f.abs_path COLLATE {collation}",
         ids,
     ).fetchall()
     for row in rows:
@@ -454,6 +461,8 @@ def _queue_item(row: sqlite3.Row, group: dict[str, Any] | None) -> dict[str, Any
 def query_queue(
     connection: sqlite3.Connection,
     query: Mapping[str, Sequence[str]],
+    *,
+    platform_kind: str | None = None,
 ) -> dict[str, Any]:
     """Build a filtered, paginated queue response from parsed query values."""
 
@@ -499,12 +508,13 @@ def query_queue(
         maximum=MAX_PAGE_SIZE,
     )
 
+    kind = lookup.resolve_platform_kind(connection, platform_kind)
     sort = (_first(query, "sort") or "confidence").strip().lower()
     sort_columns = {
         "confidence": "d.confidence",
         "size": "f.size_bytes",
         "age": "f.mtime_utc",
-        "path": "f.abs_path COLLATE NOCASE",
+        "path": f"f.abs_path COLLATE {platform.path_collation(kind)}",
         "decision": "d.decision_id",
     }
     if sort not in sort_columns:
@@ -572,6 +582,7 @@ def query_queue(
     groups = _group_payloads(
         connection,
         (int(row["group_id"]) for row in rows if row["group_id"] is not None),
+        platform_kind=kind,
     )
     items = [
         _queue_item(row, groups.get(int(row["group_id"])) if row["group_id"] else None)

@@ -72,7 +72,7 @@ class ShapeAndNullTests(SidecarTestCase):
 
         self.assertEqual(len(payload["artifacts"]), 4)
         for artifact in payload["artifacts"]:
-            self.assertEqual(set(artifact), _ARTIFACT_KEYS)
+            self.assertEqual(set(artifact), _ARTIFACT_KEYS | {"volume_serial_kind"})
             self.assertIs(artifact["is_derived"], True)
             self.assertTrue(artifact["derivation"])
 
@@ -479,6 +479,47 @@ class ProvenanceContractTests(SidecarTestCase):
         self.assertEqual(
             second["artifacts"], first["artifacts"]
         )
+
+
+class VolumeSerialKindTests(SidecarTestCase):
+    """§2.4: every entry names its volume-identity format."""
+
+    def test_windows_run_serial_is_volume_serial(self) -> None:
+        self.seed_basic()
+        self.close_writer()
+
+        payload = self.export()
+        by_rel = {
+            artifact["raw_path"]: artifact for artifact in payload["artifacts"]
+        }
+        self.assertEqual(
+            by_rel[r"Archive\docs\report.pdf"]["volume_serial_kind"],
+            "volume-serial",
+        )
+        self.assertIsNone(
+            by_rel[r"Archive\misc\unknown.dat"]["volume_serial_kind"]
+        )
+
+    def test_posix_run_uuid_is_fs_uuid(self) -> None:
+        assert self.connection is not None
+        cursor = self.connection.execute(
+            "INSERT INTO scan_runs (started_at, finished_at, status, platform) "
+            "VALUES (?, ?, 'completed', 'posix')",
+            (FIXTURE_TS, FIXTURE_TS),
+        )
+        self.connection.commit()
+        self.run_id = int(cursor.lastrowid)
+        serial = "12345678-1234-4234-8234-123456789abc"
+        self.add_file(
+            "/mnt/triage/Archive/report.pdf",
+            rel_path="Archive/report.pdf",
+            drive_serial=serial,
+        )
+        self.close_writer()
+
+        entry = self.export()["artifacts"][0]
+        self.assertEqual(entry["volume_serial"], serial)
+        self.assertEqual(entry["volume_serial_kind"], "fs-uuid")
 
 
 if __name__ == "__main__":

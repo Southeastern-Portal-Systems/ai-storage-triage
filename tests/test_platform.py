@@ -48,25 +48,10 @@ LINUX_TEST_SOURCE = Path(__file__).resolve().parent / "test_platform_linux.py"
 
 #: The `triage-sidecar/1` artifact key set as of `8c35496`.  D3 may only add.
 PRE_CHANGE_ARTIFACT_KEYS = frozenset(
-    {
-        "category",
-        "confidence",
-        "content_generation",
-        "decision",
-        "decision_authoritative",
-        "decision_source",
-        "decision_status",
-        "decision_suppressed_reason",
-        "derivation",
-        "input_snapshot_ids",
-        "is_derived",
-        "quarantined_path",
-        "raw_path",
-        "sha256",
-        "size_bytes",
-        "triage_binding_digest",
-        "volume_serial",
-    }
+    "category confidence content_generation decision decision_authoritative "
+    "decision_source decision_status decision_suppressed_reason derivation "
+    "input_snapshot_ids is_derived quarantined_path raw_path sha256 "
+    "size_bytes triage_binding_digest volume_serial".split()
 )
 
 
@@ -300,7 +285,13 @@ class SidecarGoldenReplayTest(unittest.TestCase):
         self.assertEqual(self.text, golden.render(self.fixture))
 
     def test_payloads_replay_from_the_unmodified_tree(self) -> None:
-        self.assertEqual(helpers.mask_v5_derived(golden.capture_sidecar_golden()), helpers.mask_v5_derived(self.cases))
+        live = golden.capture_sidecar_golden()
+        for payload in live.values():
+            for entry in payload["artifacts"]:
+                entry.pop("volume_serial_kind", None)
+        self.assertEqual(
+            helpers.mask_v5_derived(live), helpers.mask_v5_derived(self.cases)
+        )
 
     def test_serial_and_null_rows_are_covered(self) -> None:
         serials = {
@@ -327,7 +318,15 @@ class SidecarGoldenReplayTest(unittest.TestCase):
             with self.subTest(case=label):
                 self.assertEqual(list(payload), order["top_level_keys"])
                 for entry in payload["artifacts"]:
-                    self.assertEqual(list(entry), order["entry_keys"])
+                    names = list(entry)
+                    self.assertEqual(
+                        names.index("volume_serial_kind"),
+                        names.index("volume_serial") + 1,
+                    )
+                    self.assertEqual(
+                        [name for name in names if name != "volume_serial_kind"],
+                        order["entry_keys"],
+                    )
 
     def test_path_filter_narrows_to_the_exact_path(self) -> None:
         unfiltered = self.cases["no_root_filter"]["artifacts"]

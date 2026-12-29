@@ -63,6 +63,7 @@ from typing import Any, Iterator
 
 import triage_guardrails as guardrails
 import triage_identity as identity
+import triage_platform as platform
 import triage_schema as schema
 from triage_executor_paths import validate_batch_id
 
@@ -92,6 +93,8 @@ _SELECT_SQL = (
     "SELECT f.file_id, f.scan_run_id, f.drive_serial, f.rel_path, f.abs_path, "
     "       f.size_bytes, f.mtime_utc, f.ctime_utc, f.inode_id, f.nlink, "
     "       f.full_hash, f.content_generation, "
+    "       (SELECT sr.platform FROM scan_runs sr "
+    "        WHERE sr.run_id = f.scan_run_id) AS scan_platform, "
     "       d.decision_id, d.verdict, d.confidence, d.category, "
     "       d.decision_source, d.status AS decision_status, "
     "       d.source_content_generation, d.source_content_identity, "
@@ -434,6 +437,26 @@ def _artifact_snapshot_ids(
     return ids
 
 
+def _scan_platform_kind(value: Any) -> str:
+    """Resolve a stored ``scan_runs.platform`` the way D2-A does."""
+
+    if not isinstance(value, str) or not value:
+        return platform.PLATFORM_WINDOWS
+    if value not in (platform.PLATFORM_WINDOWS, platform.PLATFORM_POSIX):
+        raise platform.PlatformError(f"unsupported scan platform: {value!r}")
+    return value
+
+
+def _volume_serial_kind(value: Any, scan_platform: Any) -> str | None:
+    """Return the §2.4 discriminator for one artifact entry's volume serial."""
+
+    if not isinstance(value, str) or not value:
+        return None
+    if _scan_platform_kind(scan_platform) == platform.PLATFORM_WINDOWS:
+        return "volume-serial"
+    return "fs-uuid"
+
+
 def _artifact(
     row: sqlite3.Row,
     *,
@@ -452,13 +475,15 @@ def _artifact(
     if not isinstance(raw_hash, str) or not raw_hash:
         raw_hash = None
 
+    raw_serial = row["drive_serial"]
+    volume_serial = (
+        guardrails.redact_text(raw_serial) if isinstance(raw_serial, str) else None
+    )
+
     return {
         "raw_path": guardrails.redact_text(_display_path(row, root)),
-        "volume_serial": (
-            guardrails.redact_text(row["drive_serial"])
-            if isinstance(row["drive_serial"], str)
-            else None
-        ),
+        "volume_serial": volume_serial,
+        "volume_serial_kind": _volume_serial_kind(raw_serial, row["scan_platform"]),
         "size_bytes": _as_int(row["size_bytes"]),
         "sha256": (
             guardrails.redact_text(raw_hash) if raw_hash is not None else None
