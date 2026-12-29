@@ -26,7 +26,9 @@ import copy
 import fnmatch
 import json
 import math
+import ntpath
 import os
+import posixpath
 import re
 import stat
 from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -34,6 +36,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
+
+import triage_platform
 
 # --------------------------------------------------------------------------- #
 # Windows file attributes (kept local so the module imports on any platform)
@@ -338,7 +342,14 @@ def normalize_path(path: str | os.PathLike[str]) -> str:
     if not raw:
         raise ValueError("path must not be empty")
     expanded = os.path.expanduser(raw)
-    return os.path.normcase(os.path.normpath(os.path.abspath(expanded)))
+    normalized = os.path.normcase(os.path.normpath(os.path.abspath(expanded)))
+    if os.name != "nt" and normalized.startswith("//"):
+        # POSIX keeps exactly two leading slashes through ``normpath``, but the
+        # kernel treats any leading run as the root.  Collapse it here so
+        # ``//srv/vault`` matches the ``/srv/vault`` deny prefix exactly as the
+        # foreign replayer (which splits and rejoins components) already does.
+        normalized = "/" + normalized.lstrip("/")
+    return normalized
 
 
 def validate_path_component(component: str) -> str:
@@ -565,6 +576,7 @@ def normalize_secret_pattern(pattern: str) -> str:
 
 def _validate_extra_deny_paths(
     entries: Iterable[str | os.PathLike[str]] | None,
+    kind: str | None = None,
 ) -> tuple[str, ...]:
     if not entries:
         return ()
@@ -573,8 +585,10 @@ def _validate_extra_deny_paths(
     normalized: list[str] = []
     seen: set[str] = set()
     for entry in entries:
-        raw = validate_path_form(entry, require_absolute=True)
-        canonical = normalize_path(raw)
+        if kind is None or kind == triage_platform.platform_kind():
+            canonical = normalize_path(validate_path_form(entry, require_absolute=True))
+        else:
+            canonical = _normalize_foreign(entry, kind)
         if canonical not in seen:
             seen.add(canonical)
             normalized.append(canonical)
@@ -639,10 +653,15 @@ class GuardrailPolicy:
     extra_root_directories: tuple[str, ...] = ()
     extra_cloud_sync_roots: tuple[str, ...] = ()
     extra_secret_patterns: tuple[str, ...] = ()
+    platform_kind: str | None = None
 
     def __post_init__(self) -> None:
+        if self.platform_kind is not None:
+            triage_platform.get_profile(self.platform_kind)
         object.__setattr__(
-            self, "extra_deny", _validate_extra_deny_paths(self.extra_deny)
+            self,
+            "extra_deny",
+            _validate_extra_deny_paths(self.extra_deny, self.platform_kind),
         )
         object.__setattr__(
             self,
@@ -670,8 +689,174 @@ class GuardrailPolicy:
         return HARDCODED_FLOOR
 
 
-def _split_parts(normalized: str) -> tuple[str, list[str]]:
-    drive, tail = os.path.splitdrive(normalized)
+def _resolve_platform_kind(
+    platform_kind: str | None, policy: GuardrailPolicy | None
+) -> str:
+    """Explicit argument, then policy pin, then host; unknown kinds raise."""
+
+    if platform_kind is None and policy is not None:
+        platform_kind = policy.platform_kind
+    return triage_platform.get_profile(platform_kind).kind
+
+
+# Code points that the Windows invariant case table leaves unchanged even
+# though ``str.lower`` folds them.  ``ntpath.normcase`` is not ``str.lower``:
+# it calls ``LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, ...)``, whose
+# table predates several scripts and some newer case pairs.  Measured on
+# Windows 11 10.0.26300 / CPython 3.15.2 (Unicode 17.0.0 in ``str.lower``);
+# ``WindowsCaseTableParityTest`` asserts equality with ``ntpath.normcase`` for
+# every code point on a Windows host, so a host whose table moves fails that
+# test instead of drifting silently.  Regenerate this tuple from the test's
+# failure list if that ever happens.
+_WINDOWS_UNFOLDED_RANGES = (
+    "0130 01c5 01c8 01cb 01f2 037f 03f4 0524 0526 0528 052a 052c 052e 10c7 "
+    "10cd 13a0-13f5 1c89 1c90-1cba 1cbd-1cbf 1e9e 2126 212a-212b 2c2f 2c70 "
+    "2c7e-2c7f 2ceb 2ced 2cf2 a660 a698 a69a a78d a790 a792 a796 a798 a79a "
+    "a79c a79e a7a0 a7a2 a7a4 a7a6 a7a8 a7aa-a7ae a7b0-a7b4 a7b6 a7b8 a7ba "
+    "a7bc a7be a7c0 a7c2 a7c4-a7c7 a7c9 a7cb-a7cc a7ce a7d0 a7d2 a7d4 a7d6 "
+    "a7d8 a7da a7dc a7f5 104b0-104d3 10570-1057a 1057c-1058a 1058c-10592 "
+    "10594-10595 10c80-10cb2 10d50-10d65 118a0-118bf 16e40-16e5f 16ea0-16eb8 "
+    "1e900-1e921"
+)
+
+
+def _code_points(encoded: str) -> frozenset[int]:
+    """Expand ``"0130 13a0-13f5"`` into the code points it names."""
+
+    points: set[int] = set()
+    for span in encoded.split():
+        low, _, high = span.partition("-")
+        points.update(range(int(low, 16), int(high or low, 16) + 1))
+    return frozenset(points)
+
+
+_WINDOWS_UNFOLDED = _code_points(_WINDOWS_UNFOLDED_RANGES)
+
+
+def _windows_lower(text: str) -> str:
+    """Fold case exactly as the Windows invariant case table does.
+
+    ``ntpath.normcase`` does not delegate to ``str.lower``; it calls the native
+    ``LCMapStringEx`` table, which maps one code point at a time with no
+    context.  ``str.lower`` differs in two ways that both change whether a deny
+    prefix matches: it applies the context-sensitive final-sigma rule
+    (``"A\\u03a3"`` folds to ``a\\u03c2`` where Windows folds to ``a\\u03c3``),
+    and it folds the code points above that the Windows table predates
+    (``U+0130`` even expands to two code points).  Folding one code point at a
+    time and leaving the measured set untouched reproduces the native form, so
+    an entry stored by a Windows host still matches when it is replayed here.
+    """
+
+    return "".join(
+        char if ord(char) in _WINDOWS_UNFOLDED else char.lower() for char in text
+    )
+
+
+def _normalize_foreign(path: str | os.PathLike[str], kind: str) -> str:
+    """Normalize a path of another OS under that OS's own rules.
+
+    The drive letter or UNC share is preserved: ``C:\\Vault`` and ``D:\\Vault``
+    are different roots and must never collapse into one another.  The root is
+    folded with the rest of the path exactly as the native normaliser folds it,
+    so a mixed-case spelling matches while Unicode forms that differ only under
+    ``casefold`` (``Straße`` / ``Strasse``) stay distinct.  Relative and
+    drive-relative forms are refused because the other host's cwd is unknown.
+    """
+
+    raw = os.fspath(path)
+    if not isinstance(raw, str) or not raw:
+        raise ValueError("path must be a non-empty string")
+    if "\x00" in raw:
+        raise ValueError("path must not contain NUL")
+    if re.match(r"^[\\/]{2}[?.][\\/]", raw):
+        raise ValueError("device namespace path forms are not allowed")
+    if kind == triage_platform.PLATFORM_POSIX:
+        return _normalize_foreign_posix(raw)
+    return _normalize_foreign_windows(raw)
+
+
+def _normalize_foreign_posix(raw: str) -> str:
+    if not raw.startswith("/"):
+        raise ValueError("path must be absolute")
+    parts: list[str] = []
+    for component in raw.split("/"):
+        if not component:
+            continue
+        if ":" in component:
+            raise ValueError(
+                "alternate data streams or extra drive colons are not allowed"
+            )
+        # Raises for ".", "..", invalid characters, trailing dots/spaces and
+        # reserved device names, so a foreign replay refuses exactly what the
+        # native validator refuses.
+        validate_path_component(component)
+        parts.append(component)
+    return "/" + "/".join(parts) if parts else "/"
+
+
+def _normalize_foreign_windows(raw: str) -> str:
+    drive, tail = ntpath.splitdrive(raw)
+    if ":" in raw and not (
+        len(drive) == 2
+        and drive[0].isalpha()
+        and drive[1] == ":"
+        and ":" not in raw[2:]
+    ):
+        raise ValueError("alternate data streams or extra drive colons are not allowed")
+    if len(drive) == 2 and drive[1] == ":":
+        if not tail.startswith(("\\", "/")):
+            raise ValueError("drive-relative path forms are not allowed")
+        prefix = _windows_lower(drive)
+    elif drive and raw.startswith(("\\\\", "//")):
+        # The server and share are path components: they get the component
+        # rules and are folded with the rest, so ``\\Server\Vault`` and
+        # ``\\server\vault`` are the same UNC root.
+        share = [part for part in re.split(r"[\\/]+", drive.lstrip("\\/")) if part]
+        for component in share:
+            validate_path_component(component)
+        prefix = "\\\\" + "\\".join(_windows_lower(part) for part in share)
+    else:
+        raise ValueError("path must be absolute")
+    parts: list[str] = []
+    for component in re.split(r"[\\/]+", tail):
+        if not component:
+            continue
+        validate_path_component(component)
+        parts.append(_windows_lower(component))
+    if parts:
+        return prefix + "\\" + "\\".join(parts)
+    # A drive root keeps its separator: bare ``D:`` is drive-relative, so the
+    # absolute root ``d:\`` must re-normalise to itself when a stored policy
+    # entry is normalised again at use time.
+    return prefix + "\\" if len(prefix) == 2 else prefix
+
+
+def _normalize_for_platform(path: str | os.PathLike[str], kind: str) -> str:
+    """Host paths use the host canonicaliser; foreign paths use their own rules."""
+
+    if kind == triage_platform.platform_kind():
+        return normalize_path(validate_path_form(path))
+    return _normalize_foreign(path, kind)
+
+
+def _require_host_kind(kind: str) -> None:
+    """A foreign pin may replay strings, never inspect the live filesystem."""
+
+    if kind != triage_platform.platform_kind():
+        raise triage_platform.UnsupportedPlatform(
+            "foreign platform_kind not permitted for live filesystem operations"
+        )
+
+
+def _split_parts(
+    normalized: str, kind: str | None = None
+) -> tuple[str, list[str]]:
+    splitdrive = (
+        ntpath.splitdrive
+        if kind == triage_platform.PLATFORM_WINDOWS
+        else os.path.splitdrive
+    )
+    drive, tail = splitdrive(normalized)
     parts = [part.casefold() for part in re.split(r"[\\/]+", tail) if part]
     return drive.casefold(), parts
 
@@ -687,7 +872,7 @@ def _is_at_or_below(path_norm: str, root_norm: str) -> bool:
     root_norm = root_norm.rstrip("\\/")
     if path_norm == root_norm:
         return True
-    return path_norm.startswith(root_norm + os.sep)
+    return any(path_norm.startswith(root_norm + sep) for sep in ("\\", "/"))
 
 
 def _contains_sequence(parts: list[str], sequence: tuple[str, ...]) -> bool:
@@ -701,9 +886,12 @@ def _contains_sequence(parts: list[str], sequence: tuple[str, ...]) -> bool:
 
 
 def _is_secret_path_normalized(
-    normalized: str, extra_patterns: Iterable[str] | None = None
+    normalized: str,
+    extra_patterns: Iterable[str] | None = None,
+    *,
+    kind: str | None = None,
 ) -> bool:
-    _drive, parts = _split_parts(normalized)
+    _drive, parts = _split_parts(normalized, kind)
     if not parts:
         return False
     name = parts[-1]
@@ -743,19 +931,24 @@ def is_secret_path(
     return _is_secret_path_normalized(normalized, extra_patterns)
 
 
-def _normalize_extra_deny(extra_deny: Iterable[str | os.PathLike[str]] | None) -> list[str]:
+def _normalize_extra_deny(
+    extra_deny: Iterable[str | os.PathLike[str]] | None, kind: str
+) -> list[str]:
     if not extra_deny:
         return []
-    return [normalize_path(item) for item in extra_deny]
+    if kind == triage_platform.platform_kind():
+        return [normalize_path(item) for item in extra_deny]
+    return [_normalize_foreign(item, kind) for item in extra_deny]
 
 
 def _combined_extra_deny(
     extra_deny: Iterable[str | os.PathLike[str]] | None,
     policy: GuardrailPolicy | None,
+    kind: str,
 ) -> list[str]:
-    combined = _normalize_extra_deny(extra_deny)
+    combined = _normalize_extra_deny(extra_deny, kind)
     if policy is not None:
-        combined.extend(policy.extra_deny)
+        combined.extend(_normalize_extra_deny(policy.extra_deny, kind))
     return combined
 
 
@@ -764,6 +957,7 @@ def _is_protected_normalized(
     extra_deny: Iterable[str | os.PathLike[str]] | None = None,
     *,
     policy: GuardrailPolicy | None = None,
+    platform_kind: str | None = None,
 ) -> tuple[bool, str]:
     """String-only deny-list/secret check over an already-normalized path.
 
@@ -772,14 +966,16 @@ def _is_protected_normalized(
     inspection and short-name expansion are intentionally out of scope here.
     """
 
-    _drive, parts = _split_parts(normalized)
+    kind = _resolve_platform_kind(platform_kind, policy)
+    root_labels = dict(triage_platform.deny_roots(kind))
+    _drive, parts = _split_parts(normalized, kind)
 
-    for root_norm in _combined_extra_deny(extra_deny, policy):
+    for root_norm in _combined_extra_deny(extra_deny, policy, kind):
         if _is_at_or_below(normalized, root_norm):
             return True, "protected location: extra deny-list prefix"
 
-    if parts and _root_component(parts) in {entry for entry, _ in _ROOT_DENY_DIRECTORIES}:
-        label = dict(_ROOT_DENY_DIRECTORIES)[_root_component(parts)]
+    if parts and _root_component(parts) in root_labels:
+        label = root_labels[_root_component(parts)]
         return True, f"protected location: {label}"
 
     if policy is not None and parts:
@@ -787,7 +983,7 @@ def _is_protected_normalized(
         if _root_component(parts) in extra_roots:
             return True, "protected location: configured deny-list root directory"
 
-    for component, label in _COMPONENT_DENY:
+    for component, label in triage_platform.deny_components(kind):
         if component in parts:
             return True, f"protected location: {label}"
 
@@ -809,7 +1005,9 @@ def _is_protected_normalized(
             return True, f"protected location: {label}"
 
     extra_patterns = policy.extra_secret_patterns if policy is not None else None
-    if _is_secret_path_normalized(normalized, extra_patterns=extra_patterns):
+    if _is_secret_path_normalized(
+        normalized, extra_patterns=extra_patterns, kind=kind
+    ):
         return True, "protected location: secret-bearing file"
 
     return False, ""
@@ -821,13 +1019,16 @@ def _is_protected_path(
     *,
     policy: GuardrailPolicy | None = None,
     include_cloud_placeholder: bool = True,
+    platform_kind: str | None = None,
 ) -> tuple[bool, str]:
+    kind = _resolve_platform_kind(platform_kind, policy)
+    _require_host_kind(kind)
     try:
         normalized = canonicalize_policy_path(path)
     except (TypeError, ValueError) as error:
         return True, f"invalid path form: {error}"
     blocked, reason = _is_protected_normalized(
-        normalized, extra_deny, policy=policy
+        normalized, extra_deny, policy=policy, platform_kind=kind
     )
     if blocked:
         return True, reason
@@ -843,6 +1044,7 @@ def is_protected_path(
     extra_deny: Iterable[str | os.PathLike[str]] | None = None,
     *,
     policy: GuardrailPolicy | None = None,
+    platform_kind: str | None = None,
 ) -> tuple[bool, str]:
     """Return ``(blocked, reason)`` for a hard deny-list check.
 
@@ -850,16 +1052,23 @@ def is_protected_path(
     contents and never opens the candidate path.  ``extra_deny`` entries and
     validated :class:`GuardrailPolicy` extras are case-insensitive additions
     supplied by config or the caller; they can only add protection, never remove
-    the hardcoded floor.
+    the hardcoded floor.  ``platform_kind`` pins the deny tables (default: host).
+    A pin that is not this host raises :class:`triage_platform.UnsupportedPlatform`:
+    this helper performs live filesystem checks, so it must never be aimed at
+    another OS's paths.
     """
 
-    return _is_protected_path(path, extra_deny, policy=policy)
+    return _is_protected_path(
+        path, extra_deny, policy=policy, platform_kind=platform_kind
+    )
 
 
 def is_protected_path_name(
     path: str | os.PathLike[str],
+    extra_deny: Iterable[str | os.PathLike[str]] | None = None,
     *,
     policy: GuardrailPolicy | None = None,
+    platform_kind: str | None = None,
 ) -> tuple[bool, str]:
     """Return ``(blocked, reason)`` using only the path string (no ``lstat``).
 
@@ -869,13 +1078,21 @@ def is_protected_path_name(
     snapshot.  It is intended for read-only derived exports that must render
     byte-identical output for identical snapshots.  Callers that act on a real
     path (scanner, executor) must keep using :func:`is_protected_path`.
+
+    ``platform_kind`` pins the path rules and deny tables to the snapshot's OS so
+    absolute paths get the same verdict on any host.  An unknown kind raises.  A
+    foreign pin is replay-only: it reads no live filesystem state, which is why
+    the drive/share identity is kept and never merged.
     """
 
+    kind = _resolve_platform_kind(platform_kind, policy)
     try:
-        normalized = normalize_path(validate_path_form(path))
+        normalized = _normalize_for_platform(path, kind)
     except (TypeError, ValueError) as error:
         return True, f"invalid path form: {error}"
-    return _is_protected_normalized(normalized, policy=policy)
+    return _is_protected_normalized(
+        normalized, extra_deny, policy=policy, platform_kind=kind
+    )
 
 
 def is_safe_to_traverse(
@@ -883,20 +1100,35 @@ def is_safe_to_traverse(
     extra_deny: Iterable[str | os.PathLike[str]] | None = None,
     *,
     policy: GuardrailPolicy | None = None,
+    platform_kind: str | None = None,
+    is_root: bool = False,
 ) -> tuple[bool, str]:
     """Combined deny-list, reparse-point, and cloud-placeholder gate.
 
     A path is safe only when it is not protected, not a reparse point, and not a
-    cloud placeholder.  Reparse points are reported rather than followed.
+    cloud placeholder.  Reparse points are reported rather than followed.  On
+    POSIX a mount point is also refused, unless ``is_root`` marks it as the root
+    the caller chose to walk.  A pin that is not this host raises: traversal is a
+    live filesystem operation.
     """
 
-    blocked, reason = is_protected_path(path, extra_deny=extra_deny, policy=policy)
+    kind = _resolve_platform_kind(platform_kind, policy)
+    blocked, reason = is_protected_path(
+        path, extra_deny=extra_deny, policy=policy, platform_kind=kind
+    )
     if blocked:
         return False, reason
     if is_reparse_point(path):
         return False, "reparse point (junction/symlink); target not followed"
     if is_cloud_placeholder(path):
         return False, "cloud placeholder; content not recalled"
+    if kind == triage_platform.PLATFORM_POSIX and not is_root:
+        target = posixpath.abspath(os.path.expanduser(os.fspath(path)))
+        try:
+            if triage_platform.get_profile(kind).is_mount_point(target):
+                return False, "mount point; other filesystem not traversed"
+        except triage_platform.PlatformError:
+            return False, "mount identity unknown"
     return True, ""
 
 
@@ -1433,7 +1665,7 @@ def walk_safe(
 ) -> Iterator[os.DirEntry[str]]:
     """Depth-first walk that never follows reparse points or protected entries."""
 
-    root_safe, _reason = is_safe_to_traverse(root, extra_deny=extra_deny)
+    root_safe, _reason = is_safe_to_traverse(root, extra_deny=extra_deny, is_root=True)
     if not root_safe:
         return
 

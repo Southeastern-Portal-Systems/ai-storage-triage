@@ -1,0 +1,218 @@
+{
+  "baseline": {
+    "commit": "5cb0b62",
+    "generated_at": "2026-12-29T00:00:00.000000Z",
+    "notes": "Captured from unmodified 5cb0b62 before any v0.3.0 code moved. The \u00a72.4 additive contract strips volume_serial_kind and masks the six derived fields (database_schema_version, triage_db_sha256, snapshot_id, both input_snapshot_ids database entries, and projection_sha256) before deep equality. Do not regenerate.",
+    "platform_kind": "windows",
+    "sidecar_schema_version": "triage-sidecar/1"
+  },
+  "cases": {
+    "no_root_filter": {
+      "artifacts": [
+        {
+          "category": null,
+          "confidence": null,
+          "content_generation": 1,
+          "decision": "unassigned",
+          "decision_authoritative": false,
+          "decision_source": null,
+          "decision_status": null,
+          "decision_suppressed_reason": null,
+          "derivation": "read-only projection of files, triage_decisions, and quarantine_actions (triage-sidecar/1)",
+          "input_snapshot_ids": [
+            "triage-database:6adeaf39e4665b7d589393654f8ee8a3736c81084a967f616f88e3e6656581c2",
+            "inventory-scan:1"
+          ],
+          "is_derived": true,
+          "quarantined_path": null,
+          "raw_path": "Archive\\misc\\unknown.dat",
+          "sha256": null,
+          "size_bytes": 0,
+          "triage_binding_digest": null,
+          "volume_serial": null
+        },
+        {
+          "category": null,
+          "confidence": null,
+          "content_generation": 1,
+          "decision": "unassigned",
+          "decision_authoritative": false,
+          "decision_source": null,
+          "decision_status": null,
+          "decision_suppressed_reason": null,
+          "derivation": "read-only projection of files, triage_decisions, and quarantine_actions (triage-sidecar/1)",
+          "input_snapshot_ids": [
+            "triage-database:6adeaf39e4665b7d589393654f8ee8a3736c81084a967f616f88e3e6656581c2",
+            "inventory-scan:1"
+          ],
+          "is_derived": true,
+          "quarantined_path": null,
+          "raw_path": "Archive\\docs\\report.pdf",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "size_bytes": 1000,
+          "triage_binding_digest": null,
+          "volume_serial": "A1B2C3D4"
+        },
+        {
+          "category": null,
+          "confidence": null,
+          "content_generation": 1,
+          "decision": "unassigned",
+          "decision_authoritative": false,
+          "decision_source": null,
+          "decision_status": null,
+          "decision_suppressed_reason": null,
+          "derivation": "read-only projection of files, triage_decisions, and quarantine_actions (triage-sidecar/1)",
+          "input_snapshot_ids": [
+            "triage-database:6adeaf39e4665b7d589393654f8ee8a3736c81084a967f616f88e3e6656581c2",
+            "inventory-scan:1"
+          ],
+          "is_derived": true,
+          "quarantined_path": null,
+          "raw_path": "Clutter\\cache\\temp.bin",
+          "sha256": null,
+          "size_bytes": 300,
+          "triage_binding_digest": null,
+          "volume_serial": "A1B2C3D4"
+        }
+      ],
+      "generated_at": "2026-12-29T00:00:00.000000Z",
+      "provenance": {
+        "derivation": "read-only projection of files, triage_decisions, and quarantine_actions (triage-sidecar/1)",
+        "input_snapshot_ids": [
+          "triage-database:6adeaf39e4665b7d589393654f8ee8a3736c81084a967f616f88e3e6656581c2"
+        ],
+        "is_derived": true
+      },
+      "schema_version": "triage-sidecar/1",
+      "snapshot": {
+        "artifact_count": 3,
+        "database_schema_version": 4,
+        "filters": {
+          "batch": null,
+          "path_prefix": null,
+          "root": null
+        },
+        "latest_scan_completed_at": "2026-12-29T00:00:00.000000Z",
+        "latest_scan_run_id": 1,
+        "projection_sha256": "4b3021d7d7146a9f45742f49272a6eedb22df262518522cafe2450d1c5e442b1",
+        "snapshot_id": "triage-database:6adeaf39e4665b7d589393654f8ee8a3736c81084a967f616f88e3e6656581c2"
+      },
+      "source_tool": "ai-storage-triage",
+      "triage_db_sha256": "6adeaf39e4665b7d589393654f8ee8a3736c81084a967f616f88e3e6656581c2"
+    },
+    "path_prefix_exact": {
+      "artifacts": [
+        {
+          "category": null,
+          "confidence": null,
+          "content_generation": 1,
+          "decision": "unassigned",
+          "decision_authoritative": false,
+          "decision_source": null,
+          "decision_status": null,
+          "decision_suppressed_reason": null,
+          "derivation": "read-only projection of files, triage_decisions, and quarantine_actions (triage-sidecar/1)",
+          "input_snapshot_ids": [
+            "triage-database:6adeaf39e4665b7d589393654f8ee8a3736c81084a967f616f88e3e6656581c2",
+            "inventory-scan:1"
+          ],
+          "is_derived": true,
+          "quarantined_path": null,
+          "raw_path": "Archive\\docs\\report.pdf",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "size_bytes": 1000,
+          "triage_binding_digest": null,
+          "volume_serial": "A1B2C3D4"
+        }
+      ],
+      "generated_at": "2026-12-29T00:00:00.000000Z",
+      "provenance": {
+        "derivation": "read-only projection of files, triage_decisions, and quarantine_actions (triage-sidecar/1)",
+        "input_snapshot_ids": [
+          "triage-database:6adeaf39e4665b7d589393654f8ee8a3736c81084a967f616f88e3e6656581c2"
+        ],
+        "is_derived": true
+      },
+      "schema_version": "triage-sidecar/1",
+      "snapshot": {
+        "artifact_count": 1,
+        "database_schema_version": 4,
+        "filters": {
+          "batch": null,
+          "path_prefix": "E:\\Archive\\docs\\report.pdf",
+          "root": null
+        },
+        "latest_scan_completed_at": "2026-12-29T00:00:00.000000Z",
+        "latest_scan_run_id": 1,
+        "projection_sha256": "ad1b3dab2c47fff8ca54986ed402dd0ad0f7e9af8de8ca63394e58091c1ab483",
+        "snapshot_id": "triage-database:6adeaf39e4665b7d589393654f8ee8a3736c81084a967f616f88e3e6656581c2"
+      },
+      "source_tool": "ai-storage-triage",
+      "triage_db_sha256": "6adeaf39e4665b7d589393654f8ee8a3736c81084a967f616f88e3e6656581c2"
+    }
+  },
+  "key_order": {
+    "no_root_filter": {
+      "entry_keys": [
+        "raw_path",
+        "volume_serial",
+        "size_bytes",
+        "sha256",
+        "content_generation",
+        "decision",
+        "decision_status",
+        "decision_authoritative",
+        "decision_suppressed_reason",
+        "decision_source",
+        "confidence",
+        "category",
+        "quarantined_path",
+        "is_derived",
+        "derivation",
+        "triage_binding_digest",
+        "input_snapshot_ids"
+      ],
+      "top_level_keys": [
+        "schema_version",
+        "generated_at",
+        "source_tool",
+        "triage_db_sha256",
+        "snapshot",
+        "provenance",
+        "artifacts"
+      ]
+    },
+    "path_prefix_exact": {
+      "entry_keys": [
+        "raw_path",
+        "volume_serial",
+        "size_bytes",
+        "sha256",
+        "content_generation",
+        "decision",
+        "decision_status",
+        "decision_authoritative",
+        "decision_suppressed_reason",
+        "decision_source",
+        "confidence",
+        "category",
+        "quarantined_path",
+        "is_derived",
+        "derivation",
+        "triage_binding_digest",
+        "input_snapshot_ids"
+      ],
+      "top_level_keys": [
+        "schema_version",
+        "generated_at",
+        "source_tool",
+        "triage_db_sha256",
+        "snapshot",
+        "provenance",
+        "artifacts"
+      ]
+    }
+  },
+  "schema": "platform-windows-sidecar-golden/1"
+}

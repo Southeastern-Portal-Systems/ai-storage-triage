@@ -1,0 +1,620 @@
+{
+  "baseline": {
+    "commit": "5cb0b62",
+    "notes": "Captured before any v0.3.0 code moved. Do not regenerate: this file is the pre-change Windows baseline that triage_platform must preserve. Relative-path results are recorded against <cwd> tokens.",
+    "os_name": "nt",
+    "platform_kind": "windows",
+    "source_sha256": {
+      "triage_executor_fs.py": "7b45df486a693e92c9be4723ca724443cd0b6edb2c725e1f5ef0bed13e15597b",
+      "triage_executor_paths.py": "37dc9bfc81de539b1ede4ee510b09ec2c77f5186a2c85fe3cc609dd31c5a7301",
+      "triage_guardrails.py": "f331265d7c36e39f1edc8b0eea84790bd9cc6bf19f3bfccf6d3438d551189657",
+      "triage_scanner.py": "f8109d58d2e242eab2f569f5c9b916520b8a07c4b92ac9640f4c315a157b7b99",
+      "triage_sidecar.py": "0fb35e2796a0eca00d3e4e5ef861953015ed69a53aac43204c4c2a61bb225037"
+    }
+  },
+  "schema": "platform-windows-golden/1",
+  "surfaces": {
+    "component_deny": [
+      [
+        "$recycle.bin",
+        "Recycle Bin"
+      ],
+      [
+        "system volume information",
+        "System Volume Information"
+      ],
+      [
+        "appdata",
+        "AppData profile data"
+      ],
+      [
+        "windows",
+        "Windows system directory"
+      ],
+      [
+        ".git",
+        "Git metadata"
+      ],
+      [
+        ".ssh",
+        "SSH credentials"
+      ],
+      [
+        "ntuser.dat",
+        "Windows user registry hive"
+      ],
+      [
+        "ntuser.ini",
+        "Windows user registry settings"
+      ],
+      [
+        "pagefile.sys",
+        "Windows page file"
+      ],
+      [
+        "hiberfil.sys",
+        "Windows hibernation file"
+      ],
+      [
+        "swapfile.sys",
+        "Windows swap file"
+      ]
+    ],
+    "drive_letter": [
+      {
+        "path": "C:\\",
+        "result": "C"
+      },
+      {
+        "path": "e:\\archive\\x.txt",
+        "result": "E"
+      },
+      {
+        "path": "\\\\server\\share\\x",
+        "result": "\\\\SERVER\\SHARE"
+      },
+      {
+        "path": "F:/Mixed/Case/File.TXT",
+        "result": "F"
+      }
+    ],
+    "mount_available": [
+      {
+        "label": "anchor-present",
+        "mock": {
+          "exists": true,
+          "raises": false
+        },
+        "path": "E:\\data\\file.txt",
+        "queried": [
+          "E:\\"
+        ],
+        "result": true
+      },
+      {
+        "label": "anchor-missing",
+        "mock": {
+          "exists": false,
+          "raises": false
+        },
+        "path": "E:\\data\\file.txt",
+        "queried": [
+          "E:\\"
+        ],
+        "result": false
+      },
+      {
+        "label": "probe-oserror",
+        "mock": {
+          "exists": false,
+          "raises": true
+        },
+        "path": "Z:\\gone\\file.txt",
+        "queried": [
+          "Z:\\"
+        ],
+        "result": false
+      }
+    ],
+    "protected_path_name": [
+      {
+        "blocked": true,
+        "path": "C:\\Windows\\System32\\cmd.exe",
+        "reason": "protected location: Windows system directory"
+      },
+      {
+        "blocked": true,
+        "path": "C:\\Program Files\\App\\app.exe",
+        "reason": "protected location: Program Files system directory"
+      },
+      {
+        "blocked": true,
+        "path": "C:\\Program Files (x86)\\Legacy\\app.exe",
+        "reason": "protected location: Program Files (x86) system directory"
+      },
+      {
+        "blocked": true,
+        "path": "C:\\ProgramData\\Vendor\\config.ini",
+        "reason": "protected location: ProgramData system directory"
+      },
+      {
+        "blocked": true,
+        "path": "C:\\Recovery\\WindowsRE\\boot.sdi",
+        "reason": "protected location: Windows Recovery directory"
+      },
+      {
+        "blocked": true,
+        "path": "C:\\PerfLogs\\Data\\perf.etl",
+        "reason": "protected location: Windows performance logs directory"
+      },
+      {
+        "blocked": true,
+        "path": "C:\\$Recycle.Bin\\S-1-5-21\\deleted.txt",
+        "reason": "protected location: Recycle Bin"
+      },
+      {
+        "blocked": true,
+        "path": "D:\\System Volume Information\\indexer.log",
+        "reason": "protected location: System Volume Information"
+      },
+      {
+        "blocked": true,
+        "path": "E:\\Users\\ryand\\AppData\\Local\\Temp\\file.tmp",
+        "reason": "protected location: AppData profile data"
+      },
+      {
+        "blocked": true,
+        "path": "E:\\Projects\\repo\\.git\\config",
+        "reason": "protected location: Git metadata"
+      },
+      {
+        "blocked": true,
+        "path": "C:\\Users\\ryand\\.ssh\\id_ed25519",
+        "reason": "protected location: SSH credentials"
+      },
+      {
+        "blocked": true,
+        "path": "C:\\Users\\ryand\\NTUSER.DAT",
+        "reason": "protected location: Windows user registry hive"
+      },
+      {
+        "blocked": true,
+        "path": "C:\\Users\\ryand\\ntuser.ini",
+        "reason": "protected location: Windows user registry settings"
+      },
+      {
+        "blocked": true,
+        "path": "C:\\pagefile.sys",
+        "reason": "protected location: Windows page file"
+      },
+      {
+        "blocked": true,
+        "path": "C:\\hiberfil.sys",
+        "reason": "protected location: Windows hibernation file"
+      },
+      {
+        "blocked": true,
+        "path": "C:\\swapfile.sys",
+        "reason": "protected location: Windows swap file"
+      },
+      {
+        "blocked": true,
+        "path": "F:\\Backups\\Windows\\old\\file.bin",
+        "reason": "protected location: Windows system directory"
+      },
+      {
+        "blocked": true,
+        "path": "C:\\Users\\ryand\\OneDrive\\Documents\\notes.docx",
+        "reason": "protected location: cloud sync root"
+      },
+      {
+        "blocked": true,
+        "path": "C:\\Users\\ryand\\Dropbox\\Photos\\a.jpg",
+        "reason": "protected location: cloud sync root"
+      },
+      {
+        "blocked": true,
+        "path": "C:\\Users\\ryand\\Google Drive\\Work\\sheet.xlsx",
+        "reason": "protected location: cloud sync root"
+      },
+      {
+        "blocked": true,
+        "path": "C:\\Users\\ryand\\iCloud Drive\\Mail\\a.eml",
+        "reason": "protected location: cloud sync root"
+      },
+      {
+        "blocked": true,
+        "path": "E:\\Backup\\Google\\Chrome\\User Data\\Default\\History",
+        "reason": "protected location: Chrome browser profile"
+      },
+      {
+        "blocked": true,
+        "path": "E:\\Backup\\Microsoft\\Edge\\User Data\\Default\\Preferences",
+        "reason": "protected location: Edge browser profile"
+      },
+      {
+        "blocked": true,
+        "path": "E:\\Backup\\Mozilla\\Firefox\\Profiles\\abc.default\\cookies.sqlite",
+        "reason": "protected location: Firefox browser profile"
+      },
+      {
+        "blocked": true,
+        "path": "E:\\Backup\\BraveSoftware\\Brave-Browser\\User Data\\Default\\Bookmarks",
+        "reason": "protected location: Brave browser profile"
+      },
+      {
+        "blocked": true,
+        "path": "E:\\Backup\\Opera Software\\Opera Stable\\Login Data",
+        "reason": "protected location: Opera browser profile"
+      },
+      {
+        "blocked": true,
+        "path": "E:\\Backup\\Vivaldi\\User Data\\Default\\History",
+        "reason": "protected location: Vivaldi browser profile"
+      },
+      {
+        "blocked": true,
+        "path": "E:\\Archive\\project\\.env",
+        "reason": "protected location: secret-bearing file"
+      },
+      {
+        "blocked": true,
+        "path": "E:\\Archive\\project\\.env.local",
+        "reason": "protected location: secret-bearing file"
+      },
+      {
+        "blocked": true,
+        "path": "E:\\Archive\\keys\\server.pem",
+        "reason": "protected location: secret-bearing file"
+      },
+      {
+        "blocked": true,
+        "path": "E:\\Archive\\keys\\id_rsa",
+        "reason": "protected location: secret-bearing file"
+      },
+      {
+        "blocked": true,
+        "path": "E:\\Archive\\certs\\keystore.p12",
+        "reason": "protected location: secret-bearing file"
+      },
+      {
+        "blocked": true,
+        "path": "E:\\Archive\\aws\\.aws\\credentials",
+        "reason": "protected location: secret-bearing file"
+      },
+      {
+        "blocked": true,
+        "path": "E:\\Archive\\deploy\\secrets.yaml",
+        "reason": "protected location: secret-bearing file"
+      },
+      {
+        "blocked": false,
+        "path": "E:\\Archive\\docs\\report.pdf",
+        "reason": ""
+      },
+      {
+        "blocked": false,
+        "path": "E:\\Media\\2024\\holiday.jpg",
+        "reason": ""
+      },
+      {
+        "blocked": false,
+        "path": "D:\\Projects\\notes\\todo.txt",
+        "reason": ""
+      },
+      {
+        "blocked": false,
+        "path": "C:\\Users\\ryand\\Documents\\resume.docx",
+        "reason": ""
+      },
+      {
+        "blocked": false,
+        "path": "E:\\Downloads\\installer.msi",
+        "reason": ""
+      },
+      {
+        "blocked": true,
+        "path": "\\\\?\\C:\\Temp\\file.txt",
+        "reason": "invalid path form: device namespace path forms are not allowed"
+      }
+    ],
+    "root_deny": [
+      [
+        "windows",
+        "Windows system directory"
+      ],
+      [
+        "program files",
+        "Program Files system directory"
+      ],
+      [
+        "program files (x86)",
+        "Program Files (x86) system directory"
+      ],
+      [
+        "programdata",
+        "ProgramData system directory"
+      ],
+      [
+        "recovery",
+        "Windows Recovery directory"
+      ],
+      [
+        "perflogs",
+        "Windows performance logs directory"
+      ],
+      [
+        "$recycle.bin",
+        "Recycle Bin"
+      ],
+      [
+        "system volume information",
+        "System Volume Information"
+      ]
+    ],
+    "same_mount": [
+      {
+        "first": "E:\\a.bin",
+        "label": "same-device",
+        "mock": {
+          "devices": {
+            "E:\\a.bin": 7,
+            "E:\\q\\a.bin": 7
+          },
+          "missing": []
+        },
+        "observed": [
+          {
+            "follow_symlinks": false,
+            "path": "E:\\a.bin",
+            "st_dev": 7
+          },
+          {
+            "follow_symlinks": false,
+            "path": "E:\\q\\a.bin",
+            "st_dev": 7
+          }
+        ],
+        "result": true,
+        "second": "E:\\q\\a.bin"
+      },
+      {
+        "first": "E:\\a.bin",
+        "label": "different-device",
+        "mock": {
+          "devices": {
+            "D:\\q\\a.bin": 9,
+            "E:\\a.bin": 7
+          },
+          "missing": []
+        },
+        "observed": [
+          {
+            "follow_symlinks": false,
+            "path": "E:\\a.bin",
+            "st_dev": 7
+          },
+          {
+            "follow_symlinks": false,
+            "path": "D:\\q\\a.bin",
+            "st_dev": 9
+          }
+        ],
+        "result": false,
+        "second": "D:\\q\\a.bin"
+      },
+      {
+        "first": "E:\\a.bin",
+        "label": "second-stat-oserror",
+        "mock": {
+          "devices": {
+            "E:\\a.bin": 7
+          },
+          "missing": [
+            "Z:\\q\\a.bin"
+          ]
+        },
+        "observed": [
+          {
+            "follow_symlinks": false,
+            "path": "E:\\a.bin",
+            "st_dev": 7
+          },
+          {
+            "follow_symlinks": false,
+            "path": "Z:\\q\\a.bin",
+            "st_dev": null
+          }
+        ],
+        "result": false,
+        "second": "Z:\\q\\a.bin"
+      }
+    ],
+    "sidecar": {
+      "no_root_filter": {
+        "entries": [
+          {
+            "raw_path": "Archive\\misc\\unknown.dat",
+            "volume_serial": null
+          },
+          {
+            "raw_path": "Archive\\docs\\report.pdf",
+            "volume_serial": "VOL-E-0001"
+          },
+          {
+            "raw_path": "Clutter\\cache\\temp.bin",
+            "volume_serial": "VOL-E-0001"
+          }
+        ],
+        "filters": {
+          "batch": null,
+          "path_prefix": null,
+          "root": null
+        },
+        "schema_version": "triage-sidecar/1"
+      },
+      "root_relative": {
+        "entries": [
+          {
+            "raw_path": "Archive\\docs\\report.pdf",
+            "volume_serial": "VOL-E-0001"
+          },
+          {
+            "raw_path": "Clutter\\cache\\temp.bin",
+            "volume_serial": "VOL-E-0001"
+          }
+        ],
+        "filters": {
+          "batch": null,
+          "path_prefix": null,
+          "root": "E:\\"
+        },
+        "schema_version": "triage-sidecar/1"
+      }
+    },
+    "volume_identity": [
+      {
+        "label": "success-serial-and-label",
+        "mock": {
+          "serial": 439041101,
+          "success": true,
+          "volume_label": "ARCHIVE-E"
+        },
+        "path": "E:\\Archive\\docs\\report.pdf",
+        "queried_roots": [
+          "E:\\"
+        ],
+        "result": {
+          "label": "ARCHIVE-E",
+          "root": "E:\\",
+          "serial": "1A2B3C4D"
+        }
+      },
+      {
+        "label": "zero-serial-empty-label",
+        "mock": {
+          "serial": 0,
+          "success": true,
+          "volume_label": ""
+        },
+        "path": "C:\\Users\\ryand\\Documents\\report.pdf",
+        "queried_roots": [
+          "C:\\"
+        ],
+        "result": {
+          "label": null,
+          "root": "C:\\",
+          "serial": "00000000"
+        }
+      },
+      {
+        "label": "api-failure",
+        "mock": {
+          "serial": 286331153,
+          "success": false,
+          "volume_label": "IGNORED-ON-FAILURE"
+        },
+        "path": "D:\\Archive\\misc\\unknown.dat",
+        "queried_roots": [
+          "D:\\"
+        ],
+        "result": {
+          "label": null,
+          "root": "D:\\",
+          "serial": null
+        }
+      },
+      {
+        "label": "unc-root",
+        "mock": {
+          "serial": 48879,
+          "success": true,
+          "volume_label": "SHARE"
+        },
+        "path": "\\\\server\\share\\folder\\file.txt",
+        "queried_roots": [
+          "\\\\server\\share\\"
+        ],
+        "result": {
+          "label": "SHARE",
+          "root": "\\\\server\\share\\",
+          "serial": "0000BEEF"
+        }
+      }
+    ],
+    "volume_root": [
+      {
+        "cwd_derived": false,
+        "label": "drive-root-c",
+        "path": "C:\\",
+        "result": "C:\\"
+      },
+      {
+        "cwd_derived": false,
+        "label": "drive-root-e",
+        "path": "E:\\",
+        "result": "E:\\"
+      },
+      {
+        "cwd_derived": false,
+        "label": "nested-backslash",
+        "path": "C:\\Users\\ryand\\Documents\\report.pdf",
+        "result": "C:\\"
+      },
+      {
+        "cwd_derived": false,
+        "label": "nested-forward-slash",
+        "path": "C:/Users/ryand/Documents/report.pdf",
+        "result": "C:\\"
+      },
+      {
+        "cwd_derived": false,
+        "label": "nested-mixed-separators",
+        "path": "E:/Archive\\docs/report.pdf",
+        "result": "E:\\"
+      },
+      {
+        "cwd_derived": false,
+        "label": "quarantine-path",
+        "path": "D:\\_QUARANTINE\\batch-0001\\Archive\\a.bin",
+        "result": "D:\\"
+      },
+      {
+        "cwd_derived": false,
+        "label": "unc-share",
+        "path": "\\\\server\\share\\folder\\file.txt",
+        "result": "\\\\server\\share\\"
+      },
+      {
+        "cwd_derived": false,
+        "label": "extended-length",
+        "path": "\\\\?\\C:\\very\\long\\path\\file.txt",
+        "result": "\\\\?\\C:\\"
+      },
+      {
+        "cwd_derived": false,
+        "label": "trailing-separator",
+        "path": "F:\\Archive\\",
+        "result": "F:\\"
+      },
+      {
+        "cwd_derived": true,
+        "label": "relative-bare",
+        "path": "relative\\file.txt",
+        "result": "<cwd-drive>\\"
+      },
+      {
+        "cwd_derived": true,
+        "label": "relative-dot",
+        "path": ".\\relative\\file.txt",
+        "result": "<cwd-drive>\\"
+      },
+      {
+        "cwd_derived": true,
+        "label": "relative-parent",
+        "path": "..\\up\\file.txt",
+        "result": "<cwd-drive>\\"
+      }
+    ]
+  }
+}
