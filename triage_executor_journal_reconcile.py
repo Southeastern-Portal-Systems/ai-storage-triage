@@ -78,8 +78,12 @@ def _reconcile_move_entry(
     if original_state.state == "present" and destination_state.state == "absent":
         existing = connection.execute(
             "SELECT action_id FROM quarantine_actions "
-            "WHERE original_path = ? AND status = 'quarantined' LIMIT 1",
-            (validated["original"],),
+            "WHERE original_path_key = ? AND status = 'quarantined' LIMIT 1",
+            (
+                _quarantine_original_path_key(
+                    connection, row["file_id"], validated["original"]
+                ),
+            ),
         ).fetchone()
         if existing is not None or row["action_id"] is not None:
             return _mark_journal_needs_operator(
@@ -167,8 +171,12 @@ def _reconcile_move_entry(
             )
         existing = connection.execute(
             "SELECT action_id FROM quarantine_actions "
-            "WHERE original_path = ? AND status = 'quarantined' LIMIT 1",
-            (validated["original"],),
+            "WHERE original_path_key = ? AND status = 'quarantined' LIMIT 1",
+            (
+                _quarantine_original_path_key(
+                    connection, file_id, validated["original"]
+                ),
+            ),
         ).fetchone()
         if existing is not None or row["action_id"] is not None:
             return _mark_journal_needs_operator(

@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 import triage_guardrails as guardrails
+import triage_platform as platform
 import triage_schema as schema
 
 from triage_executor_fs import _new_partial_path, _prune_empty_parents
@@ -22,6 +23,7 @@ from triage_executor_journal import (
     _reconcile_quarantine_journal_locked,
     _stored_action_hash,
 )
+from triage_executor_journal_records import _quarantine_platform_kind
 from triage_executor_models import (
     MutationVerificationError,
     QuarantineItem,
@@ -35,6 +37,24 @@ from triage_executor_paths import (
     _validated_action_provenance,
     validate_batch_id,
 )
+
+def _recorded_platform_mismatch(
+    connection: sqlite3.Connection, file_id: int | None
+) -> str:
+    """Refuse a rollback whose inventory was recorded under a different platform.
+
+    Restore derives its lookup key with this host's kind, so a Windows inventory may
+    not be rolled back on Linux (or the reverse).  ``NULL`` resolves to ``windows``
+    exactly as the key trigger does; an unknown platform fails closed (§2.3.4).
+    """
+
+    try:
+        recorded = _quarantine_platform_kind(connection, file_id)
+    except platform.PlatformError as error:
+        return guardrails.redact_text(str(error))
+    if recorded != platform.platform_kind():
+        return "recorded platform does not match this host"
+    return ""
 
 def _rollback_rows(
     connection: sqlite3.Connection,
@@ -55,6 +75,19 @@ def _rollback_rows(
         size = int(row["size_bytes"] or 0)
         raw_source = row["quarantine_path"]
         raw_destination = row["original_path"]
+        platform_reason = _recorded_platform_mismatch(connection, file_id)
+        if platform_reason:
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=str(raw_destination or ""),
+                    quarantine_path=str(raw_source or ""),
+                    size_bytes=size,
+                    status="blocked",
+                    reason=platform_reason,
+                )
+            )
+            continue
         try:
             validated = _validated_action_provenance(connection, row)
         except (TypeError, ValueError) as error:
@@ -592,10 +625,11 @@ def _rollback_path_locked(
             extra_deny=extra_deny,
             policy=policy,
         )
+    lookup_key = schema.compute_path_key(absolute, platform.platform_kind())
     rows = connection.execute(
         "SELECT * FROM quarantine_actions "
-        "WHERE original_path = ? AND status = 'quarantined' ORDER BY action_id DESC",
-        (absolute,),
+        "WHERE original_path_key = ? AND status = 'quarantined' ORDER BY action_id DESC",
+        (lookup_key,),
     ).fetchall()
     return _rollback_rows(
         connection,

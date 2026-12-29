@@ -42,6 +42,7 @@ from typing import Any
 
 import triage_guardrails as guardrails
 import triage_identity as content_identity
+import triage_platform as platform
 import triage_scanner as scanner
 import triage_schema as schema
 
@@ -79,6 +80,10 @@ from triage_executor_journal import (
     _verify_journal_file,
     _verify_stored_quarantine_source,
     reconcile_quarantine_journal,
+)
+from triage_executor_journal_records import (
+    _quarantine_original_path_key,
+    _quarantine_platform_kind,
 )
 from triage_executor_models import (
     COPY_CHUNK_BYTES,
@@ -407,8 +412,12 @@ def _check_group_survivor(
             continue
         if connection.execute(
             "SELECT 1 FROM quarantine_actions "
-            "WHERE original_path = ? AND status = 'quarantined' LIMIT 1",
-            (member_path,),
+            "WHERE original_path_key = ? AND status = 'quarantined' LIMIT 1",
+            (
+                _quarantine_original_path_key(
+                    connection, int(member["file_id"]), member_path
+                ),
+            ),
         ).fetchone():
             continue
         unavailable = _survivor_unavailable_reason(
@@ -544,6 +553,27 @@ def _evaluate_source(
     if result.info is None or not stat.S_ISREG(result.info.st_mode):
         return "skipped", "source is not a regular file"
     return "ok", ""
+
+def _recorded_platform_mismatch(
+    connection: sqlite3.Connection, file_id: int | None
+) -> str:
+    """Refuse a file whose inventory was recorded under a different platform.
+
+    Mutating code derives keys with this host's kind, so a Windows inventory may not
+    be executed on Linux (or the reverse).  ``scan_runs.platform`` of ``NULL`` resolves
+    to ``windows`` exactly as the quarantine key trigger does; an unrecognised value
+    fails closed instead of guessing (§2.3.4).  The caller reports the string as a
+    blocked item without touching the file or the decision, so the same inventory can
+    be executed on the matching host later.
+    """
+
+    try:
+        recorded = _quarantine_platform_kind(connection, file_id)
+    except platform.PlatformError as error:
+        return guardrails.redact_text(str(error))
+    if recorded != platform.platform_kind():
+        return "recorded platform does not match this host"
+    return ""
 
 def execute_quarantine(
     connection: sqlite3.Connection,
@@ -732,6 +762,20 @@ def _execute_quarantine_locked(
                         "unresolved quarantine journal conflict blocks this path; "
                         "operator review required"
                     ),
+                )
+            )
+            continue
+
+        platform_reason = _recorded_platform_mismatch(connection, file_id)
+        if platform_reason:
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=original,
+                    quarantine_path="",
+                    size_bytes=size,
+                    status="blocked",
+                    reason=platform_reason,
                 )
             )
             continue
@@ -963,8 +1007,8 @@ def _execute_quarantine_locked(
 
         if connection.execute(
             "SELECT 1 FROM quarantine_actions "
-            "WHERE original_path = ? AND status = 'quarantined' LIMIT 1",
-            (original,),
+            "WHERE original_path_key = ? AND status = 'quarantined' LIMIT 1",
+            (_quarantine_original_path_key(connection, file_id, original),),
         ).fetchone():
             items.append(
                 QuarantineItem(

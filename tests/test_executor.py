@@ -28,6 +28,7 @@ import triage_executor as executor
 import triage_executor_journal as journal
 import triage_guardrails as guardrails
 import triage_identity as identity
+import triage_platform as platform
 import triage_preview as preview
 import triage_scanner as scanner
 import triage_schema as schema
@@ -5867,6 +5868,240 @@ class ExecutorTestCase(unittest.TestCase):
             self.actions("batch-dir-source")[0]["status"], "quarantined"
         )
         self.assertEqual(self.file_status(file_id), "quarantined")
+
+
+def supports_case_variants(directory: Path) -> bool:
+    """Whether ``directory`` keeps names that differ only by ASCII case apart."""
+
+    probe = directory / "CaseProbe.tmp"
+    other = directory / "caseprobe.tmp"
+    probe.write_text("probe", encoding="utf-8")
+    try:
+        return not other.exists()
+    finally:
+        probe.unlink(missing_ok=True)
+
+
+class CaseVariantQuarantineTest(unittest.TestCase):
+    """M2.2d: quarantine identity stays exact on POSIX and folds on Windows."""
+
+    def setUp(self) -> None:
+        FIXTURE_PARENT.mkdir(parents=True, exist_ok=True)
+        self._temp = tempfile.TemporaryDirectory(
+            prefix="triage-case-variant-", dir=FIXTURE_PARENT
+        )
+        self.addCleanup(self._temp.cleanup)
+        self.root = Path(self._temp.name)
+        self.drive = self.root / "D_mock"
+        self.drive.mkdir(parents=True, exist_ok=True)
+        self.db_path = self.root / "triage.sqlite3"
+        self.connection = schema.connect_database(self.db_path)
+        self.addCleanup(self.connection.close)
+        self._volume_patch = mock.patch.object(
+            executor, "_resolve_volume", side_effect=self._resolve_volume
+        )
+        self._volume_patch.start()
+        self.addCleanup(self._volume_patch.stop)
+
+    @staticmethod
+    def _resolve_volume(path: Path | str) -> scanner.VolumeIdentity:
+        return scanner.VolumeIdentity(
+            root=os.fspath(path), serial="FAKE-D", label="D_mock"
+        )
+
+    def _run(self, kind: str) -> int:
+        now = schema.utc_now_iso()
+        cursor = self.connection.execute(
+            "INSERT INTO scan_runs (started_at, finished_at, status, platform) "
+            "VALUES (?, ?, 'completed', ?)",
+            (now, now, kind),
+        )
+        self.connection.commit()
+        return int(cursor.lastrowid)
+
+    def _add_decision(self, file_id: int) -> int:
+        file_row = self.connection.execute(
+            "SELECT * FROM files WHERE file_id = ?", (int(file_id),)
+        ).fetchone()
+        source_generation, source_identity = identity.decision_binding(file_row)
+        now = schema.utc_now_iso()
+        self.connection.execute(
+            "INSERT INTO triage_decisions ("
+            "file_id, group_id, verdict, confidence, category, reason, "
+            "decision_source, status, created_at, updated_at, target_type, "
+            "source_content_generation, source_content_identity"
+            ") VALUES (?, NULL, 'quarantine', 0.95, 'stale_installer_or_download', "
+            "'synthetic case-variant fixture', 'llm', 'pending', ?, ?, 'file', ?, ?)",
+            (int(file_id), now, now, source_generation, source_identity),
+        )
+        self.connection.commit()
+        return int(file_id)
+
+    def _live_actions(self, key: str) -> list[int]:
+        return [
+            int(row["action_id"])
+            for row in self.connection.execute(
+                "SELECT action_id FROM quarantine_actions "
+                "WHERE original_path_key = ? AND status = 'quarantined'",
+                (key,),
+            ).fetchall()
+        ]
+
+    def test_posix_key_lookups_keep_case_variants_distinct(self) -> None:
+        run_id = self._run("posix")
+        upper = "/mnt/d/Report.txt"
+        lower = "/mnt/d/report.txt"
+        upper_id = insert_file_row(self.connection, upper, run_id=run_id)
+        lower_id = insert_file_row(self.connection, lower, run_id=run_id)
+        upper_action = insert_quarantine_action_row(
+            self.connection,
+            upper_id,
+            original_path=upper,
+            batch_id="batch-posix-upper",
+            moved_at=schema.utc_now_iso(),
+            quarantine_path="/mnt/q/batch-posix-upper/Report.txt",
+        )
+        lower_action = insert_quarantine_action_row(
+            self.connection,
+            lower_id,
+            original_path=lower,
+            batch_id="batch-posix-lower",
+            moved_at=schema.utc_now_iso(),
+            quarantine_path="/mnt/q/batch-posix-lower/report.txt",
+        )
+        self.assertEqual(
+            self._live_actions(schema.compute_path_key(upper, "posix")),
+            [upper_action],
+        )
+        self.assertEqual(
+            self._live_actions(schema.compute_path_key(lower, "posix")),
+            [lower_action],
+        )
+        self.assertEqual(
+            self.connection.execute(
+                "SELECT COUNT(*) FROM quarantine_actions WHERE status = 'quarantined'"
+            ).fetchone()[0],
+            2,
+        )
+
+    def test_windows_key_lookup_folds_case_variants(self) -> None:
+        run_id = self._run("windows")
+        file_id = insert_file_row(
+            self.connection, "D:\\Loose\\Report.txt", run_id=run_id
+        )
+        first = insert_quarantine_action_row(
+            self.connection,
+            file_id,
+            original_path="D:\\Loose\\Report.txt",
+            batch_id="batch-win-upper",
+            moved_at=schema.utc_now_iso(),
+            quarantine_path="D:\\_QUARANTINE\\batch-win-upper\\Loose\\Report.txt",
+        )
+        with self.assertRaises(sqlite3.IntegrityError):
+            insert_quarantine_action_row(
+                self.connection,
+                file_id,
+                original_path="D:\\Loose\\report.txt",
+                batch_id="batch-win-lower",
+                moved_at=schema.utc_now_iso(),
+                quarantine_path="D:\\_QUARANTINE\\batch-win-lower\\Loose\\report.txt",
+            )
+        self.connection.rollback()
+        self.assertEqual(
+            self._live_actions(
+                schema.compute_path_key("D:\\Loose\\report.txt", "windows")
+            ),
+            [first],
+        )
+
+    def test_opposite_platform_inventory_is_blocked_without_mutation(self) -> None:
+        host = platform.platform_kind()
+        other = "posix" if host == "windows" else "windows"
+        run_id = self._run(other)
+        path = self.drive / "Archive" / "mismatch.bin"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"mismatch payload")
+        file_id = insert_file_row(
+            self.connection, path, run_id=run_id, drive_serial="FAKE-D"
+        )
+        self._add_decision(file_id)
+        result = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-mismatch",
+            now=NOW,
+        )
+        self.assertEqual(result.moved, 0)
+        self.assertEqual(len(result.items), 1)
+        self.assertEqual(result.items[0].status, "blocked")
+        self.assertIn(
+            "recorded platform does not match this host", result.items[0].reason
+        )
+        self.assertTrue(path.exists())
+        self.assertFalse((self.drive / "_QUARANTINE").exists())
+        self.assertEqual(
+            self.connection.execute(
+                "SELECT status FROM triage_decisions WHERE file_id = ?", (file_id,)
+            ).fetchone()["status"],
+            "pending",
+        )
+
+    def test_real_files_move_and_rollback_one_case_variant(self) -> None:
+        if not supports_case_variants(self.drive):
+            self.skipTest("requires a case-sensitive filesystem")
+        upper = self.drive / "Archive" / "Report.txt"
+        lower = self.drive / "Archive" / "report.txt"
+        upper.parent.mkdir(parents=True, exist_ok=True)
+        upper.write_bytes(b"upper payload")
+        lower.write_bytes(b"lower payload")
+        run_id = insert_scan_run(self.connection)
+        upper_id = insert_file_row(
+            self.connection, upper, run_id=run_id, drive_serial="FAKE-D"
+        )
+        lower_id = insert_file_row(
+            self.connection, lower, run_id=run_id, drive_serial="FAKE-D"
+        )
+        self._add_decision(upper_id)
+        self._add_decision(lower_id)
+
+        moved = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-case-variant",
+            now=NOW,
+        )
+        self.assertEqual(moved.moved, 2)
+        self.assertFalse(upper.exists())
+        self.assertFalse(lower.exists())
+        self.assertEqual(
+            {
+                str(row["original_path_key"])
+                for row in self.connection.execute(
+                    "SELECT original_path_key FROM quarantine_actions"
+                ).fetchall()
+            },
+            {
+                schema.compute_path_key(str(upper), "posix"),
+                schema.compute_path_key(str(lower), "posix"),
+            },
+        )
+
+        restored = executor.rollback_path(
+            self.connection, upper, dry_run=False, now=NOW
+        )
+        self.assertEqual(len(restored.items), 1)
+        self.assertTrue(upper.exists())
+        self.assertEqual(upper.read_bytes(), b"upper payload")
+        self.assertFalse(lower.exists())
+        self.assertEqual(
+            self.connection.execute(
+                "SELECT status FROM quarantine_actions WHERE original_path_key = ?",
+                (schema.compute_path_key(str(lower), "posix"),),
+            ).fetchone()["status"],
+            "quarantined",
+        )
 
 
 class ExecutorDecompositionTests(unittest.TestCase):

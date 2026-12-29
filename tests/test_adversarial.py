@@ -91,6 +91,18 @@ def write_file(drive: Path, relative: str, payload: bytes) -> Path:
     return path
 
 
+def supports_case_variants(directory: Path) -> bool:
+    """Whether ``directory`` keeps names that differ only by ASCII case apart."""
+
+    probe = directory / "CaseProbe.tmp"
+    other = directory / "caseprobe.tmp"
+    probe.write_text("probe", encoding="utf-8")
+    try:
+        return not other.exists()
+    finally:
+        probe.unlink(missing_ok=True)
+
+
 def default_serial_for(drive: Path | str) -> str:
     upper = os.fspath(drive).upper()
     for letter in ("C", "D", "E"):
@@ -1218,6 +1230,61 @@ class AdversarialTestCase(unittest.TestCase):
         self.assertEqual(journal["phase"], "moved")
         self.assertEqual(int(journal["action_id"]), int(actions[0]["action_id"]))
         self.assertIsNotNone(journal["completed_at"])
+
+    def test_crash_recovery_of_one_case_variant_ignores_the_live_other(self) -> None:
+        if not supports_case_variants(self.drive):
+            self.skipTest("requires a case-sensitive filesystem")
+
+        lower = write_file(self.drive, "Archive/report.txt", b"lower payload")
+        upper = write_file(self.drive, "Archive/Report.txt", b"upper payload")
+        add_decision(self.connection, self.run_id, self.drive, lower)
+        moved = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-variant-lower",
+            now=NOW,
+        )
+        self.assertEqual(moved.moved, 1)
+        self.assertEqual(len(self.actions(self.connection, "batch-variant-lower")), 1)
+
+        upper_id = add_decision(self.connection, self.run_id, self.drive, upper)
+        with mock.patch.object(
+            executor, "_finalize_move_audit", side_effect=CrashInjected("before finalize")
+        ):
+            with self.assertRaises(CrashInjected):
+                executor.execute_quarantine(
+                    self.connection,
+                    dry_run=False,
+                    drive_root=self.drive,
+                    batch_id="batch-variant-upper",
+                    now=NOW,
+                )
+        self.assertFalse(upper.exists())
+        self.assertEqual(self.actions(self.connection, "batch-variant-upper"), [])
+
+        reconciled = executor.reconcile_quarantine_journal(self.connection, now=NOW)
+        self.assertEqual([item.phase for item in reconciled.items], ["moved"])
+
+        upper_actions = self.actions(self.connection, "batch-variant-upper")
+        lower_actions = self.actions(self.connection, "batch-variant-lower")
+        self.assertEqual(len(upper_actions), 1)
+        self.assertEqual(len(lower_actions), 1)
+        self.assertEqual(upper_actions[0]["status"], "quarantined")
+        self.assertEqual(lower_actions[0]["status"], "quarantined")
+        self.assertNotEqual(
+            upper_actions[0]["original_path_key"],
+            lower_actions[0]["original_path_key"],
+        )
+        self.assertEqual(
+            upper_actions[0]["original_path_key"],
+            schema.compute_path_key(str(upper), "posix"),
+        )
+        self.assertEqual(
+            lower_actions[0]["original_path_key"],
+            schema.compute_path_key(str(lower), "posix"),
+        )
+        self.assertEqual(self.decision(self.connection, upper_id)["status"], "applied")
 
     def test_reconciliation_conflicts_become_needs_operator_without_overwrite_or_delete(
         self,
