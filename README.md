@@ -1,49 +1,35 @@
 # AI Storage Hygiene & Semantic Triage Engine
 
-**Quarantine-first, Windows-first storage cleanup with no automated permanent deletion.**
-This engine inventories local and external volumes read-only, finds duplicate and stale
-clutter, asks a local or OpenAI-compatible LLM for schema-validated verdicts, moves
-approved items into a per-drive `_QUARANTINE\<batch_id>\` folder with a reversible SQLite
-journal, and provides a loopback-only web review console with operator overrides and
-one-click restores.
+Windows-first, local storage hygiene and semantic triage engine. It inventories local and
+external volumes read-only, finds duplicate and stale clutter, asks a local or
+OpenAI-compatible LLM for schema-validated verdicts, moves approved items into a per-drive
+`_QUARANTINE\<batch_id>\` folder with a reversible SQLite journal, and provides a
+loopback-only web review console with operator overrides and one-click restores.
 
-**At a glance:** Python 3.11+ standard library only · 338 synthetic tests · local
+**At a glance:** Python 3.11+ standard library only · 407 synthetic tests · local
 loopback console · dry-run defaults · durable quarantine journal · MIT license
 
-**Status:** `v0.1.1` is the current public release. `main` also includes Phase 7C.1
-bounded-memory resumable scan checkpointing, Phase 7C.2 read-only grouped cleanup
-previews with content-bound bulk approval, and the Phase 7C.4 consolidated deterministic
-adversarial regression suite. The core pipeline, quarantine executor, rollback/purge
-gates, and review console are complete with the mandatory safety-hardening work included;
-all planned Phase 7 slices are complete. See `docs/LIMITATIONS.md` for scope and residual
-risks. Live-drive onboarding is operator-run; automated tests never scan a real volume or
-call a live model endpoint.
+**Status:** `v0.2.0` is the current public release. It adds read-only lookup (`find`,
+`GET /api/find`), the derived-artifact `export-sidecar` command, a read-only harness
+preflight, and a release-stress suite on top of the Phase 7 line: bounded-memory resumable
+scan checkpointing, grouped cleanup previews with content-bound bulk approval, and the
+consolidated deterministic adversarial regression suite. The core pipeline, quarantine
+executor, rollback/purge gates, and review console are complete; all planned Phase 7
+slices are complete. See `docs/LIMITATIONS.md` for scope and residual risks. Live-drive
+onboarding is operator-run; automated tests never scan a real volume or call a live model
+endpoint.
 
 ![AI Storage Triage review console showing synthetic fixture data](docs/images/console.png)
 
 *The loopback review console rendered with synthetic fixture data. No live drive data is
 used in tests, demos, or documentation.*
 
-## What it does
-
-- **Read-only inventory** of explicit roots across drives, with a hard deny-list, reparse
-  point and cloud-placeholder refusal, hardlink-aware byte accounting, and bounded-memory
-  streaming scan checkpoints that resume only against the original mounted volume.
-- **Deterministic first pass:** size grouping, partial/full SHA-256 duplicate detection,
-  canonical archive priority, and ephemeral-cache rules.
-- **Optional semantic triage:** secret-safe folder/file dossiers, bounded batches, and a
-  schema-enforced OpenAI-compatible client that fails closed to `review`.
-- **Reversible execution:** dry-run by default, confidence gating, durable journaling,
-  verified cross-volume fallback, auditable quarantine actions, no-overwrite rollback, and
-  an explicitly confirmed cooling-off purge.
-- **Local review console:** loopback-only API and static UI for queue filtering, duplicate
-  comparison, grouped read-only cleanup previews, content-bound bulk pending overrides,
-  operator overrides, and quarantine batch management.
+Operator acceptance and live-drive onboarding: `docs/ACCEPTANCE.md`.
 
 ## Engineering highlights
 
 - **Safety at every boundary:** the same shared guardrail contract is called by the
-  scanner, dossier builder, executor, and review API — not only the UI.
+  scanner, dossier builder, executor, lookup, and review API — not only the UI.
 - **Evidence before mutation:** mount-volume serials, content identity, stored hashes, and
   quarantine-root provenance are revalidated immediately before filesystem changes.
   Preview snapshots and bulk selections are content-bound so changed files require fresh
@@ -55,26 +41,15 @@ used in tests, demos, or documentation.*
   touching saved state.
 - **Fail-closed AI:** malformed JSON, unknown fields, invalid enums, and out-of-range
   confidences become `review` at `0.0`, never `quarantine`.
+- **Read-only queries stay read-only:** `find`, `GET /api/find`, and `export-sidecar` open
+  the inventory through a read-only connection, never open file contents, and exclude
+  protected, secret, and missing rows.
 - **Zero third-party dependencies:** runtime and tests use only the Python standard
   library; frontend assets are local and CSP-restricted.
 - **Synthetic-only automated verification:** every test uses temporary trees, injected
   transports, and ephemeral loopback servers — never a live drive or live network call.
   A dedicated consolidated adversarial suite exercises guardrail bypass, crash recovery,
   identity replacement, redaction/egress, and stale-review boundaries.
-
-## Verify in 60 seconds
-
-Requires Windows 10/11 and Python 3.11+ (`py` launcher). Run from the repository root; no
-install step is needed.
-
-```powershell
-py -m compileall -q .
-py -m unittest discover -s tests -q
-```
-
-Expected tail: `Ran 338 tests in ...s` followed by `OK`. For the full operator checklist,
-console API, live-drive onboarding, and rollback/purge procedure, see
-`docs/ACCEPTANCE.md`.
 
 ## Architecture at a glance
 
@@ -104,6 +79,48 @@ decisions, tradeoffs, and verification approach.
 - `SECURITY.md` — vulnerability reporting and safe testing expectations.
 - `CHANGELOG.md` — release history.
 
+## Download and verify (v0.2.0)
+
+Release page: <https://github.com/Southeastern-Portal-Systems/ai-storage-triage/releases/latest>
+
+Each tagged release publishes a source archive plus a `SHA256SUMS.txt` manifest.
+Download `v0.2.0` from `releases/latest/download`, verify it with the built-in
+Windows `Get-FileHash` **before** extracting or running anything, and only then
+unpack it:
+
+```powershell
+$release = "https://github.com/Southeastern-Portal-Systems/ai-storage-triage/releases/latest/download"
+$zip     = "ai-storage-triage-v0.2.0.zip"
+
+Invoke-WebRequest "$release/$zip" -OutFile $zip
+Invoke-WebRequest "$release/SHA256SUMS.txt" -OutFile SHA256SUMS.txt
+
+$expected = ((Select-String -Path SHA256SUMS.txt -Pattern ([regex]::Escape($zip))).Line -split '\s+')[0].ToLower()
+$actual   = (Get-FileHash ".\$zip" -Algorithm SHA256).Hash.ToLower()
+if ($actual -ne $expected) { throw "SHA-256 mismatch: do not extract or run this archive" }
+"verified $zip ($actual)"
+
+Expand-Archive ".\$zip" -DestinationPath .\ai-storage-triage
+Set-Location .\ai-storage-triage
+```
+
+Never run an archive whose digest you did not verify. If the `v0.2.0` asset is
+not published yet, a `git clone` of the same commit is equivalent and the
+quickstart below works identically from either source.
+
+### Scope and verification boundaries
+
+These boundaries sit beside the install and verification steps on purpose:
+
+- **Windows-first.** Windows 10/11 with Python 3.11+ is supported. Volume
+  serial identity comes from Windows; unknown serials fail closed.
+- **Synthetic-only CI.** The workflow runs on `windows-latest` against
+  temporary fixture trees. The suite never scans a live volume.
+- **No live LLM calls in tests.** Triage tests replay an in-process transport;
+  they need no Infisical session, API key, or model endpoint.
+
+Full boundaries: `docs/LIMITATIONS.md`. Security reports: `SECURITY.md`.
+
 ## Safety invariants
 
 - No permanent deletion in automated code; quarantine-only moves with rollback. Quarantine
@@ -122,21 +139,58 @@ decisions, tradeoffs, and verification approach.
 - Approval decisions are bound to content-identity metadata, invalidated on rescan, and
   revalidated immediately before mutation. Mounted-volume serials must match before move,
   rollback, or purge, and the 0.90 quarantine confidence floor is immutable.
-- Scan checkpoints stream directory entries in bounded chunks and refuse to resume when a
-  root's mounted volume serial is missing or changed. Preview fingerprints and bulk
-  override selections bind reviewed content; stale previews and selections are refused
-  before any write.
 - No plaintext secrets in config. `.env` files are never read or logged. Dossiers, logs,
   API responses, and CLI errors are redacted. The review console binds only to
   `127.0.0.1`.
 - Tests use only synthetic tempfile trees under `.runtime/test-tmp/` with injected
   transports and loopback-only ephemeral servers — never live drives or live network calls.
 
-## Quick start (operator workflow)
+## Quick start
 
-Requires Windows 10/11 and Python 3.11+ (`py` launcher). No third-party packages are
-required; the runtime and tests use only the Python standard library. Run from the
-repository root.
+Requires Windows 10/11 and Python 3.11+ (`py` launcher). No third-party packages
+are required; the runtime and tests use only the Python standard library. Run
+from the repository root.
+
+### Safe dry-run demo (no Infisical, no real drive)
+
+This path creates a synthetic tree inside the gitignored `.runtime/` area,
+scans only that tree, and previews cleanup with zero writes. It does not need an
+API key, does not call a model, and does not touch a real volume.
+
+```powershell
+# A synthetic demo tree under .runtime (never a real drive).
+$demo = Join-Path $PWD ".runtime\demo"
+New-Item -ItemType Directory -Force -Path "$demo\project\__pycache__" | Out-Null
+Set-Content -Path "$demo\project\notes.txt" -Value "synthetic demo note"
+Set-Content -Path "$demo\project\__pycache__\module.cpython-311.pyc" -Value "synthetic cache placeholder"
+
+# Temporary config copy plus a local overlay: scan.roots stays empty and only the
+# shipped "exclude C:" rule is cleared for this demo tree.
+Copy-Item config\triage.config.json .runtime\demo.config.json
+Set-Content -Path .runtime\demo.config.local.json -Value '{"scan":{"roots":[],"exclude_drive_letters":[]}}'
+
+# 1. scan -> 2. analyze -> 3. preview (read-only; moves zero files)
+py triage_cli.py scan --config .runtime\demo.config.json --db .runtime\demo.sqlite3 --roots $demo --fresh --no-progress
+py triage_cli.py analyze --config .runtime\demo.config.json --db .runtime\demo.sqlite3
+py triage_cli.py preview --config .runtime\demo.config.json --db .runtime\demo.sqlite3 --group-by folder --limit 25
+```
+
+Expected result: `scan` reports 2 files, `analyze` marks the synthetic
+`__pycache__` file as a regenerable-cache quarantine decision, and `preview`
+shows 1 move candidate in the `move` bucket. Nothing was moved, no journal row
+was written, and no secret or model endpoint was involved.
+
+Clean up the demo artifacts (safe to delete; they are synthetic) with:
+
+```powershell
+Remove-Item -Recurse -Force .runtime\demo, .runtime\demo.config.json, .runtime\demo.config.local.json, .runtime\demo.sqlite3*
+```
+
+### Operator workflow (live drive; Infisical required for `triage`)
+
+Everything below this point touches a real drive. Read `docs/ACCEPTANCE.md`
+first, start with one backed-up, non-system volume, and keep it quiescent during
+mutations.
 
 ```powershell
 # 1. Synthetic test suite (temp fixtures only)
@@ -154,7 +208,7 @@ infisical run --path=/ai-storage-triage -- py triage_cli.py triage
 # 5. Review the queue and duplicate comparison cards in the local console
 py triage_server.py --db .runtime/triage.sqlite3
 
-# 6. Preview first (read-only, zero writes); apply only after reviewing planned paths
+# 6. Preview first (read-only, zero writes); apply only after reviewing paths
 py triage_cli.py preview --group-by folder --limit 25
 py triage_cli.py execute --limit 25
 py triage_cli.py execute --apply --limit 25
@@ -163,25 +217,24 @@ py triage_cli.py execute --apply --limit 25
 py triage_cli.py execute --apply --preview-id <preview_id> --limit 25
 ```
 
-`scan.roots` is intentionally empty so no volume is scanned implicitly. Start with one
-backed-up, non-system volume and keep it quiescent during mutations. An interrupted scan
-resumes from its last committed checkpoint for the same roots after verifying mounted
-volume identity; pass `--fresh` to discard it. See `docs/ACCEPTANCE.md` for the full
-onboarding checklist, rollback flow, and cooling-off purge procedure.
+`scan.roots` is intentionally empty so no volume is scanned implicitly. See
+`docs/ACCEPTANCE.md` for the full onboarding checklist, rollback flow, and
+cooling-off purge procedure. Known scope limits are listed in
+`docs/LIMITATIONS.md`.
 
 ## Layout
 
 ```text
 AGENTS.md                        operational and safety rules
+SECURITY.md                      private vulnerability reporting and safety scope
 triage_guardrails.py             deny-list, component gate, reparse/cloud detection, redaction
 triage_identity.py               content-identity snapshots and decision binding
 triage_schema.py                 idempotent SQLite DDL, migrations, writer lock, durability
-triage_scanner.py                streaming read-only inventory, resumable checkpoints, incremental rescans
+triage_scanner.py                read-only multi-drive inventory and incremental rescans
 triage_dedupe.py                 size/partial/full SHA-256 staging and duplicate_groups
 triage_rules.py                  canonical archive priority and ephemeral-cache rules
 triage_dossier.py                folder rollups, safe 512-byte snippets, bounded batches
 triage_llm.py                    OpenAI-compatible client, strict verdict schema, budgets
-triage_preview.py                read-only grouped cleanup previews and preview fingerprints
 triage_executor.py               execute facade, confidence gate, quarantine move planning
 triage_executor_fs.py            guarded move/copy/delete primitives and identity revalidation
 triage_executor_paths.py         quarantine-root and mounted-volume provenance validation
@@ -190,30 +243,33 @@ triage_executor_journal_*.py     journal records, purge scoping, reconciliation 
 triage_executor_rollback.py      no-overwrite rollback engine
 triage_executor_purge.py         approval-gated purge engine
 triage_executor_verify.py        legacy hash and quarantine-provenance upgrade helpers
+triage_preview.py                read-only grouped cleanup previews and preview fingerprints
 triage_sidecar.py                read-only triage-sidecar/1 derived-artifact JSON export
 triage_sidecar_output.py         create-only, link-safe sidecar output writer
-triage_server.py                 loopback-only review API and static frontend host
-triage_cli.py                    scan, analyze, triage, preview, execute, rollback, verify/reconcile, purge, batches
+triage_lookup.py                 read-only query contract, freshness metadata, safe row projection
+triage_server.py                  loopback-only review API and static frontend host
+triage_cli.py                    scan, analyze, triage, execute, rollback, purge, batches, find, export
+scripts/harness_preflight.py     read-only harness preflight: git baseline, py_compile, inventory digest
 frontend/                        index.html, app.js, style.css (safe DOM rendering only)
 config/triage.config.json        thresholds, drive priority, deny-list, Infisical references
 tests/helpers.py                 synthetic C_mock / D_mock / E_mock fixture builder
 tests/test_guardrails.py         guardrail, deny-list, reparse, and redaction tests
-tests/test_scanner.py            schema, inventory, checkpoint/resume, rescan, and ancestor-gate tests
+tests/test_scanner.py            schema, inventory, rescan, and ancestor-gate tests
 tests/test_dedupe.py             multi-stage hashing and duplicate-group tests
 tests/test_rules.py              canonical/ephemeral/ambiguity rule tests
 tests/test_dossier.py            rollup, redaction, and batching tests
 tests/test_llm.py                verdict schema, budget, retry, egress, and secret tests
-tests/test_executor.py           confidence, guardrail, journal, move, preview, rollback, purge tests
-tests/test_server.py             loopback, XSS, override, preview, bulk selection, rollback, and E2E tests
+tests/test_executor.py           confidence, guardrail, journal, move, rollback, purge tests
+tests/test_lookup.py             read-only find contract, freshness, redaction, and server parity tests
+tests/test_cli_lookup.py         find/export CLI surface, validation, and error-path tests
+tests/test_server.py             loopback, XSS, override, rollback, and E2E fixture tests
 tests/test_sidecar.py            sidecar schema, explicit nulls, redaction, determinism, read-only
 tests/test_sidecar_output.py     sidecar output-path safety, create-only writer, WAL snapshot
 tests/test_adversarial.py        consolidated Phase 7 adversarial and crash-regression suite
-docs/ENGINEERING.md              architecture, threat model, design decisions, verification
+tests/test_stress_release.py     release stress: resume/--fresh, stale bindings, fail-closed, journal, loopback
 docs/ACCEPTANCE.md               console API, acceptance checklist, live-drive onboarding
-docs/LIMITATIONS.md              scope boundaries, known security notes
-docs/images/console.png          review console screenshot with synthetic fixture data
-SECURITY.md                      vulnerability reporting and safe testing guidance
-CHANGELOG.md                     release history
+docs/LIMITATIONS.md              platform, CI, LLM, console, and storage scope boundaries
+.github/workflows/ci.yml         windows-latest compileall + unittest workflow
 ```
 
 ## Inventory store
@@ -232,10 +288,10 @@ chunks (never sorted/materialized whole), while pending directories, seen paths,
 state live in checkpoint tables instead of unbounded in-memory sets; unchanged files are
 still not rewritten. An interrupted or failed scan resumes from its last committed
 checkpoint on the next run for the same roots (or with `--resume-run`), but only after
-re-resolving every root and refusing if the mounted volume serial is missing or no longer
-matches the checkpoint's drive identity. Missing-file reconciliation runs only after a
-complete pass. `--fresh` supersedes an interrupted checkpoint, and `scan` prints throttled
-progress/ETA lines (files, bytes, skipped, errors) to stderr; `--no-progress` disables them.
+re-resolving every root and refusing if the mounted volume serial no longer matches the
+checkpoint's drive identity. Missing-file reconciliation runs only after a complete pass.
+`--fresh` supersedes an interrupted checkpoint, and `scan` prints throttled progress/ETA
+lines (files, bytes, skipped, errors) to stderr; `--no-progress` disables them.
 
 `triage_dedupe.py` hashes only size-collision candidates, then full-hashes only
 partial-hash collisions. `triage_rules.py` keeps canonical archive copies, quarantines
@@ -308,14 +364,11 @@ category, decision source, and duplicate group, showing move/stay/stale/already-
 blocked counts, bytes, and items while reusing the executor's dry-run guards (zero files
 moved, zero database/journal writes). The returned `preview_id` can be passed to
 `execute --apply --preview-id`; if any previewed item changed, execution refuses before
-mutation and asks for a re-preview, in addition to the per-item freshness, identity, and
-guardrail checks.
+mutation and asks for a re-preview, in addition to the per-item 7A.5/7A.14/7A.15 checks.
 
 ```powershell
-py triage_cli.py preview --group-by folder --limit 25   # read-only, zero writes
-py triage_cli.py execute                                # dry run, zero moves
+py triage_cli.py execute                       # dry run, zero moves
 py triage_cli.py execute --apply --limit 25
-py triage_cli.py execute --apply --preview-id <preview_id> --limit 25
 py triage_cli.py rollback --batch <id> --apply
 py triage_cli.py purge-quarantine --batch <id> --older-than-days 30 --confirm --apply
 ```
@@ -352,6 +405,11 @@ it never edits config or policy.
 contain HTML/script characters without becoming markup. Rollback endpoints default to a
 preview; a real restore needs `{"dry_run": false, "confirm": true}`. There is no purge
 endpoint in the UI.
+
+For local agents, loopback `GET /api/find` exposes the same read-only metadata
+lookup as `py triage_cli.py find` (filters, sort/order, bounded `page_size` up to
+200, freshness metadata, and HTTP 400 on invalid query parameters). It uses a
+read-only SQLite connection, never opens user file contents, and never writes.
 
 API reference and the operator-run live-drive onboarding checklist live in
 `docs/ACCEPTANCE.md`.
@@ -418,25 +476,44 @@ plus the shared guardrail ancestry check): it refuses an existing file,
 hardlink, symlink or junction parent, the triage database (and WAL/SHM/journal/
 lock companions), a `.env` name, or a protected/secret location.
 
-## Verification details
+## Verify
 
 ```powershell
+py -m compileall -q .
 py -m unittest discover -s tests -q
-py -m unittest tests.test_adversarial -v
+py -m unittest tests.test_adversarial tests.test_stress_release -v
 py -m unittest tests.test_executor tests.test_server -q
 git diff --check
 ```
 
-The full synthetic suite is 338 tests across guardrails, redaction, scanner/schema,
-streaming checkpoint/resume, dedupe/rules, dossier batching, LLM schema/budgets/egress,
-executor journaling and previews, rollback, purge, bulk pending selection binding, the
-read-only sidecar export, the loopback console, and a dedicated 27-test adversarial
-regression suite covering guardrail bypasses, crash/reconciliation states, identity/hash
-replacement, volume mismatches, redaction/egress controls, safe read boundaries, and
-stale preview/selection bindings. It uses temporary trees, injected LLM transports, and
-ephemeral loopback-only server bindings. It never scans a live volume or makes a live
-network request. See `docs/ENGINEERING.md` for the verification strategy and
-`docs/LIMITATIONS.md` for residual risks and scope boundaries.
+The full synthetic suite is 407 tests and uses temporary trees, injected LLM transports,
+and ephemeral loopback-only server bindings. It never scans a live volume or makes a live
+network request. `tests/test_adversarial.py` is the dedicated Phase 7 hardening suite
+covering path/guardrail bypasses, dry-run and AI approval gates, crash/reconciliation
+states, hash/identity replacement, volume serial mismatches, redaction/egress controls,
+skipped-root reconciliation, safe read boundaries, scan resume, and stale preview/bulk
+selection bindings. `tests/test_stress_release.py` adds first-download release-stress
+coverage: volume-serial resume refusal plus CLI `--fresh`, stale preview/bulk selection
+after a file mutation, fail-closed LLM schema handling, interrupted move/rollback/purge
+reconciliation without duplicate rows, and the loopback/DOM/redaction boundary.
+
+## What to test / report
+
+Useful first-run checks:
+
+- the safe demo above completes with 1 move candidate and zero files moved;
+- `py -m unittest discover -s tests -q` is green on your Python 3.11+ build;
+- a second `scan` is incremental (`inserted: 0`) and keeps one row per path;
+- `preview` returns a `preview_id`, and `execute --apply --preview-id <id>` refuses after
+  any previewed file changes;
+- the console binds only to `127.0.0.1` and rejects a non-loopback `Host`/`Origin`.
+
+Report suspected vulnerabilities privately through `SECURITY.md` (GitHub security
+advisories), never in a public issue and never with real keys or `.env` contents. Report
+non-sensitive bugs, crash reproductions, and edge cases as GitHub issues with the Windows
+build, `py -V`, the command, expected/actual behavior, and redacted output. If a safety
+check blocks a legitimate path, report the exact path shape instead of editing the
+deny-list.
 
 ## Configuration
 
@@ -446,7 +523,10 @@ from the environment variable named by `llm.base_url_env`. `llm.max_retries`,
 `llm.backoff_seconds`, and `llm.max_consecutive_failures` tune retry/circuit behaviour.
 `scan.roots` is empty so no live volume is scanned by default, and
 `scan.checkpoint_batch_size` (default 500) bounds how many directory entries are committed
-per scan checkpoint. `load_config()` rejects plaintext secret fields.
+per scan checkpoint. `scan.roots`, `scan.exclude_drive_letters`, and `drive_priority` may be
+overridden per machine by an optional gitignored sibling `<config>.local.json` file (for
+example `config/triage.config.local.json`); security-sensitive sections cannot be overridden
+from the overlay. `load_config()` rejects plaintext secret fields.
 
 ## License
 

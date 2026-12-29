@@ -106,6 +106,16 @@ CREATE INDEX IF NOT EXISTS idx_files_parent_dir   ON files(parent_dir);
 CREATE INDEX IF NOT EXISTS idx_files_status       ON files(status);
 CREATE INDEX IF NOT EXISTS idx_files_inode        ON files(inode_id);
 CREATE INDEX IF NOT EXISTS idx_files_scan_run     ON files(scan_run_id);
+-- Slice B1 read-only lookup indexes.  abs_path already has a UNIQUE NOCASE index
+-- from the table definition; these cover name/extension/mtime sorting-filters and
+-- the drive-letter/drive-label predicates used by triage_lookup.find_files().
+CREATE INDEX IF NOT EXISTS idx_files_filename     ON files(filename COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_files_ext          ON files(ext);
+CREATE INDEX IF NOT EXISTS idx_files_mtime_utc    ON files(mtime_utc);
+CREATE INDEX IF NOT EXISTS idx_files_drive_letter
+    ON files(UPPER(SUBSTR(abs_path, 1, 1)));
+CREATE INDEX IF NOT EXISTS idx_files_drive_label
+    ON files(UPPER(COALESCE(drive_label, '')));
 
 -- Phase 7C.1 additive checkpoint tables.  A resumable scan keeps its cursor and
 -- counters here, with pending traversal frontier and bounded-memory seen state in

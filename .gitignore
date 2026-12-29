@@ -2,6 +2,7 @@
 .env
 .env.*
 !.env.example
+config/*.local.json
 .runtime/
 *.db
 *.db-wal

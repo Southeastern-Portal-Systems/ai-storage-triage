@@ -12,6 +12,7 @@ Commands:
 * ``verify-quarantine-roots`` — verify or upgrade legacy quarantine root provenance.
 * ``reconcile`` — classify interrupted quarantine journal intents.
 * ``batches`` — read-only quarantine batch summary.
+* ``find`` — read-only metadata search over the inventory (zero writes).
 * ``export-sidecar`` — read-only derived-artifact JSON export. SQLite may create
   transient ``-wal``/``-shm`` read scaffolding, and ``--output`` optionally
   creates a new file, but no inventory, decision, or quarantine row is written.
@@ -36,6 +37,7 @@ from typing import Any
 import triage_dedupe as dedupe
 import triage_executor as executor
 import triage_guardrails as guardrails
+import triage_lookup as lookup
 import triage_preview as preview
 import triage_rules as rules
 import triage_scanner as scanner
@@ -46,9 +48,41 @@ import triage_sidecar_output as sidecar_output
 REPO_ROOT = Path(__file__).resolve().parent
 DEFAULT_CONFIG = REPO_ROOT / "config" / "triage.config.json"
 
+_FIND_QUERY_PARAMS: tuple[str, ...] = (
+    "q",
+    "extension",
+    "min_size",
+    "max_size",
+    "min_age_days",
+    "max_age_days",
+    "stale_days",
+    "drive",
+    "status",
+    "verdict",
+    "category",
+    "decision_status",
+    "min_confidence",
+    "max_confidence",
+    "duplicate_only",
+    "canonical_only",
+    "sort",
+    "order",
+    "page",
+    "page_size",
+)
+
+
+class _RedactingArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that redacts credential-shaped diagnostics."""
+
+    def error(self, message: str) -> None:
+        self.print_usage(sys.stderr)
+        safe = lookup.redact_text(str(message))
+        self.exit(2, f"{self.prog}: error: {safe}\n")
+
 
 def _common_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(add_help=False)
+    parser = _RedactingArgumentParser(add_help=False)
     parser.add_argument(
         "--config",
         default=str(DEFAULT_CONFIG),
@@ -100,7 +134,11 @@ def _move_flags(parser: argparse.ArgumentParser) -> None:
 
 
 def _print(payload: Any) -> None:
-    print(json.dumps(payload, indent=2, ensure_ascii=True))
+    print(
+        json.dumps(
+            lookup.redact_payload(payload), indent=2, ensure_ascii=True
+        )
+    )
 
 
 class _ScanProgressPrinter:
@@ -151,7 +189,7 @@ def _infisical_hint() -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     common = _common_parser()
-    parser = argparse.ArgumentParser(
+    parser = _RedactingArgumentParser(
         prog="triage",
         description="AI storage hygiene & semantic triage engine",
     )
@@ -316,6 +354,99 @@ def build_parser() -> argparse.ArgumentParser:
 
     subparsers.add_parser(
         "batches", parents=[common], help="list quarantine batches (read-only)"
+    )
+
+    find = subparsers.add_parser(
+        "find",
+        parents=[common],
+        help="read-only metadata search over the inventory (zero writes)",
+    )
+    find.add_argument("--q", default=None, help="filename/path substring")
+    find.add_argument(
+        "--extension",
+        default=None,
+        help="file extension such as pdf or .pdf",
+    )
+    find.add_argument("--min-size", default=None, help="minimum size in bytes")
+    find.add_argument("--max-size", default=None, help="maximum size in bytes")
+    find.add_argument("--min-age-days", default=None, help="minimum age in days")
+    find.add_argument("--max-age-days", default=None, help="maximum age in days")
+    find.add_argument(
+        "--stale-days",
+        default=None,
+        help="additional minimum age in days",
+    )
+    find.add_argument(
+        "--drive",
+        default=None,
+        help="drive letter or volume label",
+    )
+    find.add_argument(
+        "--status",
+        default=None,
+        help="active|quarantined|restored|missing (default: active)",
+    )
+    find.add_argument(
+        "--verdict",
+        default=None,
+        help="keep|quarantine|review|unassigned",
+    )
+    find.add_argument(
+        "--category",
+        default=None,
+        help="decision category or 'uncategorized'",
+    )
+    find.add_argument(
+        "--decision-status",
+        default=None,
+        help="pending|applied|blocked_by_guardrail|dismissed",
+    )
+    find.add_argument(
+        "--min-confidence",
+        default=None,
+        help="minimum decision confidence (0.0-1.0)",
+    )
+    find.add_argument(
+        "--max-confidence",
+        default=None,
+        help="maximum decision confidence (0.0-1.0)",
+    )
+    find.add_argument(
+        "--duplicate-only",
+        action="store_true",
+        default=None,
+        help="only files in a duplicate group",
+    )
+    find.add_argument(
+        "--canonical-only",
+        action="store_true",
+        default=None,
+        help="only canonical keep files in a duplicate group",
+    )
+    find.add_argument(
+        "--sort",
+        default=None,
+        help="path|name|size|mtime|confidence (default: path)",
+    )
+    find.add_argument(
+        "--order",
+        default=None,
+        help="asc|desc (default: asc)",
+    )
+    find.add_argument(
+        "--page",
+        default=None,
+        help="1-based page number (default: 1)",
+    )
+    find.add_argument(
+        "--page-size",
+        default=None,
+        help="items per page 1-200 (default: 50)",
+    )
+    find.add_argument(
+        "--stale-after-days",
+        default=None,
+        help="freshness threshold in days (default: 7.0)",
     )
 
     sidecar.add_cli_arguments(subparsers, common)
@@ -630,6 +761,32 @@ def _run_batches(args: argparse.Namespace, config: dict[str, Any]) -> int:
     return 0
 
 
+def _run_find(args: argparse.Namespace, config: dict[str, Any]) -> int:
+    params = {
+        name: getattr(args, name)
+        for name in _FIND_QUERY_PARAMS
+        if getattr(args, name) is not None
+    }
+    stale_after_days = args.stale_after_days
+    if stale_after_days is None or (
+        isinstance(stale_after_days, str) and not stale_after_days.strip()
+    ):
+        stale_after_days = lookup.DEFAULT_STALE_AFTER_DAYS
+    policy = guardrails.policy_from_config(config)
+    connection = schema.connect_readonly_database(_resolve_db(args, config))
+    try:
+        payload = lookup.find_files(
+            connection,
+            params,
+            stale_after_days=stale_after_days,
+            policy=policy,
+        )
+    finally:
+        connection.close()
+    _print(payload)
+    return 0
+
+
 def _run_export_sidecar(args: argparse.Namespace, config: dict[str, Any]) -> int:
     database = _resolve_db(args, config)
     policy = guardrails.policy_from_config(config)
@@ -666,6 +823,7 @@ _HANDLERS = {
     "verify-quarantine-roots": _run_verify_quarantine_roots,
     "reconcile": _run_reconcile,
     "batches": _run_batches,
+    "find": _run_find,
     "export-sidecar": _run_export_sidecar,
 }
 
@@ -683,10 +841,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         FileNotFoundError,
         ValueError,
     ) as error:
-        print(f"error: {guardrails.redact_text(str(error))}", file=sys.stderr)
+        print(f"error: {lookup.redact_text(str(error))}", file=sys.stderr)
         return 1
     except Exception as error:  # noqa: BLE001 - CLI boundary must never leak secrets
-        print(f"error: {guardrails.redact_text(str(error))}", file=sys.stderr)
+        print(f"error: {lookup.redact_text(str(error))}", file=sys.stderr)
         return 1
 
 

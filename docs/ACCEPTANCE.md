@@ -2,7 +2,7 @@
 
 **Project:** AI Storage Hygiene & Semantic Triage Engine
 **Phase:** 6 — lightweight review console and live multi-drive acceptance (updated through
-Phase 7 hardening and Phase 7C scan/preview/approval/adversarial slices)
+Phase 7 hardening and Phase 7C.4 adversarial regression suite)
 **Date:** 2026-12-22
 **Audience:** operator running the console locally
 
@@ -24,7 +24,6 @@ Phase 7 hardening and Phase 7C scan/preview/approval/adversarial slices)
 | Filters by drive, category, confidence, verdict, search | query builder + `test_queue_filters_pagination_and_duplicate_comparison` |
 | One-command rollback from the console | batch and single-file rollback endpoints; preview by default, real restore requires `confirm` |
 | Full fixture workflow | `scan → dedupe → dossier → llm → execute → review override → rollback` in `test_end_to_end_fixture_workflow` with an in-process LLM transport |
-| Phase 7 adversarial regression suite | `tests/test_adversarial.py` covers guardrail bypasses, crash/failure injection, identity/hash replacement, volume mismatches, redaction/egress, safe reads, scan resume, and stale review bindings |
 | No live-drive scan, `.env` read, or destructive test | every test uses `.runtime/test-tmp` trees and temporary SQLite; no socket leaves loopback |
 
 **Automated tests never scan a live volume and never call a model endpoint.**
@@ -102,6 +101,7 @@ All endpoints are relative to `http://127.0.0.1:<port>`.
 | `GET` | `/api/summary` | Active/scanned bytes, reclaimable bytes, quarantined bytes, verdict/category/status counts, latest scan | no |
 | `GET` | `/api/queue` | Paginated decisions joined with file metadata and duplicate-group copies | no |
 | `GET` | `/api/preview` | Read-only grouped cleanup preview (`dry_run` by definition) | no |
+| `GET` | `/api/find` | Read-only filtered/paginated inventory metadata lookup with freshness metadata (`triage_lookup.find_files`) | no |
 | `POST` | `/api/decisions/<id>/override` | Operator verdict (`keep`, `quarantine`, `review`), optional rule log | yes |
 | `POST` | `/api/decisions/bulk-override` | All-or-nothing pending-decision bulk override; never moves files | yes |
 | `GET` | `/api/quarantine/batches` | Batch live counts/bytes and status totals | no |
@@ -114,6 +114,26 @@ All endpoints are relative to `http://127.0.0.1:<port>`.
 `verdict`, `drive`, `category`, `min_confidence`, `max_confidence`, `source`,
 `status`, `q` (filename/path search), `page`, `page_size` (max 200), `sort`
 (`confidence|size|age|path|decision`), `order` (`asc|desc`).
+
+### Find query parameters
+
+`GET /api/find` is a read-only, loopback-only metadata lookup that uses the same
+contract as `py triage_cli.py find` (`triage_lookup.parse_find_query` /
+`triage_lookup.find_files`). It accepts `q`, `extension`, `min_size`, `max_size`,
+`min_age_days`, `max_age_days`, `stale_days`, `drive`, `status` (default `active`),
+`verdict`, `category`, `decision_status`, `min_confidence`, `max_confidence`,
+`duplicate_only`, `canonical_only`, `sort` (`path|name|size|mtime|confidence`),
+`order` (`asc|desc`), `page`, `page_size` (1-200, default 50), and
+`stale_after_days` (default 7.0). Unknown keys, malformed values, or
+out-of-range values return HTTP 400 with `error: "invalid_query"`, `detail`, and
+`param`. `blocked_by_guardrail` is a valid `decision_status` filter value, never
+a `status` value. The HTTP 200 response is the JSON envelope `query`, `freshness`
+(`state` is `no-scan|empty|stale|current`), `items`, `total`, `page`, `page_size`,
+`total_pages`. Each item contains metadata only (`file_id`, `path`, `name`,
+`extension`, `size_bytes`, `mtime_utc`, `drive`, `status`, `hashes`, duplicate
+flags, and optional decision); protected/denied/secret paths and `missing` rows
+are never returned, `NULL` hashes stay `null`, and no file is opened or written.
+POST to `/api/find` is not routed.
 
 ### Override body
 
@@ -235,6 +255,151 @@ fails loudly if the database is from an incompatible install.
    batch” asks for confirmation and never overwrites an existing original file.
    A single action can be restored from its row.
 
+### Read-only lookup walkthrough (CLI and loopback API)
+
+Operators and local agents can inspect inventory metadata with the read-only
+`find` lookup without touching the console queue or any mutation path. It uses
+a read-only SQLite connection, never opens user file contents, and never moves
+or writes files.
+
+```powershell
+py triage_cli.py find --db .runtime/triage.sqlite3 --q report --extension pdf --sort size --order desc --page-size 25
+py triage_cli.py find --min-size 1000000 --min-age-days 30 --status active --page 2
+```
+
+With the console running, the loopback equivalent is:
+
+```powershell
+Invoke-RestMethod "http://127.0.0.1:8765/api/find?q=report&page_size=25"
+```
+
+### Local-agent boundary (Slice B5)
+
+Local agents use only the read-only CLI `find` command and the loopback-only
+console GET endpoints; there is no stdio MCP wrapper in B5 and no LAN, tunnel, or
+cloud exposure. The documented agent command is:
+
+```powershell
+py triage_cli.py find --config config/triage.config.json --extension log --min-age-days 30 --sort size --order desc --page-size 25
+```
+
+Loopback-only equivalents (while the operator-run console is active):
+
+```powershell
+Invoke-RestMethod "http://127.0.0.1:8765/api/find?extension=log&min_age_days=30&sort=size&order=desc&page_size=25"
+Invoke-RestMethod "http://127.0.0.1:8765/api/summary"
+```
+
+`find` and `/api/find` have no write/apply flag or route. Agents must not use
+mutation commands or flags (`scan`, `analyze`, `triage`, `execute --apply`,
+`rollback` restore, `purge-quarantine`) or write endpoints.
+
+Representative JSON output (synthetic inventory):
+
+```json
+{
+  "query": {
+    "q": "report",
+    "extension": ".pdf",
+    "min_size": null,
+    "max_size": null,
+    "min_age_days": null,
+    "max_age_days": null,
+    "stale_days": null,
+    "drive": null,
+    "status": "active",
+    "verdict": null,
+    "category": null,
+    "decision_status": null,
+    "min_confidence": null,
+    "max_confidence": null,
+    "duplicate_only": false,
+    "canonical_only": false,
+    "sort": "size",
+    "order": "desc",
+    "page": 1,
+    "page_size": 25
+  },
+  "freshness": {
+    "state": "current",
+    "is_current": true,
+    "is_stale": false,
+    "stale_after_days": 7.0,
+    "latest_completed_scan": {
+      "run_id": 1,
+      "started_at": "2026-12-23T12:48:19.769898Z",
+      "finished_at": "2026-12-23T12:48:19.769898Z",
+      "status": "completed"
+    },
+    "latest_completed_scan_at": "2026-12-23T12:48:19.769898Z",
+    "active_file_count": 1,
+    "active_bytes": 1000
+  },
+  "items": [
+    {
+      "file_id": 1,
+      "path": "E:\\Archive\\docs\\report.pdf",
+      "name": "report.pdf",
+      "extension": ".pdf",
+      "size_bytes": 1000,
+      "mtime_utc": "2026-12-21T12:48:19.769898Z",
+      "drive": "E",
+      "status": "active",
+      "hashes": {
+        "partial": null,
+        "full": null
+      },
+      "duplicate_group_id": null,
+      "is_duplicate": false,
+      "is_canonical": false,
+      "decision": null
+    }
+  ],
+  "total": 1,
+  "page": 1,
+  "page_size": 25,
+  "total_pages": 1
+}
+```
+
+Limits and error behavior:
+
+- `page_size` is 1-200 (default 50); `page` is 1-based up to 1,000,000; sizes
+  are limited to signed 64-bit SQLite integers; age and freshness thresholds are
+  0-365,000 days. Oversized integers, date-overflowing ages, and malformed values
+  fail cleanly with HTTP 400 `invalid_query` or CLI exit 1 (never HTTP 500).
+  Defaults are `status=active`, `sort=path`, `order=asc`. `blocked_by_guardrail`
+  is valid only as `decision_status`, never `status`.
+- `freshness.state` is `no-scan` (no completed scan run), `empty` (completed scan
+  with zero active files), `stale` (latest completed scan older than
+  `stale_after_days`, default 7.0, unparseable, or implausibly in the future
+  beyond 5 minutes of clock skew), or `current`. `active_file_count` and
+  `active_bytes` are visible row counts; `active_physical_file_count` and
+  `active_physical_bytes` deduplicate shared `inode_id` values.
+- A blank `stale_after_days` is treated as absent/default by both CLI and HTTP
+  (`find --stale-after-days ""` matches `GET /api/find?stale_after_days=`).
+  Validated non-credential custom batch IDs are preserved across quarantine batch
+  listing and detail retrieval; credential-shaped batch IDs are redacted in responses
+  and are display-only, so never reuse a redacted batch ID in a follow-up lookup or
+  rollback request. (B4.3 baseline: 0e6df3d.) CLI/HTTP errors and access logs redact
+  credential-shaped values, including dotted and URL-encoded forms.
+- Invalid CLI parameters exit 1 with `error: <param>: <message>`, for example:
+  `error: status: must be one of: active, quarantined, restored, missing (blocked_by_guardrail is a decision status; use decision_status)`.
+- Invalid HTTP parameters return HTTP 400 with the failing parameter:
+
+  ```json
+  {
+    "error": "invalid_query",
+    "detail": "must be one of: active, quarantined, restored, missing (blocked_by_guardrail is a decision status; use decision_status)",
+    "param": "status"
+  }
+  ```
+
+- A missing inventory database is never created: the CLI exits 1 and
+  `GET /api/find` returns HTTP 404 `database_not_found`. Protected/secret paths
+  and `missing` rows are never returned; `NULL` hashes remain `null`. `POST
+  /api/find` is not routed, and the console remains loopback-only (`127.0.0.1`).
+
 ---
 
 ## 6. Recommended live-drive onboarding
@@ -342,7 +507,7 @@ py -m unittest tests.test_server -v
 git diff --check
 ```
 
-Expected: the full discovery suite is green (319 tests at time of writing; the count may
+Expected: the full discovery suite is green (407 tests at time of writing; the count may
 grow). The suite covers the console contract, including:
 
 - loopback binding and rejection of `0.0.0.0` / `localhost` / LAN hosts;

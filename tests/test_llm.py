@@ -186,7 +186,7 @@ class LlmTestCase(unittest.TestCase):
     def test_settings_resolve_infisical_references_from_injected_environment(self) -> None:
         settings = llm.load_llm_settings(self.config, environ=self.environ)
         self.assertEqual(settings.base_url, "http://127.0.0.1:11434")
-        self.assertEqual(settings.model, "llama3.1:8b")
+        self.assertEqual(settings.model, "qwen3.5:4b")
         self.assertEqual(settings.api_key, FAKE_KEY)
         self.assertEqual(settings.endpoint_label, "http://127.0.0.1:11434")
         self.assertNotIn(FAKE_KEY, repr(settings))

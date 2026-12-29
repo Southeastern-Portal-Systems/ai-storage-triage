@@ -419,11 +419,16 @@ class RankingHelperTests(unittest.TestCase):
         )
 
     def test_config_settings_are_validated(self) -> None:
-        settings = rules.load_rule_settings(CONFIG_PATH)
-        self.assertEqual(settings.stale_days, 365)
-        self.assertEqual(len(settings.drive_priority), 3)
-        dedupe_settings = dedupe.load_dedupe_settings(CONFIG_PATH)
-        self.assertEqual(dedupe_settings.partial_chunk_bytes, 65536)
+        with tempfile.TemporaryDirectory(prefix="triage-rules-config-") as tmp:
+            config_path = Path(tmp) / "triage.config.json"
+            config_path.write_text(
+                CONFIG_PATH.read_text(encoding="utf-8"), encoding="utf-8"
+            )
+            settings = rules.load_rule_settings(config_path)
+            self.assertEqual(settings.stale_days, 365)
+            self.assertEqual(len(settings.drive_priority), 3)
+            dedupe_settings = dedupe.load_dedupe_settings(config_path)
+            self.assertEqual(dedupe_settings.partial_chunk_bytes, 65536)
 
 
 if __name__ == "__main__":

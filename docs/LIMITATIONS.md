@@ -1,74 +1,96 @@
-# Scope and Known Limitations
+# Scope and Limitations
 
-This page states what the project does not claim to do, what to keep in mind before a
-live run, and which improvements are intentionally left for later.
+This document records where the engine's guarantees intentionally stop. Read it
+together with `README.md` (safety invariants) and `docs/ACCEPTANCE.md`
+(operator-run onboarding) before a first live-drive session.
 
-## Platform and deployment
+## Platform scope
 
-- **Windows 10/11 only.** Filesystem behavior, volume identity, reparse-point handling,
-  and the operator workflow target Windows. Other platforms are not supported.
-- **Python 3.11+ standard library only.** There is no packaged installer, service,
-  tray application, or dependency bundle. Run commands from the repository root with the
-  `py` launcher.
-- **Operator-run CLI plus local browser console.** This is not a background daemon or a
-  multi-user server. The console binds only to `127.0.0.1` and has no authentication;
-  its trust boundary is the local Windows user account. Never expose it through a proxy,
-  tunnel, or non-loopback bind.
-- **Backups are still required.** Quarantine and rollback reduce risk; they are not a
-  backup strategy. Start with a backed-up, non-system volume and keep it quiescent during
-  mutation runs.
-- **No live-drive automation in tests.** The automated suite uses synthetic fixtures
-  only. Live-drive acceptance and onboarding remain manual operator activities documented
-  in `docs/ACCEPTANCE.md`.
+- **Windows-first.** Windows 10/11 with the `py` launcher and Python 3.11+ is the
+  supported target. Volume identity comes from `GetVolumeInformationW` (the
+  mounted volume serial and label).
+- On non-Windows hosts, an unmounted drive, or any volume-info failure, the
+  serial is reported as `NULL` ("unknown"). Scan resume, quarantine moves,
+  rollback, and purge **fail closed** when they cannot prove the volume identity;
+  they do not guess. See "start a fresh scan with `resume=False` after verifying
+  the drive".
+- Reparse points (junctions, symlinks, mount points) are detected with `lstat`
+  and never followed. They are reported, not traversed, and cannot be moved or
+  restored. Short names, alternate data streams, reserved/device names, and
+  case-insensitive path variants are normalized and deny-listed rather than
+  trusted.
+- Hardlinks are counted once by `(st_dev, st_ino)` and are never treated as
+  reclaimable duplicate copies.
+- Network shares, cloud-sync roots, and filesystems that misreport serials,
+  reparse attributes, or mtimes are outside the tested envelope. Cloud
+  placeholders are treated as protected and are never dehydrated or moved.
 
-## Operational scope
+## Test and CI scope
 
-- Semantic triage is optional. When enabled it requires an OpenAI-compatible
-  `/v1/chat/completions` endpoint and credentials injected through Infisical (or an
-  explicitly injected process environment); `.env` files are neither read nor supported.
-- Local models can be slow, inconsistent, or unavailable. Model output is treated as
-  advisory and fails closed to `review`; the deterministic dedupe/rules pass still works
-  without any model.
-- The engine does not classify file contents beyond bounded, redacted dossier snippets and
-  deterministic metadata rules. It is not an OCR, media-analysis, or malware-scanning
-  system.
-- Automated code never permanently deletes files. Quarantine purge is the sole deletion
-  path and is intentionally narrow, CLI-only in the UI, aged, confirmed, and hash/provenance
-  verified.
-- Volume serial matching assumes stable Windows volume identity. Keep the source drive
-  mounted and avoid changing files through other tools while scan, execute, rollback, or
-  purge operations are running. An interrupted scan resumes only when every root's mounted
-  volume serial still matches its checkpoint; otherwise the scanner refuses to resume and
-  requires a fresh scan after verifying the drive.
-- Previews and bulk approval are snapshots of reviewed content. If files or decisions
-  change after review, refresh the preview or queue and review again; stale previews and
-  selections are intentionally refused.
+- **Synthetic-only CI.** The GitHub Actions workflow runs on `windows-latest`
+  and executes `py -m compileall -q .` plus
+  `py -m unittest discover -s tests -q`. Every test builds temporary fixture
+  trees under the gitignored `.runtime/test-tmp/` and temporary or in-memory
+  SQLite databases. No test scans `C:\`, `D:\`, or any real volume.
+- **No live LLM calls in tests.** Triage tests use an in-process HTTP transport
+  with recorded responses. No test contacts Ollama, LM Studio, llama.cpp, a
+  hosted API, or any other network endpoint, and no test needs an Infisical
+  session or a real API key.
+- **No live-drive onboarding in automation.** Real-volume onboarding is
+  operator-run and documented in `docs/ACCEPTANCE.md`. A green suite proves the
+  safety logic, not that a particular drive is a good cleanup candidate.
+- The loopback console is started on an ephemeral `127.0.0.1` port in tests; all
+  requests stay on loopback.
 
-## Known security notes and residual risks
+## LLM scope
 
-- **Metadata-only binding when a full hash is unavailable.** Approval decisions bind to
-  content identity and are revalidated before mutation. For inventory rows whose
-  `full_hash` is `NULL`, the available content-identity metadata is used rather than a
-  verified full-content hash. Review the dry-run plan and keep backups before applying
-  quarantine to such candidates.
-- **Narrow path-call race window.** Filesystem operations are path-based. The executor
-  revalidates guardrails, identity, and mounted-volume serial immediately before each
-  operation and records durable journal intent, but a separate process changing the same
-  tree in the tiny interval between final validation and the OS call cannot be eliminated
-  by a user-space path check. Do not mutate the same directory tree concurrently, and use
-  the journal reconciliation path if an operation is interrupted.
-- **Legacy quarantine rows need explicit verification.** Rows created before stored
-  hashes/provenance existed must be explicitly verified and upgraded before rollback or
-  purge; the engine refuses to guess missing evidence.
-- **Single-user local console.** There are no accounts, roles, or remote-access controls.
-  Any local process running as your Windows user can call the loopback API. That is
-  intentional for a local tool, not a defense against a compromised local account.
-- **Synthetic fixture strings can trigger secret scanners.** The test suite deliberately
-  contains clearly synthetic credential-shaped strings to verify redaction. Review any
-  scanner findings against the test files before treating them as real credentials.
+- The client speaks the OpenAI-compatible `/v1/chat/completions` shape.
+  Malformed JSON, missing or unknown fields, unknown enums, and non-finite or
+  out-of-range confidence fail closed to `review` at `0.0`; they are never
+  trusted. A valid-looking verdict is still untrusted input.
+- Remote HTTP is refused unless explicitly opted into; redirects are disabled
+  and response bodies are bounded. A local model's factual accuracy, prompt
+  injection resistance, and language quality are not guaranteed.
+- Request and token budgets, a consecutive-failure circuit breaker, and prompt
+  fingerprints are guardrails, not a promise that a model will finish a run.
+- Dossiers read at most 512 bytes from `dossier.safe_extensions` only. There is
+  no OCR, binary inspection, embedding index, or full-content analysis. `.env*`,
+  keys, binaries, protected paths, reparse points, and cloud placeholders are
+  never opened.
 
-## Planned improvements
+## Console scope
 
-Bounded-memory resumable scanning, grouped cleanup previews, content-bound bulk pending
-approval, and the consolidated Phase 7C.4 adversarial regression suite shipped after
-`v0.1.0`. No planned Phase 7 improvements remain.
+- The review console binds **only** to `127.0.0.1`; there is no `--host` option,
+  no LAN binding, and no reverse-proxy or tunnel support. Do not expose it.
+- There is no user authentication. Any local process or local user that can
+  reach loopback can read the review queue. Run it on a single-operator machine.
+- The console never moves, rolls back, purges, or deletes files. Overrides write
+  pending operator decisions only; restores require a separate confirmed CLI or
+  API call, and purge is CLI-only.
+
+## Data and storage scope
+
+- The inventory is a single-writer SQLite database (WAL mode). Concurrent
+  mutating runs are refused by a writer lock. Hashing and moves are I/O-bound;
+  very large trees take time and disk space.
+- Quarantine is **not a backup**. Same-volume moves consume the same space;
+  cross-volume fallback copies to a verified sibling before removing the source.
+  Keep an independent backup before any first live run.
+- Permanent deletion exists only in `purge-quarantine` and requires the aged
+  cooling-off period, verified stored hashes and quarantine-root provenance,
+  `--confirm`, and `--apply`. Automated code never deletes files.
+- Runtime databases, logs, journals, and quarantine manifests belong in
+  `.runtime/` (gitignored) or under `<drive>:\_QUARANTINE\`. Treat them as
+  operational data, not source.
+
+## Verifying the claims
+
+```powershell
+py -m compileall -q .
+py -m unittest discover -s tests -q
+py -m unittest tests.test_adversarial tests.test_stress_release -v
+git diff --check
+```
+
+If a documented guarantee does not hold, report it per `SECURITY.md` rather
+than weakening a guardrail to make a test pass.

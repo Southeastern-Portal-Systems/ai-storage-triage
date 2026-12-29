@@ -4,8 +4,24 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-29
+
 ### Added
 
+- Read-only lookup contract: `triage_lookup.py`, the `find` CLI command, and the loopback
+  `GET /api/find` endpoint. Queries use a read-only SQLite connection, never open file
+  contents, exclude protected/secret/missing rows, and report inventory freshness
+  (`no-scan` / `empty` / `stale` / `current`).
+- Derived-artifact export: the `export-sidecar` CLI command plus the create-only
+  `triage_sidecar_output.py` writer for `triage-sidecar/1` JSON, with explicit nulls,
+  redaction, and deterministic ordering.
+- `scripts/harness_preflight.py`: read-only preflight that checks the git baseline,
+  compiles `triage_*.py` without writing bytecode into the repository, optionally asserts
+  an inventory digest, and optionally checks Infisical key presence without emitting
+  values. The project id comes from `--infisical-project-id` or `INFISICAL_PROJECT_ID`.
+- Release-stress suite (`tests/test_stress_release.py`) covering first-download flows,
+  volume-serial resume refusal, stale preview/bulk selections, fail-closed LLM schema
+  handling, and interrupted move/rollback/purge reconciliation.
 - Bounded-memory resumable scan checkpointing: directory entries stream from `os.scandir`
   in checkpoint-sized chunks, `scan_seen_paths` tracks the durable frontier, resume
   revalidates every mounted volume serial before mutating checkpoint state, and `scan`
@@ -40,9 +56,19 @@ All notable changes to this project are documented here.
 
 ### Changed
 
-- Synthetic-only suite expanded to 319 tests with drive-swap resume refusal, streaming
-  checkpoint, stale-selection, preview-binding, and consolidated adversarial regressions;
-  README, engineering notes, acceptance guide, changelog, and limitations updated.
+- Synthetic-only suite expanded to 407 tests across 14 modules, adding the read-only
+  lookup and CLI lookup/export suites, release-stress coverage, and consolidated
+  adversarial regressions; README, engineering notes, acceptance guide, changelog, and
+  limitations updated.
+
+## [0.1.1] - 2026-12-28
+
+### Added
+
+- Optional read-only `triage-sidecar/1` derived-artifact export (`triage_sidecar.py`).
+
+*Follow-up documentation correction on `main` after the tag: the README test count was
+aligned to the shipped 338-test suite.*
 
 ## [0.1.0] - 2026-12-22
 

@@ -2,9 +2,9 @@
   "schema_version": 1,
   "secrets": {
     "provider": "infisical",
-    "project": "ai-storage-triage",
+    "project": "ai-storage-triage-njkn",
     "environment": "dev",
-    "path": "/",
+    "path": "/ai-storage-triage",
     "required_keys": [
       "TRIAGE_LLM_API_KEY"
     ],
@@ -17,7 +17,7 @@
       "infisical_path": "/ai-storage-triage",
       "key": "TRIAGE_LLM_API_KEY"
     },
-    "model": "llama3.1:8b",
+    "model": "qwen3.5:4b",
     "timeout_seconds": 60,
     "max_requests_per_run": 200,
     "max_tokens_per_run": 200000,
