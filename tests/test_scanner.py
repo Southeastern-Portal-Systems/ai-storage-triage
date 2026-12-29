@@ -856,6 +856,170 @@ class CaseSensitivePathTest(DatabaseTestCase):
         )
 
 
+class TraversalKeyParityTest(DatabaseTestCase):
+    """M2 R1a (#1): traversal keys fold like v4, identity keys stay ASCII-only.
+
+    ``scan_seen_paths`` and ``scan_queue`` are keyed with ``os.path.normcase``
+    (Unicode folding on Windows), while ``files.path_key`` is ASCII-folded.  A
+    Windows path with an uppercase non-ASCII letter therefore has two different
+    keys, so reconciliation must look seen paths up by the traversal key rather
+    than by ``path_key``; otherwise such a file is marked ``missing`` on every
+    scan.
+    """
+
+    def inventory(self, root: Path) -> scanner.InventoryScanner:
+        return scanner.InventoryScanner(
+            self.connection,
+            volume_resolver=resolver_for({str(root): "FAKE-TRAVERSAL"}),
+        )
+
+    def test_non_ascii_uppercase_names_stay_active_across_scans(self) -> None:
+        root = Path(self._temp.name) / "unicode-drive"
+        (root / "Ünï").mkdir(parents=True)
+        (root / "Ünï" / "inside.txt").write_text(
+            "inside\n", encoding="utf-8", newline="\n"
+        )
+        for name in ("ÉCOLE.txt", "Αρχείο.txt", "ФАЙЛ.txt", "plain.txt"):
+            (root / name).write_text(f"{name}\n", encoding="utf-8", newline="\n")
+
+        first = self.inventory(root).scan([root])
+        self.assertEqual(first.status, "completed")
+        self.assertEqual(first.inserted, 5)
+        self.assertEqual(first.missing_marked, 0)
+        self.assertEqual(
+            {row["status"] for row in self.rows("SELECT status FROM files")},
+            {"active"},
+        )
+
+        second = self.inventory(root).scan([root])
+        self.assertEqual(second.missing_marked, 0)
+        self.assertEqual(second.inserted, 0)
+        self.assertEqual(second.updated, 0)
+        self.assertEqual(second.unchanged, 5)
+        self.assertEqual(
+            {row["status"] for row in self.rows("SELECT status FROM files")},
+            {"active"},
+        )
+
+        (root / "ÉCOLE.txt").unlink()
+        third = self.inventory(root).scan([root])
+        self.assertEqual(third.missing_marked, 1)
+        self.assertEqual(self.file_row("ÉCOLE.txt")["status"], "missing")
+        others = self.rows(
+            "SELECT status FROM files WHERE filename <> 'ÉCOLE.txt'"
+        )
+        self.assertEqual({row["status"] for row in others}, {"active"})
+
+    def test_interrupted_v4_form_checkpoint_resumes_without_false_missing(self) -> None:
+        root = Path(self._temp.name) / "v4-resume-drive"
+        root.mkdir()
+        (root / "ÉCOLE.txt").write_text("school\n", encoding="utf-8", newline="\n")
+        (root / "plain.txt").write_text("plain\n", encoding="utf-8", newline="\n")
+
+        def stop_before_reconcile(event: scanner.ScanProgress) -> None:
+            if event.phase == "reconciling":
+                raise SimulatedInterruption("stop after traversal, before reconcile")
+
+        with self.assertLogs(scanner.logger, level="ERROR"):
+            with self.assertRaises(SimulatedInterruption):
+                self.inventory(root).scan(
+                    [root], progress_callback=stop_before_reconcile
+                )
+
+        run_id = int(
+            self.rows("SELECT run_id FROM scan_runs ORDER BY run_id DESC LIMIT 1")[0][
+                "run_id"
+            ]
+        )
+        checkpoint = self.rows(
+            "SELECT status, phase FROM scan_checkpoints WHERE run_id = ?", (run_id,)
+        )[0]
+        self.assertEqual(checkpoint["phase"], "reconciling")
+        seen = int(
+            self.rows(
+                "SELECT COUNT(*) AS n FROM scan_seen_paths WHERE run_id = ?", (run_id,)
+            )[0]["n"]
+        )
+        self.assertGreater(seen, 0)
+
+        # Rewrite the traversal frontier with the exact v4 pre-fix form.
+        for row in self.rows(
+            "SELECT abs_path FROM scan_seen_paths WHERE run_id = ?", (run_id,)
+        ):
+            self.connection.execute(
+                "UPDATE scan_seen_paths SET path_key = ? "
+                "WHERE run_id = ? AND abs_path = ?",
+                (
+                    os.path.normcase(os.path.abspath(str(row["abs_path"]))),
+                    run_id,
+                    str(row["abs_path"]),
+                ),
+            )
+        self.connection.commit()
+
+        resumed = self.inventory(root).scan([root], resume_run_id=run_id)
+        self.assertEqual(resumed.run_id, run_id)
+        self.assertEqual(resumed.missing_marked, 0)
+        self.assertEqual(
+            {row["status"] for row in self.rows("SELECT status FROM files")},
+            {"active"},
+        )
+
+    def test_traversal_key_matches_v4_and_keeps_posix_case_variants_distinct(
+        self,
+    ) -> None:
+        drive = Path(self._temp.name) / "case-drive"
+        drive.mkdir()
+        upper = str(drive / "Report.txt")
+        lower = str(drive / "report.txt")
+        windows = scanner.InventoryScanner(self.connection, platform_kind="windows")
+        posix = scanner.InventoryScanner(self.connection, platform_kind="posix")
+
+        # v4 wrote every key through os.path.normcase(os.path.abspath(...)).
+        self.assertEqual(
+            windows._traversal_key(upper), os.path.normcase(os.path.abspath(upper))
+        )
+        self.assertEqual(
+            windows._traversal_key(lower), os.path.normcase(os.path.abspath(lower))
+        )
+        self.assertEqual(posix._traversal_key(upper), os.path.abspath(upper))
+        self.assertEqual(posix._traversal_key(lower), os.path.abspath(lower))
+        self.assertNotEqual(
+            posix._traversal_key(upper), posix._traversal_key(lower)
+        )
+
+        # Neither POSIX case variant hides the other from reconciliation.
+        cursor = self.connection.execute(
+            "INSERT INTO scan_runs (started_at, status, platform) "
+            "VALUES ('2026-01-01T00:00:00.000000Z', 'running', 'posix')"
+        )
+        run_id = int(cursor.lastrowid or 0)
+        insert_file_row(self.connection, upper, run_id=run_id)
+        insert_file_row(self.connection, lower, run_id=run_id)
+        for path in (upper, lower):
+            self.connection.execute(
+                "INSERT INTO scan_seen_paths (run_id, path_key, abs_path) "
+                "VALUES (?, ?, ?)",
+                (run_id, posix._traversal_key(path), path),
+            )
+        self.connection.commit()
+        state = scanner._RunState(
+            run_id=run_id,
+            roots=(str(drive),),
+            root_entries=(),
+            volumes={},
+            stats=scanner.ScanStats(run_id=run_id, roots=(str(drive),)),
+            scanned_roots=[str(drive)],
+        )
+        posix._reconcile_missing(state, None, 0.0, False)
+        self.assertEqual(
+            self.connection.execute(
+                "SELECT COUNT(*) FROM files WHERE status = 'missing'"
+            ).fetchone()[0],
+            0,
+        )
+
+
 class FakePosixProfile:
     """Minimal injected ``posix`` profile for the Slice 4e scanner tests.
 

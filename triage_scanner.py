@@ -1245,6 +1245,20 @@ class InventoryScanner:
             return False
         return True
 
+    def _traversal_key(self, path: str) -> str:
+        """Key for ``scan_queue``/``scan_seen_paths`` on this platform.
+
+        Windows keeps the pre-v5 ``os.path.normcase(os.path.abspath(...))`` form,
+        so an interrupted v4 checkpoint stays resumable and non-ASCII uppercase
+        names match their own seen row.  POSIX keeps the exact absolute path, so
+        case variants never hide each other (M2 remediation R1a).
+        """
+
+        absolute = os.path.abspath(path)
+        if self.platform_kind == triage_platform.PLATFORM_WINDOWS:
+            return os.path.normcase(absolute)
+        return absolute
+
     def _enqueue_directory(
         self, state: _RunState, root_index: int, path: str
     ) -> None:
@@ -1256,7 +1270,7 @@ class InventoryScanner:
             (
                 state.run_id,
                 int(root_index),
-                os.path.normcase(absolute),
+                self._traversal_key(absolute),
                 absolute,
                 utc_now_iso(),
             ),
@@ -1407,7 +1421,7 @@ class InventoryScanner:
             with os.scandir(directory) as iterator:
                 chunk: list[os.DirEntry[str]] = []
                 for entry in iterator:
-                    path_key = os.path.normcase(os.path.abspath(entry.path))
+                    path_key = self._traversal_key(entry.path)
                     already_seen = self.connection.execute(
                         "SELECT 1 FROM scan_seen_paths "
                         "WHERE run_id = ? AND path_key = ? LIMIT 1",
@@ -1470,7 +1484,7 @@ class InventoryScanner:
         with self.connection:
             for entry in chunk:
                 path = os.path.abspath(entry.path)
-                path_key = os.path.normcase(path)
+                path_key = self._traversal_key(path)
                 cursor = self.connection.execute(
                     "INSERT OR IGNORE INTO scan_seen_paths "
                     "(run_id, path_key, abs_path) VALUES (?, ?, ?)",
@@ -1593,7 +1607,7 @@ class InventoryScanner:
         self.connection.execute(
             "INSERT OR IGNORE INTO scan_seen_paths "
             "(run_id, path_key, abs_path) VALUES (?, ?, ?)",
-            (run_id, os.path.normcase(record.abs_path), record.abs_path),
+            (run_id, self._traversal_key(record.abs_path), record.abs_path),
         )
 
         existing = self._find_existing(record)
@@ -1745,13 +1759,11 @@ class InventoryScanner:
             return
         if not state.scanned_roots:
             return
-        root_norms = [
-            os.path.normcase(os.path.abspath(root)) for root in state.scanned_roots
-        ]
+        root_norms = [self._traversal_key(root) for root in state.scanned_roots]
         last_id = max(0, int(state.reconcile_last_file_id or 0))
         while True:
             rows = self.connection.execute(
-                "SELECT file_id, abs_path, path_key, content_generation FROM files "
+                "SELECT file_id, abs_path, content_generation FROM files "
                 "WHERE status = 'active' AND file_id > ? "
                 "ORDER BY file_id LIMIT ?",
                 (last_id, _MISSING_BATCH_SIZE),
@@ -1763,17 +1775,18 @@ class InventoryScanner:
             for row in rows:
                 file_id = int(row["file_id"])
                 last_id = file_id
-                abs_norm = os.path.normcase(str(row["abs_path"]))
+                abs_norm = self._traversal_key(str(row["abs_path"]))
                 if not any(
                     _is_within(abs_norm, root_norm) for root_norm in root_norms
                 ):
                     continue
-                # Scoped by the platform identity key, so two POSIX case variants
-                # never mark each other missing.
+                # Scoped by the traversal key that scan_seen_paths is written with,
+                # so non-ASCII uppercase names match on Windows and two POSIX case
+                # variants never mark each other missing.
                 seen = self.connection.execute(
                     "SELECT 1 FROM scan_seen_paths "
                     "WHERE run_id = ? AND path_key = ? LIMIT 1",
-                    (state.run_id, str(row["path_key"])),
+                    (state.run_id, abs_norm),
                 ).fetchone()
                 if seen is not None:
                     continue
