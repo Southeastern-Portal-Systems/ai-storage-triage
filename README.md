@@ -7,10 +7,10 @@ approved items into a per-drive `_QUARANTINE\<batch_id>\` folder with a reversib
 journal, and provides a loopback-only web review console with operator overrides and
 one-click restores.
 
-**At a glance:** Python 3.11+ standard library only · 319 synthetic tests · local
+**At a glance:** Python 3.11+ standard library only · 338 synthetic tests · local
 loopback console · dry-run defaults · durable quarantine journal · MIT license
 
-**Status:** `v0.1.0` is the initial public release. `main` also includes Phase 7C.1
+**Status:** `v0.1.1` is the current public release. `main` also includes Phase 7C.1
 bounded-memory resumable scan checkpointing, Phase 7C.2 read-only grouped cleanup
 previews with content-bound bulk approval, and the Phase 7C.4 consolidated deterministic
 adversarial regression suite. The core pipeline, quarantine executor, rollback/purge
@@ -72,7 +72,7 @@ py -m compileall -q .
 py -m unittest discover -s tests -q
 ```
 
-Expected tail: `Ran 319 tests in ...s` followed by `OK`. For the full operator checklist,
+Expected tail: `Ran 338 tests in ...s` followed by `OK`. For the full operator checklist,
 console API, live-drive onboarding, and rollback/purge procedure, see
 `docs/ACCEPTANCE.md`.
 
