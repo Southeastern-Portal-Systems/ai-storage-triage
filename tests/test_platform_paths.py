@@ -327,6 +327,38 @@ class GuardrailPathSplitTest(unittest.TestCase):
                 (True, "protected location: Windows system directory"),
             )
 
+    def test_moved_internals_are_patched_through_the_new_module_only(self) -> None:
+        # Re-exporting a name preserves *identity*, not name resolution: a call
+        # made inside ``triage_guardrails_paths`` looks the name up in that
+        # module's globals, so a patch on ``triage_guardrails`` is invisible to
+        # it.  This is the behavioural half the identity test cannot show.
+        def sentinel(*_args, **_kwargs):
+            raise AssertionError("intercepted")
+
+        windows_path = "C:\\Windows\\System32\\x.dll"
+        deny = (True, "protected location: Windows system directory")
+
+        # Moved-to-moved calls answer only to a patch on the new module.
+        patch_foreign = mock.patch.object(
+            guardrails_paths, "_normalize_for_platform", sentinel
+        )
+        with patch_foreign, self.assertRaises(AssertionError):
+            guardrails.is_protected_path_name(windows_path, platform_kind="windows")
+
+        with mock.patch.object(guardrails, "_normalize_for_platform", sentinel):
+            self.assertEqual(
+                guardrails.is_protected_path_name(
+                    windows_path, platform_kind="windows"
+                ),
+                deny,
+            )
+
+        # Code that stayed behind still resolves the re-export in its own
+        # globals, so a patch on triage_guardrails does reach it.
+        patch_stayed = mock.patch.object(guardrails, "validate_path_form", sentinel)
+        with patch_stayed, self.assertRaises(AssertionError):
+            guardrails.canonicalize_policy_path("C:/Temp/x.dll")
+
 
 class GuardrailModuleSizeTest(unittest.TestCase):
     """M2.9 caps both modules, with no exception."""
