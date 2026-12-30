@@ -35,13 +35,19 @@ def _insert_v5_run(
     *,
     kind: object = None,
     roots: object = None,
+    raw_roots: str | None = None,
     finished: str = TS,
 ) -> int:
     cursor = connection.execute(
         "INSERT INTO scan_runs "
         "(started_at, finished_at, roots_json, status, platform) "
         "VALUES (?, ?, ?, 'completed', ?)",
-        (finished, finished, json.dumps(roots or []), kind),
+        (
+            finished,
+            finished,
+            raw_roots if raw_roots is not None else json.dumps(roots or []),
+            kind,
+        ),
     )
     connection.commit()
     return int(cursor.lastrowid)
@@ -151,7 +157,19 @@ class ClassifyPathKindTests(unittest.TestCase):
                 self.assertIsNone(path_kind.classify_path_kind(value))
 
     def test_ambiguous_or_empty_values(self) -> None:
-        for value in ("", None, 42, b"/x", "relative.txt", "C:", "\\server"):
+        for value in (
+            "",
+            None,
+            42,
+            b"/x",
+            "relative.txt",
+            "C:",
+            "\\server",
+            # Unicode letters must not pass as a drive letter (``K`` KELVIN SIGN
+            # lowercases to ``k`` but is not an ASCII drive letter).
+            "\u212a:\\x",
+            "\u0130:\\x",
+        ):
             with self.subTest(value=value):
                 self.assertIsNone(path_kind.classify_path_kind(value))
 
@@ -199,6 +217,12 @@ class RootsDeclarationTests(unittest.TestCase):
                 self.assertIsNone(
                     path_kind.roots_declaration(roots, tolerant=True)
                 )
+
+    def test_deeply_nested_json_is_a_controlled_error(self) -> None:
+        deep = "[" * 50000 + "]" * 50000
+        self.assertIsNone(path_kind.roots_declaration(deep, tolerant=True))
+        with self.assertRaises(path_kind.PlatformEvidenceError):
+            path_kind.roots_declaration(deep, tolerant=False)
 
 
 class _QueryLog:
@@ -325,6 +349,28 @@ class ResolveRunPlatformTests(_V5Case):
                 self.connection, run_id, default_platform="darwin"
             )
 
+    def test_deeply_nested_roots_keep_column_precedence(self) -> None:
+        deep = "[" * 50000 + "]" * 50000
+        run_id = _insert_v5_run(self.connection, kind="posix", raw_roots=deep)
+        self.assertEqual(
+            path_kind.resolve_run_platform(
+                self.connection, run_id, check_conflict=True
+            ),
+            path_kind.RunPlatform("posix", "column", False),
+        )
+        legacy = _insert_v5_run(self.connection, raw_roots=deep, finished=LATER)
+        with self.assertRaises(path_kind.PlatformEvidenceError):
+            path_kind.resolve_run_platform(self.connection, legacy)
+
+    def test_non_integer_run_id_raises(self) -> None:
+        _insert_v5_run(self.connection, kind="posix")
+        for value in (1.5, 1.0, "1", True, None):
+            with (
+                self.subTest(value=value),
+                self.assertRaises(path_kind.PlatformEvidenceError),
+            ):
+                path_kind.resolve_run_platform(self.connection, value)
+
     def test_latest_run_platform_uses_the_newest_run(self) -> None:
         self.assertEqual(
             path_kind.latest_run_platform(self.connection),
@@ -335,6 +381,50 @@ class ResolveRunPlatformTests(_V5Case):
         self.assertEqual(
             path_kind.latest_run_platform(self.connection).kind, "windows"
         )
+
+
+class SidecarRunKindTests(_V5Case):
+    def test_mixed_platform_runs_keep_their_own_kind(self) -> None:
+        windows = _insert_v5_run(self.connection, kind="windows")
+        posix = _insert_v5_run(self.connection, kind="posix", finished=LATER)
+        _insert_v5_file(
+            self.connection, windows, "D:\\a.txt", serial=WINDOWS_SERIAL
+        )
+        _insert_v5_file(
+            self.connection, posix, "/mnt/x/b.txt", serial=POSIX_SERIAL
+        )
+
+        artifacts = sidecar.export_sidecar(self.connection)["artifacts"]
+
+        self.assertEqual(
+            {entry["raw_path"]: entry["volume_serial_kind"] for entry in artifacts},
+            {"a.txt": "volume-serial", "b.txt": "fs-uuid"},
+        )
+
+    def _export_with_run_id(self, literal: str) -> None:
+        with tempfile.TemporaryDirectory(
+            prefix="path-kind-run-id-", dir=_RUNTIME
+        ) as tmp:
+            connection = schema.connect_database(Path(tmp) / "sidecar.sqlite3")
+            try:
+                run_id = _insert_v5_run(connection, kind="posix")
+                _insert_v5_file(
+                    connection, run_id, "/mnt/x/a.txt", serial=POSIX_SERIAL
+                )
+                connection.execute("PRAGMA foreign_keys = OFF")
+                connection.execute(f"UPDATE files SET scan_run_id = {literal}")
+                connection.commit()
+                sidecar.export_sidecar(connection)
+            finally:
+                connection.close()
+
+    def test_fractional_and_non_numeric_run_ids_fail_closed(self) -> None:
+        for label, literal in (("fractional", "1.5"), ("text", "'abc'")):
+            with (
+                self.subTest(label=label),
+                self.assertRaises(path_kind.PlatformEvidenceError),
+            ):
+                self._export_with_run_id(literal)
 
 
 class ReaderAgreementTests(_V5Case):
@@ -434,6 +524,7 @@ class LegacyV4Tests(unittest.TestCase):
         finally:
             connection.commit()
             connection.close()
+        before = hashlib.sha256(self.path.read_bytes()).hexdigest()
 
         reader = schema.connect_readonly_database(self.path)
         try:
@@ -443,12 +534,18 @@ class LegacyV4Tests(unittest.TestCase):
             payload = lookup.find_files(
                 reader, {"sort": "path", "order": "asc"}
             )
+            user_version = reader.execute("PRAGMA user_version").fetchone()[0]
         finally:
             reader.close()
+        after = hashlib.sha256(self.path.read_bytes()).hexdigest()
+
         self.assertEqual(
             [item["path"] for item in payload["items"]],
             ["/mnt/x/B.txt", "/mnt/x/a.txt"],
         )
+        self.assertEqual(user_version, 4)
+        self.assertEqual(after, before)
+        self.assertFalse(Path(str(self.path) + "-wal").exists())
 
     def test_find_with_no_runs_defaults_and_reads_nothing(self) -> None:
         connection = _v4_connection(self.path)
@@ -458,11 +555,13 @@ class LegacyV4Tests(unittest.TestCase):
         reader = schema.connect_readonly_database(self.path)
         try:
             payload = lookup.find_files(reader)
+            user_version = reader.execute("PRAGMA user_version").fetchone()[0]
         finally:
             reader.close()
 
         self.assertEqual(payload["items"], [])
         self.assertEqual(payload["total"], 0)
+        self.assertEqual(user_version, 4)
         self.assertEqual(hashlib.sha256(self.path.read_bytes()).hexdigest(), before)
         self.assertFalse(Path(str(self.path) + "-wal").exists())
 

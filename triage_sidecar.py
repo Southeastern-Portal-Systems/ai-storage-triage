@@ -147,6 +147,17 @@ def _as_int(value: Any) -> int | None:
         return None
 
 
+def _require_run_id(value: Any) -> int:
+    """One exact run id: a fractional or non-numeric value must not be guessed."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.isascii() and value.isdigit():
+        return int(value)
+    raise path_kind.PlatformEvidenceError(
+        f"file row scan_run_id is not a run id: {value!r}"
+    )
+
+
 def _as_float(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
         return None
@@ -557,16 +568,13 @@ def _collect_artifacts(
                 for anchor in anchors
             ):
                 continue
-            run_id = _as_int(row["scan_run_id"])
-            if run_id is None:
-                platform_kind = platform.PLATFORM_WINDOWS
-            else:
-                platform_kind = kinds.get(run_id)
-                if platform_kind is None:
-                    platform_kind = path_kind.resolve_run_platform(
-                        connection, run_id
-                    ).kind
-                    kinds[run_id] = platform_kind
+            run_id = _require_run_id(row["scan_run_id"])
+            platform_kind = kinds.get(run_id)
+            if platform_kind is None:
+                platform_kind = path_kind.resolve_run_platform(
+                    connection, run_id
+                ).kind
+                kinds[run_id] = platform_kind
             artifacts.append(
                 _artifact(
                     row,

@@ -58,7 +58,7 @@ def classify_path_kind(path: object) -> str | None:
         return platform.PLATFORM_POSIX
     if (
         len(path) >= 3
-        and "a" <= path[0].lower() <= "z"
+        and path[0] in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
         and path[1] == ":"
         and path[2] in "\\/"
     ):
@@ -73,7 +73,7 @@ def _entries(roots_json: object) -> tuple[Any, ...]:
         return ()
     try:
         payload = json.loads(roots_json)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return ()
     return tuple(payload if isinstance(payload, list) else [payload])
 
@@ -89,7 +89,7 @@ def roots_declaration(roots_json: object, *, tolerant: bool) -> str | None:
         return None
     try:
         payload = json.loads(roots_json)
-    except (TypeError, ValueError) as error:
+    except (TypeError, ValueError, RecursionError) as error:
         if tolerant:
             return None
         raise PlatformEvidenceError(
@@ -143,10 +143,9 @@ def _run_record(
     connection: sqlite3.Connection, run_id: object
 ) -> tuple[int, object, object]:
     """Return ``(run_id, roots_json, platform)``; a missing column reads as NULL."""
-    try:
-        run = int(run_id)  # type: ignore[arg-type]
-    except (TypeError, ValueError) as error:
-        raise PlatformEvidenceError(f"scan run {run_id!r} is not a run id") from error
+    if isinstance(run_id, bool) or not isinstance(run_id, int):
+        raise PlatformEvidenceError(f"scan run {run_id!r} is not a run id")
+    run = run_id
     columns = {
         str(row[1]) for row in connection.execute("PRAGMA table_info(scan_runs)")
     }
