@@ -6,9 +6,8 @@ it the identity key of any path below the mount is ``fs_root`` joined with the
 mount-relative path, without a leading ``/``: two bind mounts of one filesystem
 give one file one key, while ``/a`` and ``/ab`` never share one.
 
-Every helper here is pure string or mount-table work.  Nothing opens, stats or
-walks a user path, the stored ``roots_json`` stays untrusted, and the module is
-not wired into the scanner yet (R1c/R1d own that).
+Every helper is pure string or mount-table work: nothing opens, stats or walks a
+user path, stored ``roots_json`` stays untrusted, and R1c/R1d do the wiring.
 """
 
 from __future__ import annotations
@@ -264,9 +263,10 @@ def _entries(roots_json: object) -> tuple[Mapping[str, Any], ...] | None:
 
 
 def _annotation(entry: Mapping[str, Any]) -> dict[str, Any]:
-    """The binding keys an entry records; a legacy entry records none."""
+    """Every identity field an entry records; a legacy entry omits the rest."""
 
-    return {key: entry[key] for key in ("fs_root", "nested_mounts") if key in entry}
+    keys = ("volume_root", "drive_serial", "fs_root", "nested_mounts")
+    return {key: entry[key] for key in keys if key in entry}
 
 
 def covering_entry(roots_json: object, abs_path: str) -> Mapping[str, Any] | None:
