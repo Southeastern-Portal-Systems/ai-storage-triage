@@ -2337,6 +2337,89 @@ class ExecutorTestCase(unittest.TestCase):
             self.decision(malformed_file)["status"], "blocked_by_guardrail"
         )
 
+    def test_preview_bound_apply_rejects_changed_malformed_size_before_writes(
+        self,
+    ) -> None:
+        healthy_payload = b"stale fingerprint healthy payload"
+        healthy_path = self.write("Archive/stale-healthy.bin", healthy_payload)
+        healthy_file = self.add_decision(healthy_path, confidence=0.95)
+        malformed_payload = b"stale fingerprint malformed payload"
+        malformed_path = self.write("Archive/stale-malformed.bin", malformed_payload)
+        malformed_file = self.add_decision(malformed_path, confidence=0.95)
+        self.connection.execute(
+            "UPDATE files SET size_bytes = ? WHERE file_id = ?",
+            ("not-a-size", malformed_file),
+        )
+        self.connection.commit()
+
+        first = preview.build_cleanup_preview(
+            self.connection, drive_root=self.drive, now=NOW
+        )
+        first_item = next(
+            item for item in first["items"] if item["file_id"] == malformed_file
+        )
+        self.assertIsNone(first_item["size_bytes"])
+
+        # Same row, a different unreadable value: both display as NULL, so the
+        # fingerprint has to separate them or a bound apply would ride a
+        # preview that no longer describes the store.
+        self.connection.execute(
+            "UPDATE files SET size_bytes = ? WHERE file_id = ?",
+            (4.5, malformed_file),
+        )
+        self.connection.commit()
+
+        self.assertNotEqual(
+            preview.preview_fingerprint(
+                self.connection, drive_root=self.drive, now=NOW
+            ),
+            first["preview_id"],
+        )
+        with self.assertRaises(preview.StalePreviewError) as raised:
+            executor.execute_quarantine(
+                self.connection,
+                dry_run=False,
+                drive_root=self.drive,
+                batch_id="batch-stale-malformed-size",
+                now=NOW,
+                expected_preview_id=first["preview_id"],
+            )
+        self.assertIn("re-run preview", str(raised.exception))
+
+        # Refused before reconciliation, moves, actions and journals.
+        self.assertTrue(healthy_path.exists())
+        self.assertEqual(healthy_path.read_bytes(), healthy_payload)
+        self.assertTrue(malformed_path.exists())
+        self.assertEqual(malformed_path.read_bytes(), malformed_payload)
+        self.assertEqual(self.actions(), [])
+        self.assertEqual(self.journals(), [])
+        self.assertEqual(self.decision(healthy_file)["status"], "pending")
+        self.assertEqual(self.decision(malformed_file)["status"], "pending")
+
+        # A fresh preview of the new value is still usable and still reports
+        # an unknown size in the public output.
+        refreshed = preview.build_cleanup_preview(
+            self.connection, drive_root=self.drive, now=NOW
+        )
+        self.assertNotEqual(refreshed["preview_id"], first["preview_id"])
+        refreshed_item = next(
+            item for item in refreshed["items"] if item["file_id"] == malformed_file
+        )
+        self.assertIsNone(refreshed_item["size_bytes"])
+        applied = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-stale-malformed-size-refreshed",
+            now=NOW,
+            expected_preview_id=refreshed["preview_id"],
+        )
+        self.assertEqual(applied.moved, 1)
+        self.assertEqual(applied.blocked, 1)
+        self.assertFalse(healthy_path.exists())
+        self.assertTrue(malformed_path.exists())
+        self.assertEqual(malformed_path.read_bytes(), malformed_payload)
+
     def test_schema_exposes_quarantine_actions_and_constraints(self) -> None:
         schema.verify_schema(self.connection)
         indexes = {

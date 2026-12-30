@@ -207,6 +207,33 @@ def _display_reason(row: sqlite3.Row, bucket: str, reason: str) -> str:
     return guardrails.redact_text(str(row["reason"] or "no reason recorded"))
 
 
+def _fingerprint_size(value: Any) -> Any:
+    """The ``size_bytes`` slot of a fingerprinted row.
+
+    A byte count the numeric contract accepts is included as that integer, so
+    valid rows keep the exact payload they always had.  A value the contract
+    refuses is tagged with its stored kind and exact stored value instead of
+    collapsing to ``None``: ``"not-a-size"`` and ``4.5`` both display as
+    ``NULL`` but must not share a ``preview_id``, or a rewrite from one
+    malformed value to another would leave a stale preview looking fresh.
+    """
+
+    size_bytes = _size_or_none(value)
+    if size_bytes is not None:
+        return size_bytes
+    if value is None:
+        return {"unknown": "null"}
+    if isinstance(value, bool):
+        return {"unknown": "bool", "value": bool(value)}
+    if isinstance(value, int):
+        return {"unknown": "int", "value": str(value)}
+    if isinstance(value, float):
+        return {"unknown": "real", "value": repr(float(value))}
+    if isinstance(value, bytes):
+        return {"unknown": "blob", "value": value.hex()}
+    return {"unknown": type(value).__name__, "value": str(value)}
+
+
 def _fingerprint_row(row: sqlite3.Row, dry_item: Any) -> dict[str, Any]:
     return {
         "decision_id": int(row["decision_id"]),
@@ -229,7 +256,7 @@ def _fingerprint_row(row: sqlite3.Row, dry_item: Any) -> dict[str, Any]:
         "abs_path": row["abs_path"],
         "parent_dir": row["parent_dir"],
         "filename": row["filename"],
-        "size_bytes": _size_or_none(row["size_bytes"]),
+        "size_bytes": _fingerprint_size(row["size_bytes"]),
         "mtime_utc": row["mtime_utc"],
         "ctime_utc": row["ctime_utc"],
         "inode_id": row["inode_id"],
