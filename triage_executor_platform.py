@@ -33,16 +33,20 @@ _ACTION_PATHS = ("original_path", "quarantine_path")
 _ENTRY_PATHS = (*_JOURNAL_PATHS, "drive_root", "quarantine_root")
 _ACTION_ALL_PATHS = (*_ACTION_PATHS, "drive_root", "quarantine_root")
 _JOURNAL_IDS = ("journal_id", "action_id", "decision_id", "file_id")
+_ID_LIMIT = 2**63  # SQLite stores signed 64-bit integers only.
 
 
 def _int_or_none(value: Any) -> int | None:
-    """An exactly integral id; text, blobs and real numbers never convert."""
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value
+    """An exactly integral id inside SQLite's range; text and reals never convert."""
     if isinstance(value, str) and value.isascii():
         text = value.strip()
-        return int(text) if text.lstrip("-").isdigit() else None
-    return None
+        try:
+            value = int(text) if text.lstrip("-").isdigit() else None
+        except ValueError:  # e.g. "--1", or more digits than int() accepts
+            return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if -_ID_LIMIT <= value < _ID_LIMIT else None
 
 
 def journal_identity_reason(
@@ -110,9 +114,7 @@ def _decision_row(connection: sqlite3.Connection, decision_id: Any) -> sqlite3.R
     identifier = _int_or_none(decision_id)
     if identifier is None:
         return None
-    return connection.execute(
-        "SELECT * FROM triage_decisions WHERE decision_id = ?", (identifier,)
-    ).fetchone()
+    return connection.execute("SELECT * FROM triage_decisions WHERE decision_id = ?", (identifier,)).fetchone()
 
 
 def _decision_file_id(connection: sqlite3.Connection, decision_id: Any) -> int | None:
@@ -120,36 +122,31 @@ def _decision_file_id(connection: sqlite3.Connection, decision_id: Any) -> int |
     return None if row is None else _int_or_none(row["file_id"])
 
 
+def decision_identity_reason(connection: sqlite3.Connection, decision_id: Any) -> str:
+    """Refuse a linked decision row whose own ids are not exactly integral."""
+    row = _decision_row(connection, decision_id)
+    return "" if row is None else journal_identity_reason(row, ("decision_id", "file_id"))
+
+
 def _latest_decision(connection: sqlite3.Connection, file_id: int | None) -> sqlite3.Row | None:
     identifier = _int_or_none(file_id)
     if identifier is None:
         return None
-    return connection.execute(
-        "SELECT * FROM triage_decisions WHERE file_id = ? "
-        "ORDER BY decision_id DESC LIMIT 1",
-        (identifier,),
-    ).fetchone()
+    return connection.execute("SELECT * FROM triage_decisions WHERE file_id = ? ORDER BY decision_id DESC LIMIT 1", (identifier,)).fetchone()
 
 
 def _action_row(connection: sqlite3.Connection, action_id: Any) -> sqlite3.Row | None:
     identifier = _int_or_none(action_id)
     if identifier is None:
         return None
-    return connection.execute(
-        "SELECT * FROM quarantine_actions WHERE action_id = ?", (identifier,)
-    ).fetchone()
+    return connection.execute("SELECT * FROM quarantine_actions WHERE action_id = ?", (identifier,)).fetchone()
 
 
-def _entries_for_action(
-    connection: sqlite3.Connection, action_id: Any
-) -> list[sqlite3.Row]:
+def _entries_for_action(connection: sqlite3.Connection, action_id: Any) -> list[sqlite3.Row]:
     identifier = _int_or_none(action_id)
     if identifier is None:
         return []
-    return connection.execute(
-        "SELECT * FROM quarantine_journal WHERE action_id = ? ORDER BY journal_id",
-        (identifier,),
-    ).fetchall()
+    return connection.execute("SELECT * FROM quarantine_journal WHERE action_id = ? ORDER BY journal_id", (identifier,)).fetchall()
 
 
 def decision_platform_reason(
@@ -180,17 +177,12 @@ def action_platform_reason(
     """The platform refusal for an action and every journal entry naming it."""
     decision = _latest_decision(connection, action["file_id"])
     linked = (action["file_id"], None if decision is None else decision["file_id"])
-    for file_id in linked:
-        reason = file_platform_reason(connection, file_id)
-        if reason:
-            return reason
-    paths = [action[column] for column in _ACTION_ALL_PATHS]
-    reason = path_platform_reason(*paths)
-    if reason:
-        return reason
-    return _entries_platform_reason(
-        connection, _entries_for_action(connection, action["action_id"])
+    checks = [file_platform_reason(connection, file_id) for file_id in linked]
+    checks.append(path_platform_reason(*(action[c] for c in _ACTION_ALL_PATHS)))
+    checks.append(
+        _entries_platform_reason(connection, _entries_for_action(connection, action["action_id"]))
     )
+    return next((reason for reason in checks if reason), "")
 
 
 def journal_platform_reason(connection: sqlite3.Connection, journal: sqlite3.Row) -> str:
@@ -209,10 +201,7 @@ def journal_platform_reason(connection: sqlite3.Connection, journal: sqlite3.Row
 
 
 def _files_exist(connection: sqlite3.Connection, file_ids: set[int]) -> bool:
-    return any(
-        connection.execute("SELECT 1 FROM files WHERE file_id = ?", (file_id,)).fetchone()
-        for file_id in file_ids
-    )
+    return any(connection.execute("SELECT 1 FROM files WHERE file_id = ?", (file_id,)).fetchone() for file_id in file_ids)
 
 
 def action_history_reason(
@@ -237,6 +226,11 @@ def action_history_reason(
     if not null_file_id:
         file_ids.add(_int_or_none(action["file_id"]))
     for entry in entries:
+        malformed = journal_identity_reason(entry) or decision_identity_reason(
+            connection, entry["decision_id"]
+        )
+        if malformed:
+            return malformed
         entry_file = _int_or_none(entry["file_id"])
         if entry_file is None:
             null_file_id = True

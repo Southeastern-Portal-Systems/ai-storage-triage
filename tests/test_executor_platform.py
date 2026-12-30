@@ -807,6 +807,66 @@ class PlatformReasonTest(GateTestCase):
         self.assertEqual(held[0], ("malformed_journal", gate._MALFORMED))
         self.assertNotIn(1, held)
 
+    def test_stored_ids_convert_only_exact_integers_inside_sqlite_range(self) -> None:
+        convert = gate._int_or_none
+        for rejected in (
+            "--1",
+            "-+1",
+            "+1",
+            "",
+            "-",
+            " ",
+            "1e3",
+            "not-an-id",
+            "9" * 5000,
+            True,
+            False,
+            1.5,
+            1.0,
+            b"1",
+            None,
+            2**63,
+            -(2**63) - 1,
+        ):
+            with self.subTest(value=rejected):
+                self.assertIsNone(convert(rejected))
+        self.assertEqual(convert(2**63 - 1), 2**63 - 1)
+        self.assertEqual(convert(-(2**63)), -(2**63))
+        self.assertEqual(convert(" 12 "), 12)
+        self.assertEqual(convert("0007"), 7)
+
+    def test_a_double_signed_entry_id_is_held_and_a_healthy_entry_reconciles(
+        self,
+    ) -> None:
+        real = self.crash_move(
+            batch_id="batch-double-sign",
+            rel="Archive/healthy-sign.bin",
+            payload=b"healthy-sign",
+        )
+        broken = self.insert_journal(
+            journal_id=901,
+            operation="move",
+            phase="prepared",
+            original_path=str(self.drive / "Archive" / "broken-sign.bin"),
+            quarantine_path=str(self.drive / "Archive" / "broken-sign.bin"),
+            size_bytes=0,
+        )
+        self.connection.execute("PRAGMA foreign_keys = OFF")
+        self.connection.execute(
+            "UPDATE quarantine_journal SET action_id = ? WHERE journal_id = ?",
+            ("--1", int(broken["journal_id"])),
+        )
+        self.connection.commit()
+        self.connection.execute("PRAGMA foreign_keys = ON")
+
+        result = executor.reconcile_quarantine_journal(self.connection, now=NOW)
+
+        by_id = {item.journal_id: item for item in result.items}
+        self.assertEqual(by_id[int(real["journal_id"])].phase, "moved")
+        self.assertEqual(by_id[901].conflict_state, "malformed_journal")
+        self.assertEqual(by_id[901].reason, gate._MALFORMED)
+        self.assertIsNone(by_id[901].action_id)
+
 
 class PurgeGateTest(GateTestCase):
     def test_a_foreign_action_is_blocked_in_dry_and_approved_modes(self) -> None:
@@ -866,6 +926,82 @@ class PurgeGateTest(GateTestCase):
             "quarantine history does not match this action; "
             "operator review required",
         )
+        self.assertTrue(Path(seeded["quarantine_path"]).exists())
+        self.assertEqual(self.db_dump(), before)
+        self.assertEqual(self.file_snapshot(), files_before)
+
+    def test_a_double_signed_move_decision_id_blocks_before_any_file_access(
+        self,
+    ) -> None:
+        seeded = self.seed_action()
+        self.age_action(int(seeded["action_id"]))
+        self.connection.execute("PRAGMA foreign_keys = OFF")
+        self.connection.execute(
+            "UPDATE quarantine_journal SET decision_id = ? WHERE journal_id = ?",
+            ("--1", int(seeded["move"]["journal_id"])),
+        )
+        self.connection.commit()
+        self.connection.execute("PRAGMA foreign_keys = ON")
+        action = self.connection.execute(
+            "SELECT * FROM quarantine_actions WHERE action_id = ?",
+            (int(seeded["action_id"]),),
+        ).fetchone()
+        self.assertEqual(
+            gate.action_history_reason(self.connection, action), gate._MALFORMED
+        )
+        before = self.db_dump()
+        files_before = self.file_snapshot()
+
+        result = executor.purge_quarantine(
+            self.connection,
+            batch_id="batch-gate",
+            older_than_days=30,
+            confirm=True,
+            dry_run=False,
+            now=NOW,
+        )
+
+        self.assertEqual(result.purged, 0)
+        self.assertEqual(result.items[0].status, "blocked")
+        self.assertEqual(result.items[0].reason, gate._MALFORMED)
+        self.assertTrue(Path(seeded["quarantine_path"]).exists())
+        self.assertEqual(self.db_dump(), before)
+        self.assertEqual(self.file_snapshot(), files_before)
+
+    def test_a_fractional_move_decision_id_is_refused_instead_of_truncated(
+        self,
+    ) -> None:
+        seeded = self.seed_action()
+        self.age_action(int(seeded["action_id"]))
+        self.connection.execute("PRAGMA foreign_keys = OFF")
+        self.connection.execute(
+            "UPDATE quarantine_journal SET decision_id = ? WHERE journal_id = ?",
+            (float(seeded["decision_id"]) + 0.5, int(seeded["move"]["journal_id"])),
+        )
+        self.connection.commit()
+        self.connection.execute("PRAGMA foreign_keys = ON")
+        stored = self.connection.execute(
+            "SELECT decision_id FROM quarantine_journal WHERE journal_id = ?",
+            (int(seeded["move"]["journal_id"]),),
+        ).fetchone()["decision_id"]
+        # int() would truncate this float onto the very decision that verifies,
+        # which is why the gate must refuse it rather than compare it.
+        self.assertEqual(int(stored), int(seeded["decision_id"]))
+        before = self.db_dump()
+        files_before = self.file_snapshot()
+
+        result = executor.purge_quarantine(
+            self.connection,
+            batch_id="batch-gate",
+            older_than_days=30,
+            confirm=True,
+            dry_run=False,
+            now=NOW,
+        )
+
+        self.assertEqual(result.purged, 0)
+        self.assertEqual(result.items[0].status, "blocked")
+        self.assertEqual(result.items[0].reason, gate._MALFORMED)
         self.assertTrue(Path(seeded["quarantine_path"]).exists())
         self.assertEqual(self.db_dump(), before)
         self.assertEqual(self.file_snapshot(), files_before)

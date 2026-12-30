@@ -22,6 +22,30 @@ from triage_executor_journal_records import (
     _verify_journal_file,
 )
 from triage_executor_models import JournalReconciliationItem, _clean_reason
+from triage_executor_platform import _int_or_none
+
+
+def _linked_decision(
+    connection: sqlite3.Connection, move_row: sqlite3.Row, file_id: int
+) -> tuple[sqlite3.Row | None, tuple[str, str, int | None] | None]:
+    """The move journal's decision row, or the ``ambiguous`` refusal for it."""
+    move_decision_id = _int_or_none(move_row["decision_id"])
+    if move_decision_id is None:
+        detail = (
+            "move journal has no linked decision for content identity"
+            if move_row["decision_id"] is None
+            else "move journal decision id is malformed"
+        )
+        return None, ("ambiguous", detail, int(file_id))
+    decision = connection.execute(
+        "SELECT * FROM triage_decisions WHERE decision_id = ?", (move_decision_id,)
+    ).fetchone()
+    if decision is None:
+        return (
+            None,
+            ("ambiguous", "linked decision for content identity is missing", int(file_id)),
+        )
+    return decision, None
 
 
 def _purge_file_inventory_scope(
@@ -49,9 +73,7 @@ def _purge_file_inventory_scope(
     the current inventory row.
     """
 
-    action_file_id = (
-        int(action["file_id"]) if action["file_id"] is not None else None
-    )
+    action_file_id = _int_or_none(action["file_id"])
     if (
         action_file_id is not None
         and journal_file_id is not None
@@ -93,29 +115,16 @@ def _purge_file_inventory_scope(
             int(file_id),
         )
     move_row = move_rows[0]
-    if move_row["file_id"] is not None and int(move_row["file_id"]) != int(file_id):
+    if move_row["file_id"] is not None and _int_or_none(move_row["file_id"]) != int(file_id):
         return (
             "ambiguous",
             "move journal file_id does not match the linked quarantine action",
             int(file_id),
         )
-    if move_row["decision_id"] is None:
-        return (
-            "ambiguous",
-            "move journal has no linked decision for content identity",
-            int(file_id),
-        )
-    decision = connection.execute(
-        "SELECT * FROM triage_decisions WHERE decision_id = ?",
-        (int(move_row["decision_id"]),),
-    ).fetchone()
-    if decision is None:
-        return (
-            "ambiguous",
-            "linked decision for content identity is missing",
-            int(file_id),
-        )
-    if int(decision["file_id"]) != int(file_id):
+    decision, refusal = _linked_decision(connection, move_row, file_id)
+    if refusal is not None:
+        return refusal
+    if _int_or_none(decision["file_id"]) != int(file_id):
         return (
             "ambiguous",
             "linked decision belongs to a different inventory row",
@@ -134,11 +143,8 @@ def _purge_file_inventory_scope(
             "linked decision has no usable content identity binding",
             int(file_id),
         )
-    try:
-        bound_generation = int(raw_generation)
-    except (TypeError, ValueError):
-        bound_generation = 0
-    if bound_generation < 1:
+    bound_generation = _int_or_none(raw_generation)
+    if bound_generation is None or bound_generation < 1:
         return (
             "ambiguous",
             "linked decision content identity binding is malformed",
