@@ -6,6 +6,7 @@ drive, opens a secret file, or mutates a real user file.
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import gc
 import io
@@ -2442,6 +2443,170 @@ class ConfigAndVolumeTests(DatabaseTestCase):
         self.assertEqual(identity.root.upper(), f"{drive}\\".upper())
         if identity.serial is not None:
             self.assertRegex(identity.serial, r"^[0-9A-F]{8}$")
+
+
+class ForeignScannerPinTests(DatabaseTestCase):
+    """Slice R1a2: a live scan never walks the host under another OS's rules."""
+
+    def make_root(self, name: str) -> Path:
+        root = Path(self._temp.name) / name
+        root.mkdir()
+        return root
+
+    def rewind_to_resume(self, run_id: int, root: Path) -> None:
+        """Turn a completed run back into a resumable one after traversal."""
+
+        self.connection.execute(
+            "UPDATE scan_checkpoints SET status = 'failed', phase = 'reconciling', "
+            "scanned_roots_json = ?, finished_at = NULL WHERE run_id = ?",
+            (json.dumps([str(root)]), run_id),
+        )
+        self.connection.execute(
+            "UPDATE scan_runs SET status = 'failed', finished_at = NULL "
+            "WHERE run_id = ?",
+            (run_id,),
+        )
+        self.connection.commit()
+
+    def snapshot(self) -> tuple:
+        """Byte-level view of the tables a refused scan must not touch."""
+
+        return (
+            [tuple(row) for row in self.rows("SELECT * FROM scan_runs ORDER BY run_id")],
+            [
+                tuple(row)
+                for row in self.rows(
+                    "SELECT * FROM scan_checkpoints ORDER BY run_id"
+                )
+            ],
+            [tuple(row) for row in self.rows("SELECT * FROM files ORDER BY file_id")],
+        )
+
+    def assert_refused(self, inventory: scanner.InventoryScanner, root: Path) -> None:
+        with (
+            mock.patch.object(
+                scanner.os, "scandir", side_effect=AssertionError("must not traverse")
+            ),
+            self.assertRaises(triage_platform.UnsupportedPlatform) as caught,
+        ):
+            inventory.scan([root])
+        self.assertEqual(
+            str(caught.exception),
+            "foreign platform_kind not permitted for live filesystem operations",
+        )
+
+    def test_opposite_platform_kind_is_refused_before_any_io(self) -> None:
+        root = self.make_root("foreign-kind")
+        (root / "kept.txt").write_text("kept\n", encoding="utf-8")
+        inventory = scanner.InventoryScanner(
+            self.connection, platform_kind=foreign_platform_kind()
+        )
+
+        self.assert_refused(inventory, root)
+        self.assertEqual(self.rows("SELECT * FROM scan_runs"), [])
+        self.assertEqual(self.rows("SELECT * FROM files"), [])
+
+    def test_opposite_profile_is_refused_before_any_io(self) -> None:
+        root = self.make_root("foreign-profile")
+        (root / "kept.txt").write_text("kept\n", encoding="utf-8")
+        inventory = scanner.InventoryScanner(
+            self.connection, profile=triage_platform.get_profile(foreign_platform_kind())
+        )
+
+        self.assert_refused(inventory, root)
+        self.assertEqual(self.rows("SELECT * FROM scan_runs"), [])
+
+    def test_existing_resumable_run_is_unchanged_by_a_refused_pin(self) -> None:
+        root = self.make_root("resumable")
+        (root / "kept.txt").write_text("kept\n", encoding="utf-8")
+        host = triage_platform.platform_kind()
+        completed = scanner.InventoryScanner(
+            self.connection,
+            platform_kind=host,
+            volume_resolver=resolver_for({str(root): "FAKE-HOST"}),
+        ).scan([root])
+        self.rewind_to_resume(completed.run_id, root)
+        before = self.snapshot()
+        self.assertEqual(len(before[0]), 1)
+
+        inventory = scanner.InventoryScanner(
+            self.connection, platform_kind=foreign_platform_kind()
+        )
+        self.assert_refused(inventory, root)
+
+        self.assertEqual(self.snapshot(), before)
+
+    def test_host_pin_still_scans(self) -> None:
+        root = self.make_root("host-pin")
+        (root / "host.txt").write_text("host\n", encoding="utf-8")
+        stats = scanner.InventoryScanner(
+            self.connection,
+            platform_kind=triage_platform.platform_kind(),
+            volume_resolver=resolver_for({str(root): "FAKE-HOST"}),
+        ).scan([root])
+
+        self.assertEqual(stats.status, "completed")
+        self.assertEqual(stats.files_scanned, 1)
+        self.assertEqual(
+            {row["filename"] for row in self.rows("SELECT filename FROM files")},
+            {"host.txt"},
+        )
+
+    def test_synthetic_profile_still_scans(self) -> None:
+        root = self.make_root("synthetic-profile")
+        (root / "synthetic.txt").write_text("synthetic\n", encoding="utf-8")
+
+        stats = scanner.InventoryScanner(
+            self.connection, profile=FakePosixProfile(root)
+        ).scan([root])
+
+        self.assertEqual(stats.status, "completed")
+        self.assertEqual(
+            {row["filename"] for row in self.rows("SELECT filename FROM files")},
+            {"synthetic.txt"},
+        )
+
+    def test_injected_adapters_do_not_make_a_foreign_linux_profile_legal(self) -> None:
+        adapters = triage_platform.LinuxAdapters(
+            stat=os.stat,
+            lstat=os.lstat,
+            access=os.access,
+            scandir=os.scandir,
+            read_text=lambda *_args, **_kwargs: "",
+            by_uuid_dir="/dev/disk/by-uuid",
+            by_label_dir="/dev/disk/by-label",
+        )
+        inventory = scanner.InventoryScanner(
+            self.connection, profile=triage_platform.LinuxProfile(adapters)
+        )
+        root = self.make_root("adapter-pin")
+
+        if triage_platform.platform_kind() == triage_platform.PLATFORM_POSIX:
+            # A POSIX host may walk its own filesystem with its own seams.
+            inventory._require_live_host()
+        else:
+            self.assert_refused(inventory, root)
+            self.assertEqual(self.rows("SELECT * FROM scan_runs"), [])
+
+    def test_no_product_module_passes_a_profile_keyword(self) -> None:
+        offenders: list[str] = []
+        for path in sorted(REPO_ROOT.glob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and any(
+                    keyword.arg == "profile" for keyword in node.keywords
+                ):
+                    offenders.append(f"{path.name}:{node.lineno}")
+
+        self.assertEqual(offenders, [])
+
+
+def foreign_platform_kind() -> str:
+    """The shipped platform kind this host is *not*."""
+
+    if triage_platform.platform_kind() == triage_platform.PLATFORM_WINDOWS:
+        return triage_platform.PLATFORM_POSIX
+    return triage_platform.PLATFORM_WINDOWS
 
 
 if __name__ == "__main__":

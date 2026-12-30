@@ -547,6 +547,18 @@ class InventoryScanner:
 
     # -- public API -------------------------------------------------------- #
 
+    def _require_live_host(self) -> None:
+        """Raise UnsupportedPlatform when this scan would walk the host under another OS's rules."""
+
+        # A synthetic profile (the existing POSIX scanner tests) replays its own
+        # adapters and stays legal; a shipped profile is refused whenever its
+        # kind is not this host's, even when it arrived with injected adapters,
+        # because ``os.scandir`` would still walk the live host.
+        if isinstance(
+            self.profile, (triage_platform.WindowsProfile, triage_platform.LinuxProfile)
+        ):
+            guardrails._require_host_kind(self.profile.kind)
+
     def scan(
         self,
         roots: Iterable[str | os.PathLike[str]],
@@ -562,8 +574,12 @@ class InventoryScanner:
         committed checkpoint; pass ``resume=False`` to abandon it and start a new
         run, or ``resume_run_id`` to select a specific checkpoint.  Missing-file
         reconciliation runs only after a complete traversal pass.
+
+        A scanner pinned to a foreign shipped platform refuses before any database
+        read, resume lookup or filesystem call.
         """
 
+        self._require_live_host()
         root_list = _dedupe_roots(os.fspath(root) for root in roots)
         if not root_list:
             raise ValueError("at least one scan root is required")
