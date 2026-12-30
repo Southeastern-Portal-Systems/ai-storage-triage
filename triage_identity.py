@@ -34,6 +34,9 @@ CONTENT_IDENTITY_FIELDS: tuple[str, ...] = (
 _INVALIDATION_REASON = (
     "invalidated: file content changed since decision; re-review required"
 )
+_REBIND_REASON = (
+    "invalidated: path now refers to a different file; re-triage required"
+)
 
 
 def _field(row: Any, name: str) -> Any:
@@ -211,5 +214,37 @@ def invalidate_stale_decisions(
             int(file_id),
             int(new_generation),
         ),
+    )
+    return max(0, cursor.rowcount)
+
+
+def reset_rebound_decision(
+    connection: sqlite3.Connection,
+    file_id: int,
+    *,
+    now_iso: str | None = None,
+) -> int:
+    """Return a rebound path's decision to triage for the file now at that path.
+
+    The row no longer describes the file at this path, so an ``operator`` or
+    ``llm`` approval must not survive either: every status and every source is
+    reset to an unbound rule decision.  What was really quarantined stays
+    recorded in ``quarantine_actions`` and ``quarantine_journal``.
+    """
+
+    timestamp = now_iso or utc_now_iso()
+    cursor = connection.execute(
+        "UPDATE triage_decisions SET "
+        "verdict = 'unassigned', confidence = 0.0, status = 'pending', "
+        "decision_source = 'rule', category = NULL, group_id = NULL, "
+        "target_type = NULL, source_content_generation = NULL, "
+        "source_content_identity = NULL, "
+        "reason = CASE "
+        "WHEN reason IS NULL OR reason = '' THEN ? "
+        "WHEN instr(reason, ?) > 0 THEN reason "
+        "ELSE reason || ' | ' || ? END, "
+        "updated_at = ? "
+        "WHERE file_id = ?",
+        (_REBIND_REASON, _REBIND_REASON, _REBIND_REASON, timestamp, int(file_id)),
     )
     return max(0, cursor.rowcount)

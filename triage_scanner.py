@@ -352,6 +352,7 @@ class _RunState:
     # POSIX only: the start-of-scan binding of every selected root.  A root
     # without one is unknown and is never adopted mid-scan (R1c rules 1 and 4).
     bindings: dict[int, scan_identity.RootBinding] = field(default_factory=dict)
+    run_roots: dict[int, object | None] = field(default_factory=dict)
 
 
 @dataclass
@@ -391,7 +392,7 @@ _COMPARED_COLUMNS = (
 _EXISTING_COLUMNS = (
     "file_id, drive_serial, drive_label, rel_path, abs_path, parent_dir, filename, "
     "ext, size_bytes, mtime_utc, ctime_utc, inode_id, nlink, status, "
-    "content_generation"
+    "content_generation, path_key, rel_path_key, scan_run_id"
 )
 
 
@@ -1528,7 +1529,7 @@ class InventoryScanner:
             )
             return
 
-        self._record_file(path, stat_result, volume, state)
+        self._record_file(path, stat_result, volume, state, root_index)
 
     def _record_file(
         self,
@@ -1536,6 +1537,7 @@ class InventoryScanner:
         stat_result: os.stat_result,
         volume: VolumeIdentity,
         state: _RunState,
+        root_index: int,
     ) -> None:
         stats = state.stats
         run_id = state.run_id
@@ -1563,6 +1565,9 @@ class InventoryScanner:
 
         abs_path = os.path.abspath(path)
         rel_path = _relative_to_volume(path, volume.root)
+        rel_path_key = scanner_mounts._entry_rel_path_key(
+            self, state, root_index, path, rel_path
+        )
         record = _FileRecord(
             drive_serial=volume.serial,
             drive_label=volume.label,
@@ -1577,9 +1582,7 @@ class InventoryScanner:
             inode_id=inode_id,
             nlink=max(1, int(getattr(stat_result, "st_nlink", 1) or 1)),
             path_key=triage_schema_v5.compute_path_key(abs_path, self.platform_kind),
-            rel_path_key=triage_schema_v5.compute_rel_path_key(
-                rel_path, self.platform_kind
-            ),
+            rel_path_key=rel_path_key,
         )
         self.connection.execute(
             "INSERT OR IGNORE INTO scan_seen_paths "
@@ -1592,7 +1595,14 @@ class InventoryScanner:
             if existing is None:
                 self._insert_file(record, run_id)
                 stats.inserted += 1
+            elif (
+                owner_id := scanner_mounts._swapped_owner(self, existing, record)
+            ) is not None:
+                scanner_mounts._reset_swapped_paths(
+                    self, state, record.abs_path, int(existing["file_id"]), owner_id
+                )
             elif self._matches(existing, record):
+                scanner_mounts._relink(self, state, existing, root_index, run_id)
                 stats.unchanged += 1
             else:
                 self._update_file(existing, record, run_id)
@@ -1621,8 +1631,7 @@ class InventoryScanner:
             (record.path_key,),
         ).fetchone()
 
-    @staticmethod
-    def _matches(existing: sqlite3.Row, record: _FileRecord) -> bool:
+    def _matches(self, existing: sqlite3.Row, record: _FileRecord) -> bool:
         expected: dict[str, Any] = {
             "drive_serial": record.drive_serial,
             "drive_label": record.drive_label,
@@ -1638,7 +1647,14 @@ class InventoryScanner:
             "nlink": record.nlink,
             "status": "active",
         }
-        return all(existing[column] == expected[column] for column in _COMPARED_COLUMNS)
+        if not all(
+            existing[column] == expected[column] for column in _COMPARED_COLUMNS
+        ):
+            return False
+        # POSIX: a different filesystem identity at this path is a rebind (3.3).
+        return not self._mount_gate_enabled() or scanner_mounts._same_identity(
+            existing, record
+        )
 
     def _insert_file(self, record: _FileRecord, run_id: int) -> None:
         self.connection.execute(
@@ -1674,18 +1690,22 @@ class InventoryScanner:
         # Hashes are invalidated only when size or mtime changed; Phase 2 re-hashes
         # those files.  Unchanged files are never written at all.  Any scan-detected
         # change bumps the durable content generation and returns pending decisions
-        # for the prior content to review.
+        # for the prior content to review.  A rebind clears both hashes even when the
+        # metadata still matches, because the bytes belong to another file (3.3).
         old_generation = int(existing["content_generation"] or 0)
         new_generation = max(1, old_generation + 1)
+        rebound = self._mount_gate_enabled() and not scanner_mounts._same_identity(
+            existing, record
+        )
         self.connection.execute(
             "UPDATE files SET "
             "drive_serial = ?, drive_label = ?, rel_path = ?, abs_path = ?, "
             "parent_dir = ?, filename = ?, ext = ?, size_bytes = ?, mtime_utc = ?, "
             "ctime_utc = ?, inode_id = ?, nlink = ?, is_reparse = 0, "
             "path_key = ?, rel_path_key = ?, "
-            "partial_hash = CASE WHEN size_bytes != ? OR mtime_utc != ? "
+            "partial_hash = CASE WHEN ? OR size_bytes != ? OR mtime_utc != ? "
             "THEN NULL ELSE partial_hash END, "
-            "full_hash = CASE WHEN size_bytes != ? OR mtime_utc != ? "
+            "full_hash = CASE WHEN ? OR size_bytes != ? OR mtime_utc != ? "
             "THEN NULL ELSE full_hash END, "
             "scan_run_id = ?, status = 'active', "
             "content_generation = COALESCE(content_generation, 0) + 1 "
@@ -1705,20 +1725,27 @@ class InventoryScanner:
                 record.nlink,
                 record.path_key,
                 record.rel_path_key,
+                rebound,
                 record.size_bytes,
                 record.mtime_utc,
+                rebound,
                 record.size_bytes,
                 record.mtime_utc,
                 run_id,
                 existing["file_id"],
             ),
         )
-        content_identity.invalidate_stale_decisions(
-            self.connection,
-            int(existing["file_id"]),
-            new_generation,
-            now_iso=utc_now_iso(),
-        )
+        if rebound:
+            content_identity.reset_rebound_decision(
+                self.connection, int(existing["file_id"]), now_iso=utc_now_iso()
+            )
+        else:
+            content_identity.invalidate_stale_decisions(
+                self.connection,
+                int(existing["file_id"]),
+                new_generation,
+                now_iso=utc_now_iso(),
+            )
 
     def _reconcile_missing(
         self,
@@ -1736,6 +1763,9 @@ class InventoryScanner:
             return
         if not state.scanned_roots:
             return
+        gating = self._mount_gate_enabled()
+        proven = scanner_mounts._proven_roots(self, state) if gating else {}
+        unproven = 0
         scanned_norms = {self._traversal_key(root) for root in state.scanned_roots}
         root_norms = sorted(scanned_norms)
         # POSIX only: a requested root that was never walked — its mount identity
@@ -1754,7 +1784,8 @@ class InventoryScanner:
         last_id = max(0, int(state.reconcile_last_file_id or 0))
         while True:
             rows = self.connection.execute(
-                "SELECT file_id, abs_path, content_generation FROM files "
+                "SELECT file_id, abs_path, drive_serial, rel_path_key, "
+                "content_generation, scan_run_id FROM files "
                 "WHERE status = 'active' AND file_id > ? "
                 "ORDER BY file_id LIMIT ?",
                 (last_id, _MISSING_BATCH_SIZE),
@@ -1783,6 +1814,14 @@ class InventoryScanner:
                 ).fetchone()
                 if seen is not None:
                     continue
+                # POSIX only: only a fully annotated recorded binding can prove a
+                # file gone; anything unannotated, malformed or different leaves
+                # the row active (3.4).
+                if gating and not scanner_mounts._missing_proof(
+                    self, state, row, proven, scanned_norms
+                ):
+                    unproven += 1
+                    continue
                 generation = max(1, int(row["content_generation"] or 0) + 1)
                 missing.append((file_id, generation))
             with self.connection:
@@ -1804,6 +1843,10 @@ class InventoryScanner:
                 state.reconcile_last_file_id = last_id
                 self._persist_state(state)
             self._emit_progress(state, progress_callback, started, resumed)
+        if unproven:
+            logger.warning(
+                "%d active row(s) left unreconciled: binding unproven", unproven
+            )
 
 
 # --------------------------------------------------------------------------- #

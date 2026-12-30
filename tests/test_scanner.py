@@ -24,6 +24,7 @@ from unittest import mock
 import triage_guardrails as guardrails
 import triage_identity as identity
 import triage_platform
+import triage_rules as rules
 import triage_scan_identity as scan_identity
 import triage_scanner as scanner
 import triage_scanner_mounts as scanner_mounts
@@ -3172,6 +3173,502 @@ class ContentIdentityTests(DatabaseTestCase):
             self.assertEqual(decision["source_content_identity"], snapshot)
 
 
+class _MappedPosixProfile:
+    """A synthetic POSIX profile with one mounted filesystem per root (R1d).
+
+    ``mounts`` maps a root to the ``(fs_root, serial)`` its mount exposes, so a
+    test can remount one path with a different filesystem root, or expose one
+    file through two bind mounts.  ``nested`` records mount points below a root.
+    ``flip_serial_after`` changes the serial reported from that ``begin_root``
+    call on, which models a mount that moves between traversal and reconciliation.
+    """
+
+    kind = "posix"
+
+    def __init__(
+        self,
+        mounts: dict[str, tuple[str, str]],
+        *,
+        nested: dict[str, tuple[str, ...]] | None = None,
+        flip_serial_after: int | None = None,
+    ) -> None:
+        self.mounts = {
+            os.path.abspath(root): (fs_root, serial)
+            for root, (fs_root, serial) in mounts.items()
+        }
+        self.mount_ids = {
+            root: index + 1 for index, root in enumerate(self.mounts)
+        }
+        self.nested = {
+            os.path.abspath(root): tuple(
+                os.path.abspath(point) for point in points
+            )
+            for root, points in (nested or {}).items()
+        }
+        self.flip_serial_after = flip_serial_after
+        self.begin_root_calls = 0
+
+    def _mount_for(self, path: str | os.PathLike[str]) -> str:
+        absolute = os.path.abspath(os.fspath(path))
+        for root in self.mounts:
+            if absolute == root or absolute.startswith(root + os.sep):
+                return root
+        raise triage_platform.MountIdentityUnknown("no fixture mount covers the path")
+
+    def begin_root(self, root: str) -> triage_platform.RootScope:
+        absolute = os.path.abspath(os.fspath(root))
+        if absolute not in self.mounts:
+            raise triage_platform.MountIdentityUnknown("no fixture mount for the root")
+        self.begin_root_calls += 1
+        fs_root, serial = self.mounts[absolute]
+        if (
+            self.flip_serial_after is not None
+            and self.begin_root_calls > self.flip_serial_after
+        ):
+            serial = f"{serial}-moved"
+        return triage_platform.RootScope(
+            root=absolute,
+            mount_point=absolute,
+            mount_id=self.mount_ids[absolute],
+            device=int(os.stat(absolute).st_dev),
+            nested_mounts=tuple(
+                triage_platform.MountRecord(
+                    mount_id=100 + index,
+                    parent_id=1,
+                    major=0,
+                    minor=100 + index,
+                    fs_root="/",
+                    mount_point=point,
+                    options="rw",
+                    fs_type="fake",
+                    source="/dev/fake-nested",
+                )
+                for index, point in enumerate(self.nested.get(absolute, ()))
+            ),
+            serial=serial,
+            kind="posix",
+            fs_root=fs_root,
+        )
+
+    def volume_identity(
+        self, path: str | os.PathLike[str]
+    ) -> triage_platform.VolumeIdentity:
+        root = self._mount_for(path)
+        _fs_root, serial = self.mounts[root]
+        return triage_platform.VolumeIdentity(root, serial, "Mapped", "fs-uuid")
+
+    def check_entry(
+        self,
+        scope: triage_platform.RootScope,
+        path: str,
+        stat_result: object | None = None,
+    ) -> triage_platform.MountCheck:
+        absolute = os.path.abspath(os.fspath(path))
+        for points in self.nested.values():
+            for point in points:
+                if absolute == point or absolute.startswith(point + os.sep):
+                    return triage_platform.MountCheck(
+                        False, "nested mount point", point
+                    )
+        device = getattr(stat_result, "st_dev", None)
+        if device is not None and int(device) != int(scope.device or 0):
+            return triage_platform.MountCheck(False, "device mismatch", scope.mount_point)
+        return triage_platform.MountCheck(True, "")
+
+
+@unittest.skipUnless(
+    triage_platform.platform_kind() == triage_platform.PLATFORM_POSIX,
+    "POSIX host only: filesystem-relative identity needs POSIX paths; run in WSL",
+)
+class ScannerRebindReconciliationTest(DatabaseTestCase):
+    """M2 R1d: a rebound path inherits nothing, and history gates reconciliation.
+
+    Each test fails on ``fa28258``: a rebind kept its hashes and approval, and a
+    row was marked ``missing`` whenever its mount identity could not be proven.
+    """
+
+    def make_root(self, name: str) -> Path:
+        root = Path(self._temp.name) / name
+        root.mkdir()
+        return root
+
+    def entry_for(self, run_id: int) -> dict:
+        row = self.rows(
+            "SELECT roots_json FROM scan_runs WHERE run_id = ?", (run_id,)
+        )[0]
+        return json.loads(row["roots_json"])[0]
+
+    def set_root_entry(self, run_id: int, **changes: object) -> None:
+        row = self.rows(
+            "SELECT roots_json FROM scan_runs WHERE run_id = ?", (run_id,)
+        )[0]
+        entries = json.loads(row["roots_json"])
+        for key, value in changes.items():
+            if value is None:
+                entries[0].pop(key, None)
+            else:
+                entries[0][key] = value
+        self.connection.execute(
+            "UPDATE scan_runs SET roots_json = ? WHERE run_id = ?",
+            (json.dumps(entries), run_id),
+        )
+        self.connection.commit()
+
+    def set_decision(self, file_id: int, *, source: str, status: str) -> None:
+        now = "2026-01-01T00:00:00.000000Z"
+        self.connection.execute(
+            "INSERT INTO triage_decisions ("
+            "file_id, group_id, verdict, confidence, category, reason, "
+            "decision_source, status, created_at, updated_at, target_type, "
+            "source_content_generation, source_content_identity) "
+            "VALUES (?, NULL, 'quarantine', 0.95, 'legacy', 'operator approved', "
+            "?, ?, ?, ?, 'file', 1, '{\"content_generation\": 1}')",
+            (file_id, source, status, now, now),
+        )
+        self.connection.commit()
+
+    def decision_for(self, file_id: int) -> sqlite3.Row:
+        rows = self.rows(
+            "SELECT * FROM triage_decisions WHERE file_id = ?", (file_id,)
+        )
+        self.assertTrue(rows, "no decision for the file")
+        return rows[0]
+
+    def test_a_rebound_path_clears_hashes_and_resets_every_decision(self) -> None:
+        root = self.make_root("rebind")
+        sources = ("rule", "llm", "operator")
+        statuses = ("pending", "applied", "blocked_by_guardrail", "dismissed")
+        names = []
+        for source in sources:
+            for status in statuses:
+                name = f"{source}-{status}.txt"
+                (root / name).write_text(f"{name}\n", encoding="utf-8")
+                names.append((name, source, status))
+        first = scanner.InventoryScanner(
+            self.connection,
+            profile=_MappedPosixProfile({str(root): ("/a", "UUID-REBIND")}),
+        ).scan([root])
+        self.assertEqual(first.inserted, len(names))
+        for name, source, status in names:
+            self.set_decision(
+                int(self.file_row(name)["file_id"]), source=source, status=status
+            )
+        # Identical size and mtime are kept on purpose: only the identity differs.
+        self.connection.execute(
+            "UPDATE files SET partial_hash = 'partial', full_hash = 'full'"
+        )
+        self.connection.commit()
+
+        second = scanner.InventoryScanner(
+            self.connection,
+            profile=_MappedPosixProfile({str(root): ("/c", "UUID-REBIND")}),
+        ).scan([root])
+
+        self.assertEqual(second.inserted, 0)
+        self.assertEqual(second.updated, len(names))
+        self.assertEqual(second.unchanged, 0)
+        for name, _source, _status in names:
+            row = self.file_row(name)
+            self.assertEqual(row["rel_path_key"], f"c/{name}")
+            self.assertEqual(row["rel_path"], name)
+            self.assertEqual(row["content_generation"], 2)
+            self.assertIsNone(row["partial_hash"])
+            self.assertIsNone(row["full_hash"])
+            self.assertEqual(row["scan_run_id"], second.run_id)
+            decision = self.decision_for(int(row["file_id"]))
+            self.assertEqual(decision["verdict"], "unassigned")
+            self.assertEqual(decision["confidence"], 0.0)
+            self.assertEqual(decision["status"], "pending")
+            self.assertEqual(decision["decision_source"], "rule")
+            self.assertIsNone(decision["category"])
+            self.assertIsNone(decision["group_id"])
+            self.assertIsNone(decision["target_type"])
+            self.assertIsNone(decision["source_content_generation"])
+            self.assertIsNone(decision["source_content_identity"])
+            self.assertEqual(
+                decision["reason"],
+                "operator approved | invalidated: path now refers to a different "
+                "file; re-triage required",
+            )
+
+        # Reset to ``rule`` means the rule engine may re-triage, not skip it.
+        stats = rules.apply_rules(self.connection, settings=rules.RuleSettings())
+        self.assertEqual(stats.skipped_existing, 0)
+
+    def test_the_same_file_through_a_new_mount_keeps_its_hashes(self) -> None:
+        mount_a = self.make_root("bind-one")
+        mount_b = self.make_root("bind-two")
+        stamp = 1_700_000_000
+        for mount in (mount_a, mount_b):
+            target = mount / "report.txt"
+            if mount is mount_a:
+                target.write_text("report\n", encoding="utf-8")
+                os.utime(target, (stamp, stamp))
+            else:
+                os.link(mount_a / "report.txt", target)
+        first = scanner.InventoryScanner(
+            self.connection,
+            profile=_MappedPosixProfile({str(mount_a): ("/", "UUID-ONE")}),
+        ).scan([mount_a])
+        file_id = int(self.file_row("report.txt")["file_id"])
+        self.connection.execute(
+            "UPDATE files SET partial_hash = 'partial', full_hash = 'full'"
+        )
+        self.connection.commit()
+
+        second = scanner.InventoryScanner(
+            self.connection,
+            profile=_MappedPosixProfile({str(mount_b): ("/", "UUID-ONE")}),
+        ).scan([mount_b])
+
+        self.assertEqual(second.inserted, 0)
+        self.assertEqual(second.updated, 1)
+        self.assertEqual(len(self.rows("SELECT * FROM files")), 1)
+        row = self.file_row("report.txt")
+        self.assertEqual(row["file_id"], file_id)
+        self.assertEqual(row["abs_path"], str(mount_b / "report.txt"))
+        self.assertEqual(row["rel_path_key"], "report.txt")
+        self.assertEqual(row["partial_hash"], "partial")
+        self.assertEqual(row["full_hash"], "full")
+        self.assertNotEqual(first.run_id, second.run_id)
+
+    def test_two_swapped_binds_reset_both_rows_and_skip_reconciliation(self) -> None:
+        mount_a = self.make_root("swap-a")
+        mount_b = self.make_root("swap-b")
+        for mount in (mount_a, mount_b):
+            (mount / "report.txt").write_text(f"{mount.name}\n", encoding="utf-8")
+        gone = mount_a / "gone.txt"
+        gone.write_text("gone\n", encoding="utf-8")
+        first = scanner.InventoryScanner(
+            self.connection,
+            profile=_MappedPosixProfile(
+                {
+                    str(mount_a): ("/a", "UUID-SWAP"),
+                    str(mount_b): ("/b", "UUID-SWAP"),
+                }
+            ),
+        ).scan([mount_a, mount_b])
+        self.assertEqual(first.inserted, 3)
+        before = {
+            str(row["abs_path"]): (
+                int(row["file_id"]),
+                str(row["path_key"]),
+                str(row["rel_path_key"]),
+                int(row["scan_run_id"]),
+                str(row["status"]),
+            )
+            for row in self.rows("SELECT * FROM files")
+        }
+        first_id = before[str(mount_a / "report.txt")][0]
+        second_id = before[str(mount_b / "report.txt")][0]
+        self.set_decision(first_id, source="operator", status="applied")
+        self.set_decision(second_id, source="llm", status="dismissed")
+        self.connection.execute(
+            "UPDATE files SET partial_hash = 'partial', full_hash = 'full'"
+        )
+        self.connection.commit()
+        gone.unlink()
+
+        swapped = scanner.InventoryScanner(
+            self.connection,
+            profile=_MappedPosixProfile(
+                {
+                    str(mount_a): ("/b", "UUID-SWAP"),
+                    str(mount_b): ("/a", "UUID-SWAP"),
+                }
+            ),
+        ).scan([mount_a, mount_b])
+
+        self.assertEqual(swapped.errors, 2)
+        self.assertEqual(swapped.updated, 0)
+        self.assertEqual(swapped.inserted, 0)
+        self.assertEqual(swapped.missing_marked, 0)
+        after = {
+            str(row["abs_path"]): (
+                int(row["file_id"]),
+                str(row["path_key"]),
+                str(row["rel_path_key"]),
+                int(row["scan_run_id"]),
+                str(row["status"]),
+            )
+            for row in self.rows("SELECT * FROM files")
+        }
+        self.assertEqual(after, before)
+        self.assertEqual(self.file_row("gone.txt")["status"], "active")
+        roots_json = self.rows(
+            "SELECT roots_json FROM scan_runs WHERE run_id = ?", (first.run_id,)
+        )[0]["roots_json"]
+        for abs_path, (file_id, _key, rel_path_key, _run, _status) in after.items():
+            row = self.rows(
+                "SELECT rel_path FROM files WHERE file_id = ?", (file_id,)
+            )[0]
+            self.assertEqual(
+                scan_identity.historical_rel_key(
+                    roots_json, abs_path, str(row["rel_path"])
+                ),
+                rel_path_key,
+            )
+        for file_id in (first_id, second_id):
+            row = self.rows(
+                "SELECT content_generation, partial_hash, full_hash FROM files "
+                "WHERE file_id = ?",
+                (file_id,),
+            )[0]
+            self.assertGreaterEqual(row["content_generation"], 2)
+            self.assertIsNone(row["partial_hash"])
+            self.assertIsNone(row["full_hash"])
+            decision = self.decision_for(file_id)
+            self.assertEqual(decision["verdict"], "unassigned")
+            self.assertEqual(decision["status"], "pending")
+            self.assertEqual(decision["decision_source"], "rule")
+            self.assertIsNone(decision["source_content_identity"])
+
+    def test_a_mount_that_moves_before_reconciliation_never_marks_missing(
+        self,
+    ) -> None:
+        root = self.make_root("moved-gate")
+        target = root / "gone.txt"
+        target.write_text("gone\n", encoding="utf-8")
+        scanner.InventoryScanner(
+            self.connection,
+            profile=_MappedPosixProfile({str(root): ("/", "UUID-MOVED")}),
+        ).scan([root])
+        target.unlink()
+
+        moved = scanner.InventoryScanner(
+            self.connection,
+            profile=_MappedPosixProfile(
+                {str(root): ("/", "UUID-MOVED")}, flip_serial_after=2
+            ),
+        ).scan([root])
+
+        self.assertEqual(moved.missing_marked, 0)
+        self.assertEqual(self.file_row("gone.txt")["status"], "active")
+
+    def test_a_row_below_a_new_nested_mount_never_marks_missing(self) -> None:
+        root = self.make_root("nested-gate")
+        sub = root / "sub"
+        sub.mkdir()
+        (sub / "deep.txt").write_text("deep\n", encoding="utf-8")
+        scanner.InventoryScanner(
+            self.connection,
+            profile=_MappedPosixProfile({str(root): ("/", "UUID-NEST")}),
+        ).scan([root])
+
+        nested = scanner.InventoryScanner(
+            self.connection,
+            profile=_MappedPosixProfile(
+                {str(root): ("/", "UUID-NEST")},
+                nested={str(root): (str(sub),)},
+            ),
+        ).scan([root])
+
+        self.assertGreaterEqual(nested.skipped_mount, 1)
+        self.assertEqual(nested.missing_marked, 0)
+        self.assertEqual(self.file_row("deep.txt")["status"], "active")
+
+    def test_a_history_without_a_recorded_binding_never_marks_missing(self) -> None:
+        root = self.make_root("legacy-history")
+        target = root / "kept.txt"
+        target.write_text("kept\n", encoding="utf-8")
+        first = scanner.InventoryScanner(
+            self.connection,
+            profile=_MappedPosixProfile({str(root): ("/", "UUID-LEGACY")}),
+        ).scan([root])
+        self.set_root_entry(first.run_id, fs_root=None, nested_mounts=None)
+        target.unlink()
+
+        second = scanner.InventoryScanner(
+            self.connection,
+            profile=_MappedPosixProfile({str(root): ("/", "UUID-LEGACY")}),
+        ).scan([root])
+
+        self.assertEqual(second.missing_marked, 0)
+        self.assertEqual(self.file_row("kept.txt")["status"], "active")
+
+    def test_each_differing_binding_field_leaves_the_row_active(self) -> None:
+        changes = {
+            "volume_root": lambda root: {"volume_root": f"{root}-other"},
+            "drive_serial": lambda root: {"drive_serial": "UUID-OTHER"},
+            "fs_root": lambda root: {"fs_root": "/other"},
+            "nested_mounts": lambda root: {
+                "nested_mounts": [str(root / "phantom")]
+            },
+        }
+        for index, (field, change) in enumerate(changes.items()):
+            with self.subTest(field=field):
+                root = self.make_root(f"unproven-{index}")
+                target = root / f"kept-{index}.txt"
+                target.write_text("kept\n", encoding="utf-8")
+                first = scanner.InventoryScanner(
+                    self.connection,
+                    profile=_MappedPosixProfile({str(root): ("/", "UUID-FIELD")}),
+                ).scan([root])
+                self.set_root_entry(first.run_id, **change(root))
+                target.unlink()
+
+                second = scanner.InventoryScanner(
+                    self.connection,
+                    profile=_MappedPosixProfile({str(root): ("/", "UUID-FIELD")}),
+                ).scan([root])
+
+                self.assertEqual(second.missing_marked, 0)
+                self.assertEqual(
+                    self.file_row(f"kept-{index}.txt")["status"], "active"
+                )
+
+    def test_a_proven_history_marks_a_deleted_file_missing(self) -> None:
+        root = self.make_root("proven-history")
+        target = root / "kept.txt"
+        target.write_text("kept\n", encoding="utf-8")
+        scanner.InventoryScanner(
+            self.connection,
+            profile=_MappedPosixProfile({str(root): ("/", "UUID-PROVEN")}),
+        ).scan([root])
+        target.unlink()
+
+        second = scanner.InventoryScanner(
+            self.connection,
+            profile=_MappedPosixProfile({str(root): ("/", "UUID-PROVEN")}),
+        ).scan([root])
+
+        self.assertEqual(second.missing_marked, 1)
+        self.assertEqual(self.file_row("kept.txt")["status"], "missing")
+
+    def test_an_unchanged_file_is_relinked_then_marked_missing(self) -> None:
+        root = self.make_root("relink")
+        target = root / "kept.txt"
+        target.write_text("kept\n", encoding="utf-8")
+        first = scanner.InventoryScanner(
+            self.connection,
+            profile=_MappedPosixProfile({str(root): ("/", "UUID-RELINK")}),
+        ).scan([root])
+        file_id = int(self.file_row("kept.txt")["file_id"])
+        self.set_decision(file_id, source="operator", status="applied")
+        self.set_root_entry(first.run_id, fs_root=None, nested_mounts=None)
+
+        second = scanner.InventoryScanner(
+            self.connection,
+            profile=_MappedPosixProfile({str(root): ("/", "UUID-RELINK")}),
+        ).scan([root])
+
+        self.assertEqual(second.unchanged, 1)
+        self.assertEqual(second.updated, 0)
+        row = self.file_row("kept.txt")
+        self.assertEqual(row["scan_run_id"], second.run_id)
+        self.assertEqual(row["content_generation"], 1)
+        self.assertEqual(self.decision_for(file_id)["status"], "applied")
+
+        target.unlink()
+        third = scanner.InventoryScanner(
+            self.connection,
+            profile=_MappedPosixProfile({str(root): ("/", "UUID-RELINK")}),
+        ).scan([root])
+
+        self.assertEqual(third.missing_marked, 1)
+        self.assertEqual(self.file_row("kept.txt")["status"], "missing")
+
+
 class GuardrailConsumerIntegrationTests(DatabaseTestCase):
     def test_custom_policy_and_floor_are_blocked_at_scanner_boundary(self) -> None:
         with synthetic_drives() as fixtures:
@@ -3497,9 +3994,21 @@ class ScannerHelperExtractionTest(DatabaseTestCase):
         "_restore_counters",
     )
     SEAMS = ("_mount_gate_enabled", "_real_mount_table", "_live_points", "_points_unstable")
+    #: R1d's stored-binding helpers: the same one-owner rule applies to them.
+    R1D = (
+        "_same_identity",
+        "_entry_rel_path_key",
+        "_run_roots",
+        "_history_proves",
+        "_relink",
+        "_swapped_owner",
+        "_reset_swapped_paths",
+        "_proven_roots",
+        "_missing_proof",
+    )
 
     def test_each_moved_helper_has_one_owner(self) -> None:
-        for name in self.MOVED:
+        for name in (*self.MOVED, *self.R1D):
             self.assertNotIn(name, vars(scanner.InventoryScanner), name)
             self.assertTrue(callable(getattr(scanner_mounts, name)), name)
 

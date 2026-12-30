@@ -1,9 +1,11 @@
 """Root identity, mount-table gating and chunk bookkeeping for the scanner.
 
-Every helper here answers one of two questions for :mod:`triage_scanner`: *is this
-still the same filesystem?* (R1c rules 1-8) and *did this chunk commit atomically?*
-The scanner owns the walk and the database; this module owns the rules that decide
-whether a root may be walked at all.
+Every helper here answers one of three questions for :mod:`triage_scanner`: *is
+this still the same filesystem?* (R1c rules 1-8), *did this chunk commit
+atomically?*, and *does a stored binding still prove this row?* (R1d, roadmap
+3.3/3.4).  The scanner owns the walk and the database; this module owns the rules
+that decide whether a root may be walked at all and whether a recorded identity
+may be trusted.
 
 The helpers that need the walk's own state take the scanner as an explicit
 collaborator - ``scanner.profile``, ``scanner.volume_resolver``,
@@ -23,8 +25,11 @@ from dataclasses import fields as dataclass_fields
 from typing import TYPE_CHECKING, Any
 
 import triage_guardrails as guardrails
+import triage_identity as content_identity
 import triage_platform
 import triage_scan_identity as scan_identity
+import triage_schema_v5
+from triage_schema import utc_now_iso
 
 if TYPE_CHECKING:
     from triage_scanner import ScanStats, _RunState
@@ -500,3 +505,186 @@ def _skipped_subtree(
         if _is_within(abs_norm, norm)
     ]
     return bool(covering) and max(covering, key=len) in excluded_norms
+
+
+# --- Stored-binding proofs and rebind resets (R1d) -------------------------- #
+
+
+def _same_identity(existing: Any, record: Any) -> bool:
+    """POSIX: whether both records name the same file in the filesystem (3.3)."""
+
+    return _normalized_serial(existing["drive_serial"]) == _normalized_serial(
+        record.drive_serial
+    ) and existing["rel_path_key"] == record.rel_path_key
+
+
+def _entry_rel_path_key(
+    scanner: Any, state: _RunState, root_index: int, path: str, rel_path: str
+) -> str:
+    """The stored ``rel_path_key`` of one entry (3.1).
+
+    POSIX identity is the path inside the filesystem, so one file seen through
+    two bind mounts keeps one row.  A host-form path (a synthetic POSIX scan on
+    Windows) has no filesystem form and keeps the plain key; Windows never takes
+    a binding at all.
+    """
+
+    binding = (
+        state.bindings.get(root_index) if scanner._mount_gate_enabled() else None
+    )
+    if binding is None:
+        return triage_schema_v5.compute_rel_path_key(rel_path, scanner.platform_kind)
+    try:
+        return scan_identity.filesystem_rel_key(binding, path)
+    except triage_platform.MountIdentityUnknown:
+        # A host-form path has no filesystem form; the plain key stays authoritative.
+        return triage_schema_v5.compute_rel_path_key(rel_path, scanner.platform_kind)
+
+
+def _run_roots(scanner: Any, state: _RunState, run_id: int) -> object | None:
+    """One historical run's ``roots_json``, loaded once per scan (3.4)."""
+
+    if run_id not in state.run_roots:
+        row = scanner.connection.execute(
+            "SELECT roots_json FROM scan_runs WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        state.run_roots[run_id] = None if row is None else row["roots_json"]
+    return state.run_roots[run_id]
+
+
+def _history_proves(
+    scanner: Any, state: _RunState, existing: Any, binding: scan_identity.RootBinding
+) -> bool:
+    """Whether the row's recorded run proves this binding (3.4 rule 3)."""
+
+    recorded = existing["scan_run_id"]
+    if recorded is None:
+        return False
+    try:
+        entry = scan_identity.covering_entry(
+            _run_roots(scanner, state, int(recorded)), str(existing["abs_path"])
+        )
+    except ValueError:
+        return False
+    return scan_identity.historical_binding_matches(entry, binding)
+
+
+def _relink(
+    scanner: Any,
+    state: _RunState,
+    existing: Any,
+    root_index: int,
+    run_id: int,
+) -> None:
+    """Point an unchanged row at this run when its own history is unproven.
+
+    Nothing else changes: the file still counts as unchanged and keeps its
+    generation and decisions (3.4, re-linking).
+    """
+
+    binding = (
+        state.bindings.get(root_index) if scanner._mount_gate_enabled() else None
+    )
+    if binding is None or _history_proves(scanner, state, existing, binding):
+        return
+    scanner.connection.execute(
+        "UPDATE files SET scan_run_id = ? WHERE file_id = ?",
+        (run_id, int(existing["file_id"])),
+    )
+
+
+def _swapped_owner(scanner: Any, existing: Any, record: Any) -> int | None:
+    """POSIX: the other row this path already belongs to, if any (3.2)."""
+
+    if not scanner._mount_gate_enabled() or existing["path_key"] == record.path_key:
+        return None
+    owner = scanner.connection.execute(
+        "SELECT file_id FROM files WHERE path_key = ?", (record.path_key,)
+    ).fetchone()
+    if owner is None or int(owner["file_id"]) == int(existing["file_id"]):
+        return None
+    return int(owner["file_id"])
+
+
+def _reset_swapped_paths(
+    scanner: Any, state: _RunState, record_path: str, *file_ids: int
+) -> None:
+    """Reset both rows and leave their paths, keys and run unchanged (3.2).
+
+    Linking either row to this run would pair an old key with a different
+    binding, so the record becomes an error instead; an error also stops
+    reconciliation for the whole run.
+    """
+
+    now = utc_now_iso()
+    for file_id in sorted(set(file_ids)):
+        scanner.connection.execute(
+            "UPDATE files SET partial_hash = NULL, full_hash = NULL, "
+            "content_generation = COALESCE(content_generation, 0) + 1 "
+            "WHERE file_id = ?",
+            (file_id,),
+        )
+        content_identity.reset_rebound_decision(
+            scanner.connection, file_id, now_iso=now
+        )
+    state.stats.errors += 1
+    logger.warning(
+        "path now shows a file recorded at another path; both rows were reset "
+        "and reconciliation is skipped: %s",
+        guardrails.redact_text(str(record_path)),
+    )
+
+
+def _proven_roots(
+    scanner: Any, state: _RunState
+) -> dict[str, scan_identity.RootBinding]:
+    """Scanned roots whose mount still equals the start-of-scan binding (3.4)."""
+
+    scanned = {scanner._traversal_key(root) for root in state.scanned_roots}
+    proven: dict[str, scan_identity.RootBinding] = {}
+    for index, root in enumerate(state.roots):
+        norm = scanner._traversal_key(root)
+        binding = state.bindings.get(index)
+        volume = state.volumes.get(root)
+        if norm not in scanned or binding is None or volume is None:
+            continue
+        if not binding.scope.serial:
+            continue
+        fresh = _start_binding(scanner, root, volume)
+        if fresh is not None and scan_identity.same_binding(binding, fresh):
+            proven[norm] = binding
+    return proven
+
+
+def _missing_proof(
+    scanner: Any,
+    state: _RunState,
+    row: Any,
+    proven: dict[str, scan_identity.RootBinding],
+    scanned_norms: set[str],
+) -> bool:
+    """Whether a recorded binding proves this row's file gone (3.4 rules 1-5)."""
+
+    abs_path = str(row["abs_path"])
+    abs_norm = scanner._traversal_key(abs_path)
+    deepest = max(
+        (norm for norm in scanned_norms if _is_within(abs_norm, norm)),
+        key=len,
+        default=None,
+    )
+    binding = proven.get(deepest) if deepest is not None else None
+    if binding is None:
+        return False
+    if _normalized_serial(row["drive_serial"]) != _normalized_serial(
+        binding.scope.serial
+    ):
+        return False
+    if _at_or_below(abs_path, frozenset(binding.nested_points)):
+        return False
+    try:
+        expected = scan_identity.filesystem_rel_key(binding, abs_path)
+    except triage_platform.MountIdentityUnknown:
+        return False
+    if expected != row["rel_path_key"]:
+        return False
+    return _history_proves(scanner, state, row, binding)
