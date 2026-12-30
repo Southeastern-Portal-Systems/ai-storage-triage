@@ -81,6 +81,29 @@ def purge_quarantine(
             now=now,
         )
 
+def _purge_item(
+    row: sqlite3.Row,
+    file_id: int | None,
+    status: str,
+    reason: str,
+    original: str | None = None,
+    source: str | None = None,
+) -> QuarantineItem:
+    """One report line for a candidate, defaulting to the row's raw paths."""
+    return QuarantineItem(
+        file_id=file_id,
+        original_path=(
+            str(row["original_path"] or "") if original is None else str(original)
+        ),
+        quarantine_path=(
+            str(row["quarantine_path"] or "") if source is None else str(source)
+        ),
+        size_bytes=int(row["size_bytes"] or 0),
+        status=status,
+        reason=reason,
+    )
+
+
 def _purge_quarantine_locked(
     connection: sqlite3.Connection,
     *,
@@ -141,48 +164,24 @@ def _purge_quarantine_locked(
         action_id = int(row["action_id"])
         size = int(row["size_bytes"] or 0)
         file_id = int(row["file_id"]) if row["file_id"] is not None else None
-        raw_source = row["quarantine_path"]
-        raw_original = row["original_path"]
         platform_reason = action_platform_reason(connection, row)
         if platform_reason:
             items.append(
-                QuarantineItem(
-                    file_id=file_id,
-                    original_path=str(raw_original or ""),
-                    quarantine_path=str(raw_source or ""),
-                    size_bytes=size,
-                    status="blocked",
-                    reason=guardrails.redact_text(platform_reason),
-                )
+                _purge_item(row, file_id, "blocked", guardrails.redact_text(platform_reason))
             )
             continue
         try:
             validated = _validated_action_provenance(connection, row)
         except (TypeError, ValueError) as error:
-            items.append(
-                QuarantineItem(
-                    file_id=file_id,
-                    original_path=str(raw_original or ""),
-                    quarantine_path=str(raw_source or ""),
-                    size_bytes=size,
-                    status="blocked",
-                    reason=guardrails.redact_text(
-                        f"quarantine path failed containment check: {error}"
-                    ),
-                )
+            reason = guardrails.redact_text(
+                f"quarantine path failed containment check: {error}"
             )
+            items.append(_purge_item(row, file_id, "blocked", reason))
             continue
         history_reason = action_history_reason(connection, row)
         if history_reason:
             items.append(
-                QuarantineItem(
-                    file_id=file_id,
-                    original_path=str(raw_original or ""),
-                    quarantine_path=str(raw_source or ""),
-                    size_bytes=size,
-                    status="blocked",
-                    reason=guardrails.redact_text(history_reason),
-                )
+                _purge_item(row, file_id, "blocked", guardrails.redact_text(history_reason))
             )
             continue
         structure_root = validated["drive_root"]
@@ -195,45 +194,22 @@ def _purge_quarantine_locked(
             label="purge action",
         )
         if mount_reason:
-            items.append(
-                QuarantineItem(
-                    file_id=file_id,
-                    original_path=original,
-                    quarantine_path=source,
-                    size_bytes=size,
-                    status="blocked",
-                    reason=guardrails.redact_text(mount_reason),
-                )
-            )
+            reason = guardrails.redact_text(mount_reason)
+            items.append(_purge_item(row, file_id, "blocked", reason, original, source))
             continue
         if footprint_blocked(
             conflict_index, action_footprint(connection, row)
         ):
-            items.append(
-                QuarantineItem(
-                    file_id=file_id,
-                    original_path=original,
-                    quarantine_path=source,
-                    size_bytes=size,
-                    status="blocked",
-                    reason=(
-                        "unresolved quarantine journal conflict blocks this path; "
-                        "operator review required"
-                    ),
-                )
+            reason = (
+                "unresolved quarantine journal conflict blocks this path; "
+                "operator review required"
             )
+            items.append(_purge_item(row, file_id, "blocked", reason, original, source))
             continue
         stored_sha, hash_error = _stored_action_hash(row)
         if stored_sha is None:
             items.append(
-                QuarantineItem(
-                    file_id=file_id,
-                    original_path=original,
-                    quarantine_path=source,
-                    size_bytes=size,
-                    status="blocked",
-                    reason=hash_error,
-                )
+                _purge_item(row, file_id, "blocked", hash_error, original, source)
             )
             continue
 
@@ -246,15 +222,9 @@ def _purge_quarantine_locked(
         )
         if not source_result.safe:
             if source_result.reason == "path does not exist":
+                reason = "quarantined file is no longer present"
                 items.append(
-                    QuarantineItem(
-                        file_id=file_id,
-                        original_path=original,
-                        quarantine_path=source,
-                        size_bytes=size,
-                        status="missing",
-                        reason="quarantined file is no longer present",
-                    )
+                    _purge_item(row, file_id, "missing", reason, original, source)
                 )
                 if approved:
                     with schema.durable_write(connection):
@@ -265,33 +235,15 @@ def _purge_quarantine_locked(
                                 (action_id,),
                             )
                 continue
-            items.append(
-                QuarantineItem(
-                    file_id=file_id,
-                    original_path=original,
-                    quarantine_path=source,
-                    size_bytes=size,
-                    status="blocked",
-                    reason=(
-                        "quarantined path blocked: " + source_result.reason
-                    ),
-                )
-            )
+            reason = "quarantined path blocked: " + source_result.reason
+            items.append(_purge_item(row, file_id, "blocked", reason, original, source))
             continue
 
         try:
             source_info = os.lstat(source)
         except FileNotFoundError:
-            items.append(
-                QuarantineItem(
-                    file_id=file_id,
-                    original_path=original,
-                    quarantine_path=source,
-                    size_bytes=size,
-                    status="missing",
-                    reason="quarantined file is no longer present",
-                )
-            )
+            reason = "quarantined file is no longer present"
+            items.append(_purge_item(row, file_id, "missing", reason, original, source))
             if approved:
                 with schema.durable_write(connection):
                     with connection:
@@ -302,28 +254,12 @@ def _purge_quarantine_locked(
                         )
             continue
         except OSError:
-            items.append(
-                QuarantineItem(
-                    file_id=file_id,
-                    original_path=original,
-                    quarantine_path=source,
-                    size_bytes=size,
-                    status="blocked",
-                    reason="quarantined path is not readable",
-                )
-            )
+            reason = "quarantined path is not readable"
+            items.append(_purge_item(row, file_id, "blocked", reason, original, source))
             continue
         if not stat.S_ISREG(source_info.st_mode):
-            items.append(
-                QuarantineItem(
-                    file_id=file_id,
-                    original_path=original,
-                    quarantine_path=source,
-                    size_bytes=size,
-                    status="blocked",
-                    reason="quarantined path is not a regular file",
-                )
-            )
+            reason = "quarantined path is not a regular file"
+            items.append(_purge_item(row, file_id, "blocked", reason, original, source))
             continue
 
         verify_state, verify_reason = executor_facade()._verify_stored_quarantine_source(
@@ -331,14 +267,7 @@ def _purge_quarantine_locked(
         )
         if verify_state != "ok":
             items.append(
-                QuarantineItem(
-                    file_id=file_id,
-                    original_path=original,
-                    quarantine_path=source,
-                    size_bytes=size,
-                    status=verify_state,
-                    reason=verify_reason,
-                )
+                _purge_item(row, file_id, verify_state, verify_reason, original, source)
             )
             continue
         expected_sha256 = stored_sha
@@ -347,35 +276,19 @@ def _purge_quarantine_locked(
             _purge_file_inventory_scope(connection, row)
         )
         if inventory_scope == "ambiguous":
-            items.append(
-                QuarantineItem(
-                    file_id=file_id,
-                    original_path=original,
-                    quarantine_path=source,
-                    size_bytes=size,
-                    status="blocked",
-                    reason=guardrails.redact_text(
-                        f"{inventory_detail}; operator review required"
-                    ),
-                )
+            reason = guardrails.redact_text(
+                f"{inventory_detail}; operator review required"
             )
+            items.append(_purge_item(row, file_id, "blocked", reason, original, source))
             continue
 
         if not approved:
-            items.append(
-                QuarantineItem(
-                    file_id=file_id,
-                    original_path=original,
-                    quarantine_path=source,
-                    size_bytes=size,
-                    status="planned",
-                    reason=(
-                        "dry run; purge not executed"
-                        if dry_run
-                        else "approval required; purge not executed"
-                    ),
-                )
+            reason = (
+                "dry run; purge not executed"
+                if dry_run
+                else "approval required; purge not executed"
             )
+            items.append(_purge_item(row, file_id, "planned", reason, original, source))
             continue
 
         try:
@@ -385,18 +298,10 @@ def _purge_quarantine_locked(
                 expected_sha256=stored_sha,
             )
         except (OSError, ValueError) as error:
-            items.append(
-                QuarantineItem(
-                    file_id=file_id,
-                    original_path=original,
-                    quarantine_path=source,
-                    size_bytes=size,
-                    status="blocked",
-                    reason=guardrails.redact_text(
-                        f"quarantined file failed verification: {error}"
-                    ),
-                )
+            reason = guardrails.redact_text(
+                f"quarantined file failed verification: {error}"
             )
+            items.append(_purge_item(row, file_id, "blocked", reason, original, source))
             continue
 
         batch_rel_path = validated["batch_rel_path"]

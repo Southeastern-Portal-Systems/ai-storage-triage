@@ -33,6 +33,7 @@ from triage_executor_paths import (
     _validate_mounted_volume_identity,
 )
 from triage_executor_platform import (
+    _int_or_none,
     blocking_journal_index,
     footprint_blocked,
     journal_footprint,
@@ -433,6 +434,36 @@ def _reconcile_rollback_entry(
         now_iso=now_iso,
     )
 
+def _held_journal_item(
+    row: sqlite3.Row, hold: tuple[str, str]
+) -> JournalReconciliationItem:
+    """Render a held entry without trusting its stored links."""
+    return JournalReconciliationItem(
+        journal_id=int(row["journal_id"]),
+        operation=str(row["operation"]),
+        previous_phase=str(row["phase"]),
+        phase=str(row["phase"]),
+        batch_id=str(row["batch_id"]),
+        action_id=_int_or_none(row["action_id"]),
+        file_id=_int_or_none(row["file_id"]),
+        original_path=str(row["original_path"] or ""),
+        quarantine_path=str(row["quarantine_path"] or ""),
+        temp_path=str(row["temp_path"]) if row["temp_path"] else None,
+        size_bytes=_int_or_none(row["size_bytes"]),
+        reason=hold[1],
+        conflict_state=hold[0],
+    )
+
+def _journal_gate(
+    connection: sqlite3.Connection, row: sqlite3.Row
+) -> tuple[str, str] | None:
+    """The platform or linkage hold for one active entry, or ``None``."""
+    platform_reason = journal_platform_reason(connection, row)
+    if platform_reason:
+        return "platform_mismatch", platform_reason
+    linkage_reason = linkage_conflict_reason(connection, row)
+    return ("linkage_conflict", linkage_reason) if linkage_reason else None
+
 def _reconcile_journal_entry(
     connection: sqlite3.Connection,
     row: sqlite3.Row,
@@ -442,23 +473,10 @@ def _reconcile_journal_entry(
     policy: guardrails.GuardrailPolicy | None,
 ) -> JournalReconciliationItem | None:
     previous_phase = str(row["phase"])
-    platform_reason = journal_platform_reason(connection, row)
-    if platform_reason:
+    gate = _journal_gate(connection, row)
+    if gate is not None:
         return _mark_journal_needs_operator(
-            connection,
-            row,
-            conflict_state="platform_mismatch",
-            detail=platform_reason,
-            now_iso=now_iso,
-        )
-    linkage_reason = linkage_conflict_reason(connection, row)
-    if linkage_reason:
-        return _mark_journal_needs_operator(
-            connection,
-            row,
-            conflict_state="linkage_conflict",
-            detail=linkage_reason,
-            now_iso=now_iso,
+            connection, row, conflict_state=gate[0], detail=gate[1], now_iso=now_iso
         )
     expected_operation = _JOURNAL_ACTIVE_PHASES.get(previous_phase)
     if expected_operation is None:
@@ -563,17 +581,10 @@ def _reconcile_quarantine_journal_locked(
     ).fetchall()
     held = preflight_active_entries(connection, rows)
     items: list[JournalReconciliationItem] = []
-    for row in rows:
-        hold = held.get(int(row["journal_id"]))
+    for position, row in enumerate(rows):
+        hold = held.get(position)
         if hold is not None:
-            items.append(
-                _journal_item_from_row(
-                    row,
-                    phase=str(row["phase"]),
-                    reason=hold[1],
-                    conflict_state=hold[0],
-                )
-            )
+            items.append(_held_journal_item(row, hold))
             continue
         item = _reconcile_journal_entry(
             connection,

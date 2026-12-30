@@ -446,8 +446,10 @@ class PlatformReasonTest(GateTestCase):
 
     def test_path_platform_reason_uses_evidence_only(self) -> None:
         self.assertEqual(gate.path_platform_reason(None, "", "leaf.bin"), "")
-        self.assertEqual(gate.path_platform_reason(FOREIGN_PATH), 
-                         "recorded platform does not match this host")
+        self.assertEqual(
+            gate.path_platform_reason(FOREIGN_PATH),
+            "recorded platform does not match this host",
+        )
         native = "C:\\native\\leaf.bin" if os.name == "nt" else "/native/leaf.bin"
         self.assertEqual(gate.path_platform_reason(native, "//server/share"), "")
 
@@ -748,9 +750,62 @@ class PlatformReasonTest(GateTestCase):
             self.connection,
             [native, twin, foreign],
         )
-        self.assertEqual(held[int(native["journal_id"])][0], "overlapping_entry")
-        self.assertEqual(held[int(twin["journal_id"])][0], "overlapping_entry")
-        self.assertEqual(held[int(foreign["journal_id"])][0], "platform_mismatch")
+        self.assertEqual(held[0][0], "overlapping_entry")
+        self.assertEqual(held[1][0], "overlapping_entry")
+        self.assertEqual(held[2][0], "platform_mismatch")
+
+    def test_a_malformed_entry_is_held_and_a_healthy_entry_still_reconciles(
+        self,
+    ) -> None:
+        real = self.crash_move(
+            batch_id="batch-malformed", rel="Archive/healthy.bin", payload=b"healthy"
+        )
+        broken = self.insert_journal(
+            journal_id=900,
+            operation="move",
+            phase="prepared",
+            original_path=str(self.drive / "Archive" / "broken.bin"),
+            quarantine_path=str(self.drive / "Archive" / "broken.bin"),
+            size_bytes=0,
+        )
+        self.connection.execute("PRAGMA foreign_keys = OFF")
+        self.connection.execute(
+            "UPDATE quarantine_journal SET action_id = ? WHERE journal_id = ?",
+            ("not-an-id", int(broken["journal_id"])),
+        )
+        self.connection.commit()
+        self.connection.execute("PRAGMA foreign_keys = ON")
+
+        result = executor.reconcile_quarantine_journal(self.connection, now=NOW)
+
+        by_id = {item.journal_id: item for item in result.items}
+        self.assertEqual(by_id[int(real["journal_id"])].phase, "moved")
+        self.assertEqual(by_id[900].phase, "prepared")
+        self.assertEqual(by_id[900].conflict_state, "malformed_journal")
+        self.assertIsNone(by_id[900].action_id)
+
+    def test_a_malformed_entry_does_not_stop_the_preflight(self) -> None:
+        first = self.insert_journal(journal_id=10)
+        second = self.insert_journal(
+            journal_id=20,
+            original_path=str(self.drive / "Archive" / "other.bin"),
+            quarantine_path=str(self.drive / "Archive" / "other.bin"),
+        )
+        self.connection.execute("PRAGMA foreign_keys = OFF")
+        self.connection.execute(
+            "UPDATE quarantine_journal SET decision_id = ? WHERE journal_id = 10",
+            ("not-a-decision",),
+        )
+        self.connection.commit()
+        self.connection.execute("PRAGMA foreign_keys = ON")
+        first = self.connection.execute(
+            "SELECT * FROM quarantine_journal WHERE journal_id = 10"
+        ).fetchone()
+
+        held = gate.preflight_active_entries(self.connection, [first, second])
+
+        self.assertEqual(held[0], ("malformed_journal", gate._MALFORMED))
+        self.assertNotIn(1, held)
 
 
 class PurgeGateTest(GateTestCase):
@@ -1101,6 +1156,50 @@ class ReconcilePreflightTest(GateTestCase):
         )
         self.assertEqual(item.phase, "needs_operator")
         self.assertEqual(item.conflict_state, "linkage_conflict")
+
+    def test_a_null_action_file_cannot_restore_an_unrelated_live_file(self) -> None:
+        seeded = self.seed_action(rel="Archive/orphan.bin", payload=b"orphan")
+        victim = self.add_file(
+            self.drive / "Archive" / "victim.bin", name="victim.bin"
+        )
+        self.connection.execute(
+            "DELETE FROM files WHERE file_id = ?", (int(seeded["file_id"]),)
+        )
+        self.connection.commit()
+        action = self.connection.execute(
+            "SELECT * FROM quarantine_actions WHERE action_id = ?",
+            (int(seeded["action_id"]),),
+        ).fetchone()
+        self.assertIsNone(action["file_id"])
+        self.insert_journal(
+            action_id=int(seeded["action_id"]),
+            batch_id="batch-gate",
+            decision_id=None,
+            file_id=victim,
+            operation="rollback",
+            phase="rollback_prepared",
+            batch_rel_path="Archive/orphan.bin",
+            original_path=str(seeded["path"]),
+            quarantine_path=str(seeded["quarantine_path"]),
+            size_bytes=len(b"orphan"),
+            expected_sha256=seeded["sha256"],
+        )
+        Path(seeded["quarantine_path"]).unlink()
+        before = self.db_dump()
+        files_before = self.file_snapshot()
+
+        result = executor.reconcile_quarantine_journal(self.connection, now=NOW)
+
+        rollback = next(item for item in result.items if item.operation == "rollback")
+        self.assertEqual(rollback.conflict_state, "linkage_conflict")
+        self.assertEqual(rollback.phase, "rollback_prepared")
+        self.assertIn("history does not match", rollback.reason)
+        self.assertEqual(self.db_dump(), before)
+        self.assertEqual(self.file_snapshot(), files_before)
+        victim_row = self.connection.execute(
+            "SELECT status FROM files WHERE file_id = ?", (victim,)
+        ).fetchone()
+        self.assertEqual(victim_row["status"], "active")
 
     def test_a_crashed_purge_with_a_disagreeing_move_stays_unwritten(self) -> None:
         seeded = self.seed_action(batch_id="batch-crash-purge", rel="Archive/cp.bin")
