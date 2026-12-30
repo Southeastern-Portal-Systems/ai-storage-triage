@@ -335,6 +335,41 @@ class ExecutorTestCase(unittest.TestCase):
             batch_rel_path=resolved_rel,
         )
 
+    def add_move_journal(self, action_id: int) -> sqlite3.Row:
+        """Give a directly inserted action the completed move entry purge needs."""
+        action = self.connection.execute(
+            "SELECT * FROM quarantine_actions WHERE action_id = ?", (int(action_id),)
+        ).fetchone()
+        now = schema.utc_now_iso()
+        cursor = self.connection.execute(
+            "INSERT INTO quarantine_journal ("
+            "action_id, batch_id, decision_id, file_id, operation, phase, "
+            "drive_root, drive_serial, quarantine_root, batch_rel_path, "
+            "original_path, quarantine_path, size_bytes, expected_sha256, "
+            "created_at, updated_at, completed_at"
+            ") VALUES (?, ?, NULL, NULL, 'move', 'moved', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                int(action_id),
+                action["batch_id"],
+                action["drive_root"],
+                action["drive_serial"],
+                action["quarantine_root"],
+                action["batch_rel_path"],
+                action["original_path"],
+                action["quarantine_path"],
+                action["size_bytes"],
+                action["sha256"],
+                now,
+                now,
+                now,
+            ),
+        )
+        self.connection.commit()
+        return self.connection.execute(
+            "SELECT * FROM quarantine_journal WHERE journal_id = ?",
+            (int(cursor.lastrowid),),
+        ).fetchone()
+
     # -- tests -----------------------------------------------------------
 
     def test_batch_id_validator_rejects_unsafe_ids(self) -> None:
@@ -776,6 +811,7 @@ class ExecutorTestCase(unittest.TestCase):
             moved_at=aged,
             sha256=self.digest(b"aged payload"),
         )
+        self.add_move_journal(action_id)
 
         result = executor.purge_quarantine(
             self.connection,
@@ -811,6 +847,7 @@ class ExecutorTestCase(unittest.TestCase):
             moved_at=aged,
             sha256=self.digest(b"aged payload"),
         )
+        self.add_move_journal(action_id)
         policy = guardrails.GuardrailPolicy(
             extra_deny=(
                 str(self.drive / "_QUARANTINE" / "batch-purge-policy"),
@@ -903,6 +940,7 @@ class ExecutorTestCase(unittest.TestCase):
             moved_at=aged,
             sha256=self.digest(b"aged payload"),
         )
+        self.add_move_journal(action_id)
 
         with self.assertRaises(ValueError):
             executor.purge_quarantine(
@@ -2854,7 +2892,7 @@ class ExecutorTestCase(unittest.TestCase):
         )
         source.parent.mkdir(parents=True, exist_ok=True)
         source.write_bytes(b"quarantined preview")
-        self.add_action(
+        action_id = self.add_action(
             batch_id="batch-preview-lock",
             original_path=str(self.drive / "Archive" / "preview-restore.bin"),
             quarantine_path=str(source),
@@ -2862,6 +2900,7 @@ class ExecutorTestCase(unittest.TestCase):
             moved_at=schema.to_utc_iso(NOW.timestamp()),
             sha256=self.digest(b"quarantined preview"),
         )
+        self.add_move_journal(action_id)
 
         rollback_preview = executor.rollback_batch(
             self.connection, "batch-preview-lock", now=NOW
@@ -4564,7 +4603,7 @@ class ExecutorTestCase(unittest.TestCase):
         source.parent.mkdir(parents=True, exist_ok=True)
         source.write_bytes(b"missing serial action")
         aged = schema.to_utc_iso((NOW - timedelta(days=31)).timestamp())
-        self.add_action(
+        action_id = self.add_action(
             batch_id="batch-mount-missing",
             original_path=str(self.drive / "Archive" / "missing-serial.bin"),
             quarantine_path=str(source),
@@ -4573,6 +4612,7 @@ class ExecutorTestCase(unittest.TestCase):
             sha256=self.digest(b"missing serial action"),
             drive_serial=None,
         )
+        self.add_move_journal(action_id)
         rollback = executor.rollback_batch(
             self.connection, "batch-mount-missing", dry_run=False, now=NOW
         )
@@ -4796,6 +4836,7 @@ class ExecutorTestCase(unittest.TestCase):
             quarantine_root=None,
             batch_rel_path=None,
         )
+        self.add_move_journal(action_id)
         row = lambda: self.connection.execute(  # noqa: E731
             "SELECT * FROM quarantine_actions WHERE action_id = ?", (action_id,)
         ).fetchone()
@@ -4840,7 +4881,10 @@ class ExecutorTestCase(unittest.TestCase):
         self.assertTrue(source.exists())
         self.assertFalse(original.exists())
         self.assertEqual(row()["status"], "quarantined")
-        self.assertEqual(self.journals("batch-legacy-root"), [])
+        journals = self.journals("batch-legacy-root")
+        self.assertEqual(len(journals), 1)
+        self.assertEqual(journals[0]["operation"], "move")
+        self.assertEqual(journals[0]["phase"], "moved")
 
         derived = executor.verify_quarantine_provenance(
             self.connection, batch_id="batch-legacy-root", dry_run=False
@@ -4924,7 +4968,9 @@ class ExecutorTestCase(unittest.TestCase):
             dry_run=False,
         )
         self.assertEqual(upgraded_purge.verified, 1)
-        purged = executor.purge_quarantine(
+        # R2e: repaired provenance is not a completed move entry, so the action
+        # stays quarantined and the file is not deleted.
+        refused_purge = executor.purge_quarantine(
             self.connection,
             batch_id="batch-legacy-root-purge",
             older_than_days=30,
@@ -4932,14 +4978,15 @@ class ExecutorTestCase(unittest.TestCase):
             dry_run=False,
             now=NOW,
         )
-        self.assertEqual(purged.purged, 1)
-        self.assertFalse(purge_source.exists())
+        self.assertEqual(refused_purge.blocked, 1)
+        self.assertEqual(refused_purge.purged, 0)
+        self.assertTrue(purge_source.exists())
         purge_row = self.connection.execute(
             "SELECT status, batch_rel_path FROM quarantine_actions "
             "WHERE action_id = ?",
             (purge_action,),
         ).fetchone()
-        self.assertEqual(purge_row["status"], "purged")
+        self.assertEqual(purge_row["status"], "quarantined")
         self.assertEqual(purge_row["batch_rel_path"], "Archive/legacy-root-purge.iso")
 
     def test_cli_verify_quarantine_roots_and_refuses_missing_provenance(self) -> None:
@@ -5197,7 +5244,9 @@ class ExecutorTestCase(unittest.TestCase):
             self.connection, batch_id="batch-legacy-purge", dry_run=False
         )
         self.assertEqual(upgraded_purge.verified, 1)
-        purged = executor.purge_quarantine(
+        # R2e: a stored hash is not a completed move entry, so an action from
+        # before the journal stays rollback/verify-only and is never purged.
+        refused_purge = executor.purge_quarantine(
             self.connection,
             batch_id="batch-legacy-purge",
             older_than_days=30,
@@ -5205,17 +5254,16 @@ class ExecutorTestCase(unittest.TestCase):
             dry_run=False,
             now=NOW,
         )
-        self.assertEqual(purged.purged, 1)
-        self.assertFalse(purge_source.exists())
+        self.assertEqual(refused_purge.blocked, 1)
+        self.assertEqual(refused_purge.purged, 0)
+        self.assertTrue(purge_source.exists())
         self.assertEqual(
-            self.actions("batch-legacy-purge")[0]["status"], "purged"
+            self.connection.execute(
+                "SELECT status FROM quarantine_actions WHERE action_id = ?",
+                (purge_action,),
+            ).fetchone()["status"],
+            "quarantined",
         )
-        purge_journal = [
-            row for row in self.journals() if row["operation"] == "purge"
-        ]
-        self.assertEqual(len(purge_journal), 1)
-        self.assertEqual(purge_journal[0]["expected_sha256"], self.digest(purge_payload))
-        self.assertEqual(int(purge_journal[0]["action_id"]), purge_action)
 
         missing_source = (
             self.drive

@@ -42,12 +42,17 @@ from triage_executor_platform import (
     action_platform_reason,
     blocking_journal_index,
     footprint_blocked,
+    original_move,
 )
 
 _MALFORMED_ACTION = (
     "quarantine action identity is malformed; operator review required"
 )
 _MALFORMED_SIZE = "quarantine action size is malformed; operator review required"
+_PURGE_MOVE = (
+    "purge requires exactly one completed move journal entry; "
+    "operator review required"
+)
 
 
 def purge_quarantine(
@@ -202,6 +207,9 @@ def _purge_quarantine_locked(
             items.append(
                 _purge_item(row, file_id, "blocked", guardrails.redact_text(platform_reason))
             )
+            continue
+        if original_move(connection, action_id) is None:
+            items.append(_purge_item(row, file_id, "blocked", _PURGE_MOVE))
             continue
         try:
             validated = _validated_action_provenance(connection, row)

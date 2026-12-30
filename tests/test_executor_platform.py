@@ -1482,6 +1482,173 @@ class PurgeGateTest(GateTestCase):
         ).fetchone()
         self.assertEqual(file_row["status"], "missing")
 
+    # -- R2e: purge needs exactly one completed move entry ----------------
+
+    def purge_once(self, *, dry_run: bool) -> executor.QuarantineResult:
+        return executor.purge_quarantine(
+            self.connection,
+            batch_id="batch-gate",
+            older_than_days=30,
+            confirm=True,
+            dry_run=dry_run,
+            now=NOW,
+        )
+
+    def assert_blocked_for_missing_move(self, result: executor.QuarantineResult) -> None:
+        self.assertEqual(result.purged, 0)
+        self.assertEqual(result.items[0].status, "blocked")
+        self.assertEqual(
+            result.items[0].reason,
+            "purge requires exactly one completed move journal entry; "
+            "operator review required",
+        )
+
+    def test_a_candidate_without_a_move_entry_is_blocked_in_dry_and_approved(
+        self,
+    ) -> None:
+        seeded = self.seed_action(rel="Archive/no-move.bin", with_move=False)
+        self.age_action(int(seeded["action_id"]))
+        before = self.db_dump()
+        files_before = self.file_snapshot()
+
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run):
+                result = self.purge_once(dry_run=dry_run)
+                self.assert_blocked_for_missing_move(result)
+                self.assertTrue(Path(seeded["quarantine_path"]).exists())
+
+        self.assertEqual(self.db_dump(), before)
+        self.assertEqual(self.file_snapshot(), files_before)
+
+    def test_the_inventory_row_state_cannot_bypass_the_move_requirement(
+        self,
+    ) -> None:
+        cases = {"missing_row": None, "reactivated": "active", "missing": "missing"}
+        for name, file_status in cases.items():
+            with self.subTest(case=name):
+                seeded = self.seed_action(
+                    rel=f"Archive/state-{name}.bin",
+                    with_move=False,
+                    file_status=file_status or "quarantined",
+                )
+                if file_status is None:
+                    self.connection.execute(
+                        "DELETE FROM files WHERE file_id = ?",
+                        (int(seeded["file_id"]),),
+                    )
+                    self.connection.commit()
+                self.age_action(int(seeded["action_id"]))
+                files_before = self.file_snapshot()
+
+                result = self.purge_once(dry_run=False)
+
+                self.assert_blocked_for_missing_move(result)
+                self.assertTrue(Path(seeded["quarantine_path"]).exists())
+                self.assertEqual(self.file_snapshot(), files_before)
+                action = self.connection.execute(
+                    "SELECT * FROM quarantine_actions WHERE action_id = ?",
+                    (int(seeded["action_id"]),),
+                ).fetchone()
+                self.assertEqual(action["status"], "quarantined")
+                self.assertIsNone(action["purged_at"])
+
+    def test_a_missing_source_without_a_move_entry_is_not_reported_as_missing(
+        self,
+    ) -> None:
+        seeded = self.seed_action(rel="Archive/absent.bin", with_move=False)
+        Path(seeded["quarantine_path"]).unlink()
+        self.age_action(int(seeded["action_id"]))
+        before = self.db_dump()
+        files_before = self.file_snapshot()
+
+        result = self.purge_once(dry_run=False)
+
+        self.assert_blocked_for_missing_move(result)
+        action = self.connection.execute(
+            "SELECT * FROM quarantine_actions WHERE action_id = ?",
+            (int(seeded["action_id"]),),
+        ).fetchone()
+        # The gate runs before any file probe, so the action is not rewritten.
+        self.assertEqual(action["status"], "quarantined")
+        self.assertEqual(self.db_dump(), before)
+        self.assertEqual(self.file_snapshot(), files_before)
+
+    def test_two_completed_moves_are_not_treated_as_one(self) -> None:
+        seeded = self.seed_action(rel="Archive/two-moves.bin")
+        self.insert_journal(
+            action_id=int(seeded["action_id"]),
+            batch_id="batch-gate",
+            decision_id=int(seeded["decision_id"]),
+            file_id=int(seeded["file_id"]),
+            operation="move",
+            phase="moved",
+            original_path=str(seeded["path"]),
+            quarantine_path=str(seeded["quarantine_path"]),
+            size_bytes=len(b"aged"),
+            expected_sha256=seeded["sha256"],
+            batch_rel_path="Archive/two-moves.bin",
+            completed_at=NOW_ISO,
+        )
+        self.age_action(int(seeded["action_id"]))
+        before = self.db_dump()
+        files_before = self.file_snapshot()
+
+        result = self.purge_once(dry_run=False)
+
+        self.assert_blocked_for_missing_move(result)
+        self.assertTrue(Path(seeded["quarantine_path"]).exists())
+        self.assertEqual(self.db_dump(), before)
+        self.assertEqual(self.file_snapshot(), files_before)
+
+    def test_an_interrupted_purge_without_a_move_entry_is_not_finalized(
+        self,
+    ) -> None:
+        seeded = self.seed_action(rel="Archive/interrupted.bin")
+        self.age_action(int(seeded["action_id"]))
+        purge_entry = self.insert_journal(
+            action_id=int(seeded["action_id"]),
+            batch_id="batch-gate",
+            decision_id=int(seeded["decision_id"]),
+            file_id=int(seeded["file_id"]),
+            operation="purge",
+            phase="purge_prepared",
+            original_path=str(seeded["path"]),
+            quarantine_path=str(seeded["quarantine_path"]),
+            size_bytes=len(b"aged"),
+            expected_sha256=seeded["sha256"],
+            batch_rel_path="Archive/interrupted.bin",
+        )
+        Path(seeded["quarantine_path"]).unlink()
+        # The inventory row and the move entry are both gone: only the pending
+        # purge entry remains, which must never finalize without the move.
+        self.connection.execute(
+            "DELETE FROM files WHERE file_id = ?", (int(seeded["file_id"]),)
+        )
+        self.connection.execute(
+            "DELETE FROM quarantine_journal WHERE journal_id = ?",
+            (int(seeded["move"]["journal_id"]),),
+        )
+        self.connection.commit()
+        files_before = self.file_snapshot()
+
+        result = self.purge_once(dry_run=False)
+
+        self.assert_blocked_for_missing_move(result)
+        journal = self.connection.execute(
+            "SELECT * FROM quarantine_journal WHERE journal_id = ?",
+            (int(purge_entry["journal_id"]),),
+        ).fetchone()
+        self.assertEqual(journal["phase"], "needs_operator")
+        self.assertEqual(journal["conflict_state"], "inventory_identity_ambiguous")
+        self.assertIn("unique move journal", journal["error"])
+        action = self.connection.execute(
+            "SELECT * FROM quarantine_actions WHERE action_id = ?",
+            (int(seeded["action_id"]),),
+        ).fetchone()
+        self.assertEqual(action["status"], "quarantined")
+        self.assertIsNone(action["purged_at"])
+        self.assertEqual(self.file_snapshot(), files_before)
+
 
 class ExecutorSizeGateTest(GateTestCase):
     """R2a: one malformed stored inventory size must never abort a pass."""

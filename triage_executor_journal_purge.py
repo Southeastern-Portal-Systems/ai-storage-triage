@@ -71,7 +71,9 @@ def _purge_file_inventory_scope(
     The binding comes from the move journal's linked decision snapshot
     (``source_content_generation`` / ``source_content_identity``) and is
     cross-checked against the action's stored SHA-256 before comparing with
-    the current inventory row.
+    the current inventory row. A scope is resolved only when the action has
+    exactly one completed ``move`` entry, so an action from before the journal
+    is never finalized.
     """
 
     action_file_id = _int_or_none(action["file_id"])
@@ -86,6 +88,18 @@ def _purge_file_inventory_scope(
             None,
         )
     file_id = action_file_id if action_file_id is not None else journal_file_id
+    move_rows = connection.execute(
+        "SELECT * FROM quarantine_journal "
+        "WHERE operation = 'move' AND action_id = ? ORDER BY journal_id",
+        (int(action["action_id"]),),
+    ).fetchall()
+    if len(move_rows) != 1:
+        return (
+            "ambiguous",
+            "cannot resolve a unique move journal for this quarantine action",
+            None if file_id is None else int(file_id),
+        )
+    move_row = move_rows[0]
     if file_id is None:
         return "none", "", None
     file_row = connection.execute(
@@ -104,18 +118,6 @@ def _purge_file_inventory_scope(
             int(file_id),
         )
 
-    move_rows = connection.execute(
-        "SELECT * FROM quarantine_journal "
-        "WHERE operation = 'move' AND action_id = ? ORDER BY journal_id",
-        (int(action["action_id"]),),
-    ).fetchall()
-    if len(move_rows) != 1:
-        return (
-            "ambiguous",
-            "cannot resolve a unique move journal for this quarantine action",
-            int(file_id),
-        )
-    move_row = move_rows[0]
     if move_row["file_id"] is not None and _int_or_none(move_row["file_id"]) != int(file_id):
         return (
             "ambiguous",
