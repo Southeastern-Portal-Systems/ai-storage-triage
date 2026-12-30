@@ -13,8 +13,6 @@ import triage_schema as schema
 from triage_executor_journal_purge import _reconcile_purge_entry
 from triage_executor_journal_records import (
     _action_matches_journal,
-    _has_journal_conflict,
-    _journal_conflict_index,
     _journal_item_from_row,
     _journal_sha,
     _mark_journal_needs_operator,
@@ -33,6 +31,14 @@ from triage_executor_models import (
 from triage_executor_paths import (
     _relative_to_root,
     _validate_mounted_volume_identity,
+)
+from triage_executor_platform import (
+    blocking_journal_index,
+    footprint_blocked,
+    journal_footprint,
+    journal_platform_reason,
+    linkage_conflict_reason,
+    preflight_active_entries,
 )
 
 
@@ -436,6 +442,24 @@ def _reconcile_journal_entry(
     policy: guardrails.GuardrailPolicy | None,
 ) -> JournalReconciliationItem | None:
     previous_phase = str(row["phase"])
+    platform_reason = journal_platform_reason(connection, row)
+    if platform_reason:
+        return _mark_journal_needs_operator(
+            connection,
+            row,
+            conflict_state="platform_mismatch",
+            detail=platform_reason,
+            now_iso=now_iso,
+        )
+    linkage_reason = linkage_conflict_reason(connection, row)
+    if linkage_reason:
+        return _mark_journal_needs_operator(
+            connection,
+            row,
+            conflict_state="linkage_conflict",
+            detail=linkage_reason,
+            now_iso=now_iso,
+        )
     expected_operation = _JOURNAL_ACTIVE_PHASES.get(previous_phase)
     if expected_operation is None:
         return None
@@ -478,16 +502,8 @@ def _reconcile_journal_entry(
             now_iso=now_iso,
         )
 
-    other_conflicts = _journal_conflict_index(
-        connection, exclude_journal_id=int(row["journal_id"])
-    )
-    if _has_journal_conflict(
-        other_conflicts,
-        decision_id=int(row["decision_id"]) if row["decision_id"] is not None else None,
-        file_id=int(row["file_id"]) if row["file_id"] is not None else None,
-        action_id=int(row["action_id"]) if row["action_id"] is not None else None,
-        paths=(validated["original"], validated["quarantine"]),
-    ):
+    other_conflicts = blocking_journal_index(connection, include_active=False)
+    if footprint_blocked(other_conflicts, journal_footprint(connection, row)):
         return _mark_journal_needs_operator(
             connection,
             row,
@@ -545,8 +561,20 @@ def _reconcile_quarantine_journal_locked(
         "WHERE phase IN ('prepared', 'rollback_prepared', 'purge_prepared') "
         "ORDER BY journal_id"
     ).fetchall()
+    held = preflight_active_entries(connection, rows)
     items: list[JournalReconciliationItem] = []
     for row in rows:
+        hold = held.get(int(row["journal_id"]))
+        if hold is not None:
+            items.append(
+                _journal_item_from_row(
+                    row,
+                    phase=str(row["phase"]),
+                    reason=hold[1],
+                    conflict_state=hold[0],
+                )
+            )
+            continue
         item = _reconcile_journal_entry(
             connection,
             row,

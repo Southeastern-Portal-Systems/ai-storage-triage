@@ -1,0 +1,1142 @@
+"""Slice R2a tests: platform/linkage gates, purge and reconcile preflight."""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import os
+import sqlite3
+import tempfile
+import unittest
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from unittest import mock
+
+import triage_executor as executor
+import triage_executor_journal_reconcile as reconcile
+import triage_executor_platform as gate
+import triage_identity as identity
+import triage_platform as platform
+import triage_scanner as scanner
+import triage_schema as schema
+import triage_schema_v5 as schema_v5
+from tests.helpers import (
+    insert_file_row,
+    insert_quarantine_action_row,
+    insert_scan_run,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+FIXTURE_PARENT = REPO_ROOT / ".runtime" / "test-tmp"
+MODULE_PATH = REPO_ROOT / "triage_executor_platform.py"
+NOW = datetime(2026, 11, 30, 12, 0, 0, tzinfo=UTC)
+NOW_ISO = schema.to_utc_iso(NOW.timestamp()) or schema.utc_now_iso()
+OTHER_KIND = platform.PLATFORM_POSIX if os.name == "nt" else platform.PLATFORM_WINDOWS
+FOREIGN_PATH = (
+    "/foreign/tree/leaf.bin"
+    if os.name == "nt"
+    else "C:\\foreign\\tree\\leaf.bin"
+)
+POSIX_PATH = "/var/lib/triage/missing-platform/leaf.bin"
+
+
+class CrashInjected(BaseException):
+    """Simulate process loss between durable journal steps."""
+
+
+class GateTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        FIXTURE_PARENT.mkdir(parents=True, exist_ok=True)
+        self._temp = tempfile.TemporaryDirectory(
+            prefix="triage-platform-", dir=FIXTURE_PARENT
+        )
+        self.addCleanup(self._temp.cleanup)
+        self.root = Path(self._temp.name)
+        self.drive = self.root / "D_mock"
+        self.drive.mkdir(parents=True, exist_ok=True)
+        self.qroot = self.drive / "_QUARANTINE"
+        self.qroot.mkdir(parents=True, exist_ok=True)
+        self.db_path = self.root / "triage.sqlite3"
+        self.connection = schema.connect_database(self.db_path)
+        self.addCleanup(self.connection.close)
+        self.run_id = insert_scan_run(self.connection)
+        self._volume_patch = mock.patch.object(
+            executor, "_resolve_volume", side_effect=self.resolve_volume
+        )
+        self._volume_patch.start()
+        self.addCleanup(self._volume_patch.stop)
+
+    # -- fixture helpers -------------------------------------------------
+
+    def resolve_volume(self, path: object) -> scanner.VolumeIdentity:
+        return scanner.VolumeIdentity(
+            root=str(self.drive), serial="FAKE-D", label="D_mock"
+        )
+
+    def write(self, relative: str, payload: bytes) -> Path:
+        path = self.drive / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(payload)
+        return path
+
+    def add_file(
+        self,
+        path: str | os.PathLike[str] | None = None,
+        *,
+        name: str = "leaf.bin",
+        run_id: int | None = None,
+        status: str = "active",
+        size_bytes: int | None = None,
+    ) -> int:
+        target = Path(path) if path is not None else self.drive / "Archive" / name
+        return insert_file_row(
+            self.connection,
+            target,
+            run_id=run_id or self.run_id,
+            drive_serial="FAKE-D",
+            status=status,
+            size_bytes=size_bytes,
+        )
+
+    def add_decision(
+        self,
+        file_id: int,
+        *,
+        status: str = "pending",
+        verdict: str = "quarantine",
+    ) -> int:
+        row = self.connection.execute(
+            "SELECT * FROM files WHERE file_id = ?", (int(file_id),)
+        ).fetchone()
+        generation, snapshot = identity.decision_binding(row)
+        cursor = self.connection.execute(
+            "INSERT INTO triage_decisions ("
+            "file_id, verdict, confidence, category, reason, decision_source, "
+            "status, created_at, updated_at, target_type, "
+            "source_content_generation, source_content_identity"
+            ") VALUES (?, ?, 0.95, 'stale_installer_or_download', "
+            "'synthetic R2a fixture', 'llm', ?, ?, ?, 'file', ?, ?)",
+            (
+                int(file_id),
+                verdict,
+                status,
+                schema.utc_now_iso(),
+                schema.utc_now_iso(),
+                generation,
+                snapshot,
+            ),
+        )
+        self.connection.commit()
+        decision_id = cursor.lastrowid
+        if decision_id is None:
+            raise RuntimeError("SQLite did not return a decision id")
+        return int(decision_id)
+
+    def add_action(
+        self,
+        file_id: int | None,
+        *,
+        batch_id: str = "batch-gate",
+        original_path: str | os.PathLike[str] | None = None,
+        quarantine_path: str | os.PathLike[str] | None = None,
+        status: str = "quarantined",
+        size_bytes: int = 4,
+        sha256: str | None = None,
+        drive_root: str | os.PathLike[str] | None = None,
+        drive_serial: str | None = "FAKE-D",
+        quarantine_root: str | os.PathLike[str] | None = None,
+        batch_rel_path: str | os.PathLike[str] | None = None,
+    ) -> int:
+        original = Path(original_path) if original_path is not None else (
+            self.drive / "Archive" / "aged.bin"
+        )
+        source = Path(quarantine_path) if quarantine_path is not None else (
+            self.qroot / batch_id / "Archive" / "aged.bin"
+        )
+        return insert_quarantine_action_row(
+            self.connection,
+            file_id,
+            original_path=original,
+            batch_id=batch_id,
+            moved_at=NOW_ISO,
+            quarantine_path=source,
+            status=status,
+            size_bytes=size_bytes,
+            source="operator",
+            confidence=1.0,
+            sha256=sha256,
+            drive_root=self.drive if drive_root is None else drive_root,
+            drive_serial=drive_serial,
+            quarantine_root=self.qroot if quarantine_root is None else quarantine_root,
+            batch_rel_path=(
+                Path("Archive/aged.bin").as_posix()
+                if batch_rel_path is None
+                else batch_rel_path
+            ),
+        )
+
+    def insert_journal(
+        self, *, journal_id: int | None = None, **overrides: object
+    ) -> sqlite3.Row:
+        values: dict[str, object] = {
+            "action_id": None,
+            "batch_id": "batch-gate",
+            "decision_id": None,
+            "file_id": None,
+            "operation": "move",
+            "phase": "prepared",
+            "drive_root": str(self.drive),
+            "drive_serial": "FAKE-D",
+            "quarantine_root": str(self.qroot),
+            "batch_rel_path": "Archive/aged.bin",
+            "original_path": str(self.drive / "Archive" / "aged.bin"),
+            "quarantine_path": str(self.qroot / "batch-gate" / "Archive" / "aged.bin"),
+            "temp_path": None,
+            "size_bytes": 4,
+            "expected_sha256": None,
+            "error": None,
+            "conflict_state": None,
+            "created_at": NOW_ISO,
+            "updated_at": NOW_ISO,
+            "completed_at": None,
+        }
+        values.update(overrides)
+        columns = list(values)
+        if journal_id is not None:
+            columns.insert(0, "journal_id")
+            values = {"journal_id": int(journal_id), **values}
+        placeholders = ", ".join("?" for _ in columns)
+        self.connection.execute(
+            f"INSERT INTO quarantine_journal ({', '.join(columns)}) "
+            f"VALUES ({placeholders})",
+            [values[column] for column in columns],
+        )
+        self.connection.commit()
+        if journal_id is not None:
+            key = int(journal_id)
+        else:
+            key = int(
+                self.connection.execute(
+                    "SELECT MAX(journal_id) FROM quarantine_journal"
+                ).fetchone()[0]
+            )
+        return self.connection.execute(
+            "SELECT * FROM quarantine_journal WHERE journal_id = ?", (key,)
+        ).fetchone()
+
+    def add_foreign_run(self, *, stored_platform: str | None = OTHER_KIND) -> int:
+        cursor = self.connection.execute(
+            "INSERT INTO scan_runs (started_at, finished_at, status, platform) "
+            "VALUES (?, ?, 'completed', ?)",
+            (schema.utc_now_iso(), schema.utc_now_iso(), stored_platform),
+        )
+        self.connection.commit()
+        run_id = cursor.lastrowid
+        if run_id is None:
+            raise RuntimeError("SQLite did not return a run id")
+        return int(run_id)
+
+    def repoint_file(
+        self, file_id: int, *, run_id: int, path: str, kind: str
+    ) -> None:
+        self.connection.execute(
+            "UPDATE files SET scan_run_id = ?, drive_serial = NULL, "
+            "abs_path = ?, rel_path = ?, path_key = ?, rel_path_key = ? "
+            "WHERE file_id = ?",
+            (
+                int(run_id),
+                path,
+                path,
+                schema_v5.compute_path_key(path, kind),
+                schema_v5.compute_rel_path_key(path, kind),
+                int(file_id),
+            ),
+        )
+        self.connection.commit()
+
+    def make_file_foreign(self, file_id: int) -> None:
+        run_id = self.add_foreign_run()
+        self.repoint_file(file_id, run_id=run_id, path=FOREIGN_PATH, kind=OTHER_KIND)
+
+    def seed_action(
+        self,
+        *,
+        batch_id: str = "batch-gate",
+        rel: str = "Archive/aged.bin",
+        payload: bytes = b"aged",
+        file_status: str = "quarantined",
+        with_move: bool = True,
+        drive_root: str | os.PathLike[str] | None = None,
+    ) -> dict[str, object]:
+        path = self.write(rel, payload)
+        digest = hashlib.sha256(payload).hexdigest()
+        file_id = self.add_file(path, status=file_status, size_bytes=len(payload))
+        decision_id = self.add_decision(file_id)
+        qpath = self.qroot / batch_id / rel
+        qpath.parent.mkdir(parents=True, exist_ok=True)
+        qpath.write_bytes(payload)
+        action_id = self.add_action(
+            file_id,
+            batch_id=batch_id,
+            original_path=path,
+            quarantine_path=qpath,
+            status="quarantined",
+            size_bytes=len(payload),
+            sha256=digest,
+            drive_root=drive_root,
+            batch_rel_path=Path(rel).as_posix(),
+        )
+        move = None
+        if with_move:
+            move = self.insert_journal(
+                action_id=action_id,
+                batch_id=batch_id,
+                decision_id=decision_id,
+                file_id=file_id,
+                operation="move",
+                phase="moved",
+                original_path=str(path),
+                quarantine_path=str(qpath),
+                size_bytes=len(payload),
+                expected_sha256=digest,
+                batch_rel_path=Path(rel).as_posix(),
+                completed_at=NOW_ISO,
+            )
+        return {
+            "path": path,
+            "quarantine_path": qpath,
+            "file_id": file_id,
+            "decision_id": decision_id,
+            "action_id": action_id,
+            "move": move,
+            "sha256": digest,
+        }
+
+    def age_action(self, action_id: int, days: int = 31) -> None:
+        aged = schema.to_utc_iso((NOW - timedelta(days=days)).timestamp())
+        self.connection.execute(
+            "UPDATE quarantine_actions SET moved_at = ? WHERE action_id = ?",
+            (aged, int(action_id)),
+        )
+        self.connection.commit()
+
+    def db_dump(self) -> str:
+        return "\n".join(self.connection.iterdump())
+
+    def file_snapshot(self) -> dict[str, str]:
+        snapshot: dict[str, str] = {}
+        for dirpath, _dirnames, filenames in os.walk(self.drive):
+            for name in filenames:
+                path = Path(dirpath) / name
+                snapshot[path.relative_to(self.drive).as_posix()] = hashlib.sha256(
+                    path.read_bytes()
+                ).hexdigest()
+        return snapshot
+
+    def crash_move(self, *, batch_id: str, rel: str, payload: bytes) -> sqlite3.Row:
+        path = self.write(rel, payload)
+        file_id = self.add_file(path, size_bytes=len(payload))
+        self.add_decision(file_id)
+        with (
+            mock.patch.object(
+                executor,
+                "_finalize_move_audit",
+                side_effect=CrashInjected("before finalize"),
+            ),
+            self.assertRaises(CrashInjected),
+        ):
+            executor.execute_quarantine(
+                self.connection,
+                dry_run=False,
+                drive_root=self.drive,
+                batch_id=batch_id,
+                now=NOW,
+            )
+        return self.connection.execute(
+            "SELECT * FROM quarantine_journal "
+            "WHERE batch_id = ? AND operation = 'move'",
+            (batch_id,),
+        ).fetchone()
+
+
+class ModuleInvariantTest(unittest.TestCase):
+    """Budget, stdlib-only and read-only invariants for the new module."""
+
+    def _source(self) -> str:
+        return MODULE_PATH.read_text(encoding="utf-8")
+
+    def test_the_module_stays_under_four_hundred_eighty_lines(self) -> None:
+        self.assertLess(len(self._source().splitlines()), 480)
+
+    def test_the_module_imports_only_the_stdlib_and_the_platform_layer(self) -> None:
+        allowed = {
+            "__future__",
+            "sqlite3",
+            "collections",
+            "typing",
+            "triage_guardrails",
+            "triage_platform",
+            "triage_executor_journal_records",
+            "triage_path_kind",
+        }
+        tree = ast.parse(self._source())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertIn(alias.name.split(".")[0], allowed)
+            elif isinstance(node, ast.ImportFrom):
+                self.assertIn((node.module or "").split(".")[0], allowed)
+
+    def test_the_module_performs_no_filesystem_or_database_write(self) -> None:
+        banned = {
+            "open",
+            "remove",
+            "unlink",
+            "rmtree",
+            "rename",
+            "replace",
+            "mkdir",
+            "makedirs",
+            "write_text",
+        }
+        tree = ast.parse(self._source())
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if isinstance(func, ast.Name):
+                self.assertNotIn(func.id, banned)
+            elif isinstance(func, ast.Attribute):
+                self.assertNotIn(func.attr, banned)
+
+
+class PlatformReasonTest(GateTestCase):
+    def test_a_native_file_and_a_missing_file_are_allowed(self) -> None:
+        file_id = self.add_file()
+        self.assertEqual(gate.file_platform_reason(self.connection, file_id), "")
+        self.assertEqual(gate.file_platform_reason(self.connection, None), "")
+        self.assertEqual(gate.file_platform_reason(self.connection, 999_999), "")
+
+    def test_a_foreign_run_is_refused(self) -> None:
+        file_id = self.add_file()
+        self.make_file_foreign(file_id)
+        self.assertEqual(
+            gate.file_platform_reason(self.connection, file_id),
+            "recorded platform does not match this host",
+        )
+
+    def test_a_missing_platform_resolving_posix_is_refused(self) -> None:
+        file_id = self.add_file()
+        run_id = self.add_foreign_run(stored_platform=None)
+        self.repoint_file(file_id, run_id=run_id, path=POSIX_PATH, kind="posix")
+        self.assertEqual(
+            gate.file_platform_reason(self.connection, file_id),
+            "recorded platform is missing; reopen the database to repair it",
+        )
+
+    def test_an_unknown_run_is_refused(self) -> None:
+        file_id = self.add_file()
+        self.connection.execute("PRAGMA foreign_keys = OFF")
+        self.connection.execute(
+            "UPDATE files SET scan_run_id = 424_242 WHERE file_id = ?", (file_id,)
+        )
+        self.connection.commit()
+        self.connection.execute("PRAGMA foreign_keys = ON")
+        self.assertTrue(gate.file_platform_reason(self.connection, file_id))
+
+    def test_path_platform_reason_uses_evidence_only(self) -> None:
+        self.assertEqual(gate.path_platform_reason(None, "", "leaf.bin"), "")
+        self.assertEqual(gate.path_platform_reason(FOREIGN_PATH), 
+                         "recorded platform does not match this host")
+        native = "C:\\native\\leaf.bin" if os.name == "nt" else "/native/leaf.bin"
+        self.assertEqual(gate.path_platform_reason(native, "//server/share"), "")
+
+    def test_decision_and_journal_reasons_cover_every_link(self) -> None:
+        seeded = self.seed_action()
+        decision_id = int(seeded["decision_id"])
+        move = seeded["move"]
+        self.assertEqual(
+            gate.decision_platform_reason(self.connection, decision_id), ""
+        )
+        self.assertEqual(
+            gate.journal_platform_reason(self.connection, move), ""
+        )
+
+        # Foreign journal temp_path on its own.
+        self.connection.execute(
+            "UPDATE quarantine_journal SET temp_path = ? WHERE journal_id = ?",
+            (FOREIGN_PATH, int(move["journal_id"])),
+        )
+        self.connection.commit()
+        move = self.connection.execute(
+            "SELECT * FROM quarantine_journal WHERE journal_id = ?",
+            (int(seeded["move"]["journal_id"]),),
+        ).fetchone()
+        self.assertTrue(gate.journal_platform_reason(self.connection, move))
+
+        # Foreign action drive_root on its own.
+        self.connection.execute(
+            "UPDATE quarantine_journal SET temp_path = NULL WHERE journal_id = ?",
+            (int(move["journal_id"]),),
+        )
+        self.connection.execute(
+            "UPDATE quarantine_actions SET drive_root = ? WHERE action_id = ?",
+            (FOREIGN_PATH, int(seeded["action_id"])),
+        )
+        self.connection.commit()
+        move = self.connection.execute(
+            "SELECT * FROM quarantine_journal WHERE journal_id = ?",
+            (int(move["journal_id"]),),
+        ).fetchone()
+        self.assertTrue(gate.journal_platform_reason(self.connection, move))
+
+        # Foreign decision file on its own.
+        self.connection.execute(
+            "UPDATE quarantine_actions SET drive_root = ? WHERE action_id = ?",
+            (str(self.drive), int(seeded["action_id"])),
+        )
+        self.connection.commit()
+        self.make_file_foreign(int(seeded["file_id"]))
+        self.assertTrue(
+            gate.decision_platform_reason(self.connection, decision_id)
+        )
+
+    def test_is_host_file_requires_an_existing_native_row(self) -> None:
+        file_id = self.add_file()
+        self.assertTrue(gate.is_host_file(self.connection, file_id))
+        self.assertFalse(gate.is_host_file(self.connection, None))
+        self.assertFalse(gate.is_host_file(self.connection, 999_999))
+        self.make_file_foreign(file_id)
+        self.assertFalse(gate.is_host_file(self.connection, file_id))
+
+    def test_action_history_accepts_normal_history(self) -> None:
+        seeded = self.seed_action()
+        action = self.connection.execute(
+            "SELECT * FROM quarantine_actions WHERE action_id = ?",
+            (int(seeded["action_id"]),),
+        ).fetchone()
+        self.assertEqual(gate.action_history_reason(self.connection, action), "")
+        self.assertEqual(
+            int(gate.original_move(self.connection, int(seeded["action_id"]))[
+                "journal_id"
+            ]),
+            int(seeded["move"]["journal_id"]),
+        )
+
+        # An action from before the journal existed has no entries and passes.
+        bare = self.add_action(
+            None,
+            batch_id="batch-pre-journal",
+            original_path=self.drive / "Archive" / "pre.bin",
+            quarantine_path=self.qroot / "batch-pre-journal" / "Archive" / "pre.bin",
+        )
+        action = self.connection.execute(
+            "SELECT * FROM quarantine_actions WHERE action_id = ?", (bare,)
+        ).fetchone()
+        self.assertEqual(gate.action_history_reason(self.connection, action), "")
+        self.assertIsNone(gate.original_move(self.connection, bare))
+
+    def test_action_history_detects_each_disagreement(self) -> None:
+        cases: dict[str, tuple[int, sqlite3.Row, sqlite3.Row]] = {}
+        counter = {"n": 0}
+
+        def fresh() -> tuple[int, sqlite3.Row, sqlite3.Row]:
+            counter["n"] += 1
+            seeded = self.seed_action(
+                batch_id="batch-history", rel=f"Archive/h{counter['n']}.bin"
+            )
+            action = self.connection.execute(
+                "SELECT * FROM quarantine_actions WHERE action_id = ?",
+                (int(seeded["action_id"]),),
+            ).fetchone()
+            move = self.connection.execute(
+                "SELECT * FROM quarantine_journal WHERE journal_id = ?",
+                (int(seeded["move"]["journal_id"]),),
+            ).fetchone()
+            return int(seeded["action_id"]), action, move
+
+        action_id, action, move = fresh()
+        self.connection.execute(
+            "UPDATE quarantine_journal SET batch_id = 'other' WHERE journal_id = ?",
+            (int(move["journal_id"]),),
+        )
+        self.connection.commit()
+        cases["batch"] = (action_id, action)
+
+        action_id, action, move = fresh()
+        self.connection.execute(
+            "UPDATE quarantine_journal SET original_path = ? WHERE journal_id = ?",
+            (str(self.drive / "Archive" / "other.bin"), int(move["journal_id"])),
+        )
+        self.connection.commit()
+        cases["path"] = (action_id, action)
+
+        action_id, action, move = fresh()
+        self.insert_journal(
+            action_id=action_id,
+            batch_id="batch-history",
+            decision_id=move["decision_id"],
+            file_id=move["file_id"],
+            operation="move",
+            phase="moved",
+            original_path=move["original_path"],
+            quarantine_path=move["quarantine_path"],
+            size_bytes=move["size_bytes"],
+            expected_sha256=move["expected_sha256"],
+            completed_at=NOW_ISO,
+        )
+        cases["two moves"] = (action_id, action)
+
+        action_id, action, move = fresh()
+        self.connection.execute(
+            "UPDATE quarantine_journal SET phase = 'prepared' WHERE journal_id = ?",
+            (int(move["journal_id"]),),
+        )
+        self.connection.commit()
+        cases["not moved"] = (action_id, action)
+
+        action_id, action, move = fresh()
+        self.connection.execute(
+            "UPDATE quarantine_journal SET size_bytes = size_bytes + 1 "
+            "WHERE journal_id = ?",
+            (int(move["journal_id"]),),
+        )
+        self.connection.commit()
+        cases["size"] = (action_id, action)
+
+        action_id, action, move = fresh()
+        self.connection.execute(
+            "UPDATE quarantine_journal SET expected_sha256 = ? WHERE journal_id = ?",
+            ("0" * 64, int(move["journal_id"])),
+        )
+        self.connection.commit()
+        cases["sha"] = (action_id, action)
+
+        for name, (action_id, action) in cases.items():
+            with self.subTest(case=name):
+                action = self.connection.execute(
+                    "SELECT * FROM quarantine_actions WHERE action_id = ?",
+                    (action_id,),
+                ).fetchone()
+                self.assertEqual(
+                    gate.action_history_reason(self.connection, action),
+                    "quarantine history does not match this action; "
+                    "operator review required",
+                )
+
+    def test_action_history_refuses_a_taken_over_batch_slot(self) -> None:
+        path = self.write("Archive/taken.bin", b"taken")
+        file_id = self.add_file(path, size_bytes=5)
+        decision_id = self.add_decision(file_id)
+        qpath = self.qroot / "batch-taken" / "Archive" / "taken.bin"
+        qpath.parent.mkdir(parents=True, exist_ok=True)
+        qpath.write_bytes(b"taken")
+        # The action has no move entry; an unrelated completed move in the batch
+        # already owns the same quarantine path.
+        action_id = self.add_action(
+            file_id,
+            batch_id="batch-taken",
+            original_path=path,
+            quarantine_path=qpath,
+            size_bytes=5,
+            sha256=hashlib.sha256(b"taken").hexdigest(),
+            batch_rel_path="Archive/taken.bin",
+        )
+        self.insert_journal(
+            action_id=None,
+            batch_id="batch-taken",
+            decision_id=decision_id,
+            file_id=file_id,
+            operation="move",
+            phase="moved",
+            original_path=str(path),
+            quarantine_path=str(qpath),
+            size_bytes=5,
+            completed_at=NOW_ISO,
+        )
+        action = self.connection.execute(
+            "SELECT * FROM quarantine_actions WHERE action_id = ?", (action_id,)
+        ).fetchone()
+        self.assertTrue(gate.action_history_reason(self.connection, action))
+
+    def test_linkage_conflict_reason_detects_ids_and_path_pairs(self) -> None:
+        seeded = self.seed_action()
+        rollback = self.insert_journal(
+            action_id=int(seeded["action_id"]),
+            batch_id="batch-gate",
+            decision_id=int(seeded["decision_id"]),
+            file_id=int(seeded["file_id"]),
+            operation="rollback",
+            phase="rollback_prepared",
+            original_path=str(seeded["path"]),
+            quarantine_path=str(seeded["quarantine_path"]),
+            size_bytes=4,
+            expected_sha256=seeded["sha256"],
+        )
+        self.assertEqual(
+            gate.linkage_conflict_reason(self.connection, rollback), ""
+        )
+
+        # A second decision file disagrees with the journal's file.
+        other_file = self.add_file(self.drive / "Archive" / "other.bin")
+        other_decision = self.add_decision(other_file)
+        self.connection.execute(
+            "UPDATE quarantine_journal SET decision_id = ? WHERE journal_id = ?",
+            (other_decision, int(rollback["journal_id"])),
+        )
+        self.connection.commit()
+        rollback = self.connection.execute(
+            "SELECT * FROM quarantine_journal WHERE journal_id = ?",
+            (int(rollback["journal_id"]),),
+        ).fetchone()
+        self.assertTrue(gate.linkage_conflict_reason(self.connection, rollback))
+
+        # A rollback entry whose path pair disagrees with its action.
+        self.connection.execute(
+            "UPDATE quarantine_journal SET decision_id = ?, original_path = ? "
+            "WHERE journal_id = ?",
+            (
+                int(seeded["decision_id"]),
+                str(self.drive / "Archive" / "elsewhere.bin"),
+                int(rollback["journal_id"]),
+            ),
+        )
+        self.connection.commit()
+        rollback = self.connection.execute(
+            "SELECT * FROM quarantine_journal WHERE journal_id = ?",
+            (int(rollback["journal_id"]),),
+        ).fetchone()
+        self.assertTrue(gate.linkage_conflict_reason(self.connection, rollback))
+
+    def test_journal_footprint_and_blocking_index_share_every_kind(self) -> None:
+        seeded = self.seed_action()
+        move = self.connection.execute(
+            "SELECT * FROM quarantine_journal WHERE journal_id = ?",
+            (int(seeded["move"]["journal_id"]),),
+        ).fetchone()
+        footprint = gate.journal_footprint(self.connection, move)
+        self.assertIn(("decision", int(seeded["decision_id"])), footprint)
+        self.assertIn(("file", int(seeded["file_id"])), footprint)
+        self.assertIn(("action", int(seeded["action_id"])), footprint)
+        self.assertTrue(
+            any(kind == "path" for kind, _value in footprint)
+        )
+
+        index = gate.blocking_journal_index(self.connection, include_active=False)
+        self.assertEqual(index, (frozenset(), frozenset(), frozenset(), frozenset()))
+        self.assertFalse(gate.footprint_blocked(index, footprint))
+        self.connection.execute(
+            "UPDATE quarantine_journal SET phase = 'needs_operator' "
+            "WHERE journal_id = ?",
+            (int(move["journal_id"]),),
+        )
+        self.connection.commit()
+        index = gate.blocking_journal_index(self.connection, include_active=False)
+        self.assertTrue(gate.footprint_blocked(index, footprint))
+
+    def test_preflight_holds_platform_linkage_and_overlap(self) -> None:
+        native = self.insert_journal(journal_id=1)
+        twin = self.insert_journal(
+            journal_id=2,
+            original_path=native["original_path"],
+            quarantine_path=native["quarantine_path"],
+        )
+        foreign = self.insert_journal(
+            journal_id=10, original_path=FOREIGN_PATH, quarantine_path=FOREIGN_PATH
+        )
+        held = gate.preflight_active_entries(
+            self.connection,
+            [native, twin, foreign],
+        )
+        self.assertEqual(held[int(native["journal_id"])][0], "overlapping_entry")
+        self.assertEqual(held[int(twin["journal_id"])][0], "overlapping_entry")
+        self.assertEqual(held[int(foreign["journal_id"])][0], "platform_mismatch")
+
+
+class PurgeGateTest(GateTestCase):
+    def test_a_foreign_action_is_blocked_in_dry_and_approved_modes(self) -> None:
+        seeded = self.seed_action(drive_root=FOREIGN_PATH)
+        self.age_action(int(seeded["action_id"]))
+        before = self.db_dump()
+        files_before = self.file_snapshot()
+
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run):
+                result = executor.purge_quarantine(
+                    self.connection,
+                    batch_id="batch-gate",
+                    older_than_days=30,
+                    confirm=True,
+                    dry_run=dry_run,
+                    now=NOW,
+                )
+                self.assertEqual(result.purged, 0)
+                self.assertEqual(result.items[0].status, "blocked")
+                self.assertEqual(
+                    result.items[0].reason,
+                    "recorded platform does not match this host",
+                )
+                self.assertTrue(Path(seeded["quarantine_path"]).exists())
+
+        self.assertEqual(self.db_dump(), before)
+        self.assertEqual(self.file_snapshot(), files_before)
+
+    def test_a_disagreeing_history_blocks_before_any_file_access(self) -> None:
+        seeded = self.seed_action()
+        self.age_action(int(seeded["action_id"]))
+        self.connection.execute(
+            "UPDATE quarantine_journal SET quarantine_path = ? "
+            "WHERE journal_id = ?",
+            (
+                str(self.drive / "Archive" / "somewhere-else.bin"),
+                int(seeded["move"]["journal_id"]),
+            ),
+        )
+        self.connection.commit()
+        before = self.db_dump()
+        files_before = self.file_snapshot()
+
+        result = executor.purge_quarantine(
+            self.connection,
+            batch_id="batch-gate",
+            older_than_days=30,
+            confirm=True,
+            dry_run=False,
+            now=NOW,
+        )
+        self.assertEqual(result.purged, 0)
+        self.assertEqual(result.items[0].status, "blocked")
+        self.assertEqual(
+            result.items[0].reason,
+            "quarantine history does not match this action; "
+            "operator review required",
+        )
+        self.assertTrue(Path(seeded["quarantine_path"]).exists())
+        self.assertEqual(self.db_dump(), before)
+        self.assertEqual(self.file_snapshot(), files_before)
+
+    def test_a_refused_active_entry_blocks_purge_through_its_decision(self) -> None:
+        seeded = self.seed_action()
+        self.age_action(int(seeded["action_id"]))
+        refused = self.insert_journal(
+            journal_id=900,
+            decision_id=int(seeded["decision_id"]),
+            file_id=None,
+            operation="move",
+            phase="prepared",
+            original_path=FOREIGN_PATH,
+            quarantine_path=FOREIGN_PATH,
+            size_bytes=4,
+        )
+        before = self.db_dump()
+        files_before = self.file_snapshot()
+
+        result = executor.purge_quarantine(
+            self.connection,
+            batch_id="batch-gate",
+            older_than_days=30,
+            confirm=True,
+            dry_run=False,
+            now=NOW,
+        )
+
+        self.assertEqual(result.purged, 0)
+        self.assertEqual(result.items[0].status, "blocked")
+        self.assertIn("journal conflict", result.items[0].reason)
+        self.assertTrue(Path(seeded["quarantine_path"]).exists())
+        held = self.connection.execute(
+            "SELECT phase FROM quarantine_journal WHERE journal_id = ?",
+            (int(refused["journal_id"]),),
+        ).fetchone()
+        self.assertEqual(held["phase"], "prepared")
+        self.assertEqual(self.db_dump(), before)
+        self.assertEqual(self.file_snapshot(), files_before)
+
+    def test_a_needs_operator_entry_blocks_purge_through_its_decision(self) -> None:
+        seeded = self.seed_action()
+        self.age_action(int(seeded["action_id"]))
+        self.insert_journal(
+            journal_id=901,
+            decision_id=int(seeded["decision_id"]),
+            file_id=None,
+            operation="move",
+            phase="needs_operator",
+            original_path=str(self.drive / "Archive" / "unrelated.bin"),
+            quarantine_path=str(self.drive / "Archive" / "unrelated.bin"),
+            size_bytes=4,
+        )
+        before = self.db_dump()
+        files_before = self.file_snapshot()
+
+        result = executor.purge_quarantine(
+            self.connection,
+            batch_id="batch-gate",
+            older_than_days=30,
+            confirm=True,
+            dry_run=False,
+            now=NOW,
+        )
+
+        self.assertEqual(result.purged, 0)
+        self.assertEqual(result.items[0].status, "blocked")
+        self.assertIn("journal conflict", result.items[0].reason)
+        self.assertTrue(Path(seeded["quarantine_path"]).exists())
+        self.assertEqual(self.db_dump(), before)
+        self.assertEqual(self.file_snapshot(), files_before)
+
+    def test_an_unrelated_active_entry_does_not_block_a_healthy_purge(self) -> None:
+        seeded = self.seed_action()
+        self.age_action(int(seeded["action_id"]))
+        self.insert_journal(
+            journal_id=902,
+            operation="move",
+            phase="prepared",
+            original_path=FOREIGN_PATH,
+            quarantine_path=FOREIGN_PATH,
+            size_bytes=4,
+        )
+        result = executor.purge_quarantine(
+            self.connection,
+            batch_id="batch-gate",
+            older_than_days=30,
+            confirm=True,
+            dry_run=False,
+            now=NOW,
+        )
+        self.assertEqual(result.purged, 1)
+        self.assertFalse(Path(seeded["quarantine_path"]).exists())
+
+    def test_matching_host_purge_is_unchanged(self) -> None:
+        seeded = self.seed_action()
+        self.age_action(int(seeded["action_id"]))
+        result = executor.purge_quarantine(
+            self.connection,
+            batch_id="batch-gate",
+            older_than_days=30,
+            confirm=True,
+            dry_run=False,
+            now=NOW,
+        )
+        self.assertEqual(result.purged, 1)
+        self.assertFalse(Path(seeded["quarantine_path"]).exists())
+        action = self.connection.execute(
+            "SELECT * FROM quarantine_actions WHERE action_id = ?",
+            (int(seeded["action_id"]),),
+        ).fetchone()
+        self.assertEqual(action["status"], "purged")
+        file_row = self.connection.execute(
+            "SELECT * FROM files WHERE file_id = ?", (int(seeded["file_id"]),)
+        ).fetchone()
+        self.assertEqual(file_row["status"], "missing")
+
+
+class ReconcilePreflightTest(GateTestCase):
+    def test_two_overlapping_entries_are_both_held_in_either_order(self) -> None:
+        real = self.crash_move(
+            batch_id="batch-overlap", rel="Archive/overlap.bin", payload=b"overlap"
+        )
+        destination = Path(real["quarantine_path"])
+        self.assertTrue(destination.exists())
+
+        for other_id in (-1, 9000):
+            with self.subTest(other_id=other_id):
+                other = self.insert_journal(
+                    journal_id=other_id,
+                    batch_id=real["batch_id"],
+                    decision_id=real["decision_id"],
+                    file_id=real["file_id"],
+                    operation="move",
+                    phase="prepared",
+                    original_path=real["original_path"],
+                    quarantine_path=real["quarantine_path"],
+                    size_bytes=real["size_bytes"],
+                    expected_sha256=real["expected_sha256"],
+                )
+                before = self.db_dump()
+                files_before = self.file_snapshot()
+
+                result = executor.reconcile_quarantine_journal(
+                    self.connection, now=NOW
+                )
+
+                self.assertEqual(len(result.items), 2)
+                for item in result.items:
+                    self.assertEqual(item.phase, "prepared")
+                    self.assertEqual(item.conflict_state, "overlapping_entry")
+                self.assertEqual(self.db_dump(), before)
+                self.assertEqual(self.file_snapshot(), files_before)
+                self.assertTrue(destination.exists())
+                self.connection.execute(
+                    "DELETE FROM quarantine_journal WHERE journal_id = ?",
+                    (int(other["journal_id"]),),
+                )
+                self.connection.commit()
+
+    def test_a_chain_of_three_overlapping_entries_is_held(self) -> None:
+        self.insert_journal(
+            journal_id=10,
+            original_path=str(self.drive / "Archive" / "p1.bin"),
+            quarantine_path=str(self.drive / "Archive" / "p1.bin"),
+        )
+        self.insert_journal(
+            journal_id=20,
+            original_path=str(self.drive / "Archive" / "p1.bin"),
+            quarantine_path=str(self.drive / "Archive" / "p2.bin"),
+        )
+        self.insert_journal(
+            journal_id=30,
+            original_path=str(self.drive / "Archive" / "p2.bin"),
+            quarantine_path=str(self.drive / "Archive" / "p2.bin"),
+        )
+        before = self.db_dump()
+
+        result = executor.reconcile_quarantine_journal(self.connection, now=NOW)
+
+        self.assertEqual(len(result.items), 3)
+        self.assertEqual(
+            {item.conflict_state for item in result.items}, {"overlapping_entry"}
+        )
+        self.assertEqual(self.db_dump(), before)
+
+    def test_two_identical_unnormalizable_paths_overlap(self) -> None:
+        self.insert_journal(journal_id=10, original_path=123, quarantine_path=123)
+        self.insert_journal(journal_id=20, original_path=123, quarantine_path=123)
+        before = self.db_dump()
+        result = executor.reconcile_quarantine_journal(self.connection, now=NOW)
+        self.assertEqual(len(result.items), 2)
+        self.assertEqual(
+            {item.conflict_state for item in result.items}, {"overlapping_entry"}
+        )
+        self.assertEqual(self.db_dump(), before)
+
+    def test_an_unrelated_refused_entry_does_not_stop_the_real_one(self) -> None:
+        real = self.crash_move(
+            batch_id="batch-unrelated", rel="Archive/real.bin", payload=b"real"
+        )
+        self.insert_journal(
+            journal_id=900,
+            operation="move",
+            phase="prepared",
+            original_path=FOREIGN_PATH,
+            quarantine_path=FOREIGN_PATH,
+            size_bytes=0,
+        )
+        result = executor.reconcile_quarantine_journal(self.connection, now=NOW)
+        by_id = {item.journal_id: item for item in result.items}
+        self.assertEqual(by_id[int(real["journal_id"])].phase, "moved")
+        foreign = next(item for item in result.items if item.journal_id == 900)
+        self.assertEqual(foreign.phase, "prepared")
+        self.assertEqual(foreign.conflict_state, "platform_mismatch")
+        self.assertTrue(Path(real["quarantine_path"]).exists())
+
+    def test_no_journal_write_happens_before_the_preflight(self) -> None:
+        real = self.crash_move(
+            batch_id="batch-nowrite", rel="Archive/nowrite.bin", payload=b"nowrite"
+        )
+        self.insert_journal(
+            journal_id=-1,
+            batch_id=real["batch_id"],
+            decision_id=real["decision_id"],
+            file_id=real["file_id"],
+            operation="move",
+            phase="prepared",
+            original_path=real["original_path"],
+            quarantine_path=real["quarantine_path"],
+            size_bytes=real["size_bytes"],
+            expected_sha256=real["expected_sha256"],
+        )
+        with (
+            mock.patch.object(
+                reconcile, "_mark_journal_needs_operator"
+            ) as mark_operator,
+            mock.patch.object(
+                reconcile, "_mark_journal_terminal"
+            ) as mark_terminal,
+            mock.patch.object(schema, "durable_write") as durable_write,
+        ):
+            result = executor.reconcile_quarantine_journal(
+                self.connection, now=NOW
+            )
+        self.assertEqual(len(result.items), 2)
+        mark_operator.assert_not_called()
+        mark_terminal.assert_not_called()
+        durable_write.assert_not_called()
+
+    def test_a_direct_caller_cannot_skip_the_platform_gate(self) -> None:
+        row = self.insert_journal(
+            journal_id=10,
+            original_path=FOREIGN_PATH,
+            quarantine_path=FOREIGN_PATH,
+        )
+        item = reconcile._reconcile_journal_entry(
+            self.connection,
+            row,
+            now_iso=NOW_ISO,
+            extra_deny=None,
+            policy=None,
+        )
+        self.assertEqual(item.phase, "needs_operator")
+        self.assertEqual(item.conflict_state, "platform_mismatch")
+
+    def test_a_direct_caller_cannot_skip_the_linkage_gate(self) -> None:
+        seeded = self.seed_action()
+        rollback = self.insert_journal(
+            action_id=int(seeded["action_id"]),
+            batch_id="batch-gate",
+            decision_id=int(seeded["decision_id"]),
+            file_id=int(seeded["file_id"]),
+            operation="rollback",
+            phase="rollback_prepared",
+            original_path=str(self.drive / "Archive" / "elsewhere.bin"),
+            quarantine_path=str(seeded["quarantine_path"]),
+            size_bytes=4,
+            expected_sha256=seeded["sha256"],
+        )
+        item = reconcile._reconcile_journal_entry(
+            self.connection,
+            rollback,
+            now_iso=NOW_ISO,
+            extra_deny=None,
+            policy=None,
+        )
+        self.assertEqual(item.phase, "needs_operator")
+        self.assertEqual(item.conflict_state, "linkage_conflict")
+
+    def test_a_crashed_purge_with_a_disagreeing_move_stays_unwritten(self) -> None:
+        seeded = self.seed_action(batch_id="batch-crash-purge", rel="Archive/cp.bin")
+        self.age_action(int(seeded["action_id"]))
+        self.insert_journal(
+            action_id=int(seeded["action_id"]),
+            batch_id="batch-crash-purge",
+            decision_id=int(seeded["decision_id"]),
+            file_id=int(seeded["file_id"]),
+            operation="purge",
+            phase="purge_prepared",
+            original_path=str(seeded["path"]),
+            quarantine_path=str(seeded["quarantine_path"]),
+            size_bytes=4,
+            expected_sha256=seeded["sha256"],
+        )
+        # The original move entry now disagrees with the action it produced.
+        self.connection.execute(
+            "UPDATE quarantine_journal SET drive_root = ? WHERE journal_id = ?",
+            (FOREIGN_PATH, int(seeded["move"]["journal_id"])),
+        )
+        self.connection.commit()
+        before = self.db_dump()
+        files_before = self.file_snapshot()
+
+        result = executor.reconcile_quarantine_journal(self.connection, now=NOW)
+
+        purge_item = next(item for item in result.items if item.operation == "purge")
+        self.assertEqual(purge_item.phase, "purge_prepared")
+        self.assertIn(
+            purge_item.conflict_state, {"linkage_conflict", "platform_mismatch"}
+        )
+        self.assertTrue(Path(seeded["quarantine_path"]).exists())
+        self.assertEqual(self.db_dump(), before)
+        self.assertEqual(self.file_snapshot(), files_before)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -15,8 +15,6 @@ import triage_schema as schema
 
 from triage_executor_fs import _prune_empty_parents
 from triage_executor_journal import (
-    _has_journal_conflict,
-    _journal_conflict_index,
     _mark_journal_needs_operator,
     _purge_file_inventory_scope,
     _reconcile_journal_entry,
@@ -35,6 +33,13 @@ from triage_executor_paths import (
     _validate_mounted_volume_identity,
     _validated_action_provenance,
     validate_batch_id,
+)
+from triage_executor_platform import (
+    action_footprint,
+    action_history_reason,
+    action_platform_reason,
+    blocking_journal_index,
+    footprint_blocked,
 )
 
 def purge_quarantine(
@@ -114,7 +119,9 @@ def _purge_quarantine_locked(
             extra_deny=extra_deny,
             policy=policy,
         )
-    conflict_index = _journal_conflict_index(connection)
+    conflict_index = blocking_journal_index(
+        connection, include_active=not dry_run
+    )
 
     sql = (
         "SELECT * FROM quarantine_actions "
@@ -136,6 +143,19 @@ def _purge_quarantine_locked(
         file_id = int(row["file_id"]) if row["file_id"] is not None else None
         raw_source = row["quarantine_path"]
         raw_original = row["original_path"]
+        platform_reason = action_platform_reason(connection, row)
+        if platform_reason:
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=str(raw_original or ""),
+                    quarantine_path=str(raw_source or ""),
+                    size_bytes=size,
+                    status="blocked",
+                    reason=guardrails.redact_text(platform_reason),
+                )
+            )
+            continue
         try:
             validated = _validated_action_provenance(connection, row)
         except (TypeError, ValueError) as error:
@@ -149,6 +169,19 @@ def _purge_quarantine_locked(
                     reason=guardrails.redact_text(
                         f"quarantine path failed containment check: {error}"
                     ),
+                )
+            )
+            continue
+        history_reason = action_history_reason(connection, row)
+        if history_reason:
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=str(raw_original or ""),
+                    quarantine_path=str(raw_source or ""),
+                    size_bytes=size,
+                    status="blocked",
+                    reason=guardrails.redact_text(history_reason),
                 )
             )
             continue
@@ -173,11 +206,8 @@ def _purge_quarantine_locked(
                 )
             )
             continue
-        if _has_journal_conflict(
-            conflict_index,
-            action_id=action_id,
-            file_id=file_id,
-            paths=(original, source),
+        if footprint_blocked(
+            conflict_index, action_footprint(connection, row)
         ):
             items.append(
                 QuarantineItem(
