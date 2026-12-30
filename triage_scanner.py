@@ -1846,7 +1846,9 @@ class InventoryScanner:
             self._emit_progress(state, progress_callback, started, resumed)
             return False
         counters = _snapshot_counters(state.stats)
+        pending = state.pending_directories
         self.connection.execute("SAVEPOINT scan_chunk")
+        unstable = False
         try:
             for entry in chunk:
                 if self._at_or_below(entry.path, points):
@@ -1866,32 +1868,43 @@ class InventoryScanner:
             # commit.  A mount that appeared while the entries were stat'ed or
             # hashed would otherwise slip into this inventory (rule 7).
             commit_points = self._live_points(state, root_index, directory)
+            unstable = self._points_unstable(state, root_index, commit_points)
+            if not unstable:
+                # Releasing the outermost savepoint is the commit, so the checkpoint
+                # row is written inside the same savepoint as the chunk's rows: a
+                # failed or interrupted checkpoint write can never leave committed
+                # inventory behind a stale counter (R1c review remediation 2).
+                state.active_cursor = chunk[-1].name
+                self._persist_state(state)
         except BaseException:
-            self._roll_back_chunk(state, counters)
+            self._roll_back_chunk(state, counters, pending)
             raise
-        if self._points_unstable(state, root_index, commit_points):
-            self._roll_back_chunk(state, counters)
+        if unstable:
+            self._roll_back_chunk(state, counters, pending)
             self._abandon_unstable_root(state, root_index, directory)
             self._emit_progress(state, progress_callback, started, resumed)
             return False
         self.connection.execute("RELEASE SAVEPOINT scan_chunk")
-        state.active_cursor = chunk[-1].name
-        self._persist_state(state)
         self.connection.commit()
         self._emit_progress(state, progress_callback, started, resumed)
         return True
 
-    def _roll_back_chunk(self, state: _RunState, counters: dict[str, int]) -> None:
+    def _roll_back_chunk(
+        self, state: _RunState, counters: dict[str, int], pending: int
+    ) -> None:
         """Discard every row and counter a chunk changed (rule 7).
 
         The chunk is written inside ``SAVEPOINT scan_chunk``, so rows, queued
-        directories and seen paths all disappear together.  The counters are
-        Python state and are restored from the snapshot taken beside it.
+        directories and seen paths all disappear together.  The Python state the
+        chunk advanced is restored beside it: every ``ScanStats`` counter and
+        ``pending_directories``, which ``_enqueue_directory`` increments for each
+        queued subdirectory.
         """
 
         self.connection.execute("ROLLBACK TO SAVEPOINT scan_chunk")
         self.connection.execute("RELEASE SAVEPOINT scan_chunk")
         _restore_counters(state.stats, counters)
+        state.pending_directories = pending
 
     def _process_entry(
         self,

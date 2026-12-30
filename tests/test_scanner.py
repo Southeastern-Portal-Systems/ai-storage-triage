@@ -87,6 +87,65 @@ def resolver_for(volumes: dict[str, str]) -> Callable[[str], scanner.VolumeIdent
     return resolve
 
 
+class _FixtureMountProfile:
+    """Synthetic POSIX profile for the mock-drive fixtures (R1c review remediation 2).
+
+    The shared fixtures inject a resolver whose serials are fake, so on a POSIX
+    host they must not run against the shipped ``LinuxProfile``: its real mount
+    table disagrees with every fake serial and skips every root.  This profile
+    pins one mount per mock drive to that same fake identity, so the whole scanner
+    suite still exercises the POSIX keys, mount gate and checkpoint path on Linux.
+    """
+
+    kind = "posix"
+
+    def __init__(self, volumes: dict[str, str]) -> None:
+        self.mounts = [
+            (os.path.abspath(root), serial, index + 1)
+            for index, (root, serial) in enumerate(volumes.items())
+        ]
+
+    def _scope(self, path: str | os.PathLike[str]) -> triage_platform.RootScope:
+        absolute = os.path.abspath(os.fspath(path))
+        for root, serial, mount_id in self.mounts:
+            if absolute == root or absolute.startswith(root + os.sep):
+                return triage_platform.RootScope(
+                    root=absolute,
+                    mount_point=root,
+                    mount_id=mount_id,
+                    device=int(os.stat(root).st_dev),
+                    nested_mounts=(),
+                    serial=serial,
+                    kind="posix",
+                    fs_root="/",
+                )
+        raise triage_platform.MountIdentityUnknown(
+            f"no fixture mount covers {absolute!r}"
+        )
+
+    def begin_root(self, root: str) -> triage_platform.RootScope:
+        return self._scope(root)
+
+    def volume_identity(
+        self, path: str | os.PathLike[str]
+    ) -> triage_platform.VolumeIdentity:
+        scope = self._scope(path)
+        return triage_platform.VolumeIdentity(
+            scope.mount_point, scope.serial, f"Mock {scope.serial}", "fs-uuid"
+        )
+
+    def check_entry(
+        self,
+        scope: triage_platform.RootScope,
+        path: str,
+        stat_result: object | None = None,
+    ) -> triage_platform.MountCheck:
+        device = getattr(stat_result, "st_dev", None)
+        if device is not None and int(device) != int(scope.device or 0):
+            return triage_platform.MountCheck(False, "device mismatch", scope.mount_point)
+        return triage_platform.MountCheck(True, "")
+
+
 class DatabaseTestCase(unittest.TestCase):
     def setUp(self) -> None:
         FIXTURE_PARENT.mkdir(parents=True, exist_ok=True)
@@ -98,15 +157,33 @@ class DatabaseTestCase(unittest.TestCase):
         self.connection = schema.connect_database(self.db_path)
         self.addCleanup(self.connection.close)
 
+    def fixture_profile(self, volumes: dict[str, str]) -> object | None:
+        """The profile the mock-drive fixtures need: synthetic POSIX on a POSIX host.
+
+        The fixture volume serials are fake, so a POSIX host must not bind them
+        against the shipped ``LinuxProfile`` (its real mount table would skip every
+        root).  Windows keeps ``None`` and its default profile.
+        """
+
+        if triage_platform.get_profile().kind != triage_platform.PLATFORM_POSIX:
+            return None
+        return _FixtureMountProfile(volumes)
+
+    def fixture_inventory(
+        self, volumes: dict[str, str], **kwargs
+    ) -> scanner.InventoryScanner:
+        return scanner.InventoryScanner(
+            self.connection,
+            volume_resolver=resolver_for(volumes),
+            profile=kwargs.pop("profile", None) or self.fixture_profile(volumes),
+            **kwargs,
+        )
+
     def fixture_scanner(self, fixtures, **kwargs) -> scanner.InventoryScanner:
         volumes = {
             str(drive): f"FAKE-{letter}" for letter, drive in fixtures.drives.items()
         }
-        return scanner.InventoryScanner(
-            self.connection,
-            volume_resolver=resolver_for(volumes),
-            **kwargs,
-        )
+        return self.fixture_inventory(volumes, **kwargs)
 
     def scan_all(self, fixtures, **kwargs) -> scanner.ScanStats:
         inventory = self.fixture_scanner(fixtures, **kwargs)
@@ -723,10 +800,10 @@ class ScannerPlatformKeyTest(DatabaseTestCase):
                 "SELECT platform, roots_json FROM scan_runs WHERE run_id = ?",
                 (stats.run_id,),
             ).fetchone()
-            self.assertEqual(run["platform"], "windows")
+            self.assertEqual(run["platform"], triage_platform.platform_kind())
             self.assertEqual(
                 {entry.get("platform") for entry in json.loads(run["roots_json"])},
-                {"windows"},
+                {triage_platform.platform_kind()},
             )
             missing_keys = self.connection.execute(
                 "SELECT COUNT(*) FROM files WHERE path_key IS NULL OR path_key = '' "
@@ -871,10 +948,7 @@ class TraversalKeyParityTest(DatabaseTestCase):
     """
 
     def inventory(self, root: Path) -> scanner.InventoryScanner:
-        return scanner.InventoryScanner(
-            self.connection,
-            volume_resolver=resolver_for({str(root): "FAKE-TRAVERSAL"}),
-        )
+        return self.fixture_inventory({str(root): "FAKE-TRAVERSAL"})
 
     def test_non_ascii_uppercase_names_stay_active_across_scans(self) -> None:
         root = Path(self._temp.name) / "unicode-drive"
@@ -1934,6 +2008,102 @@ class ScannerBindingRemediationTest(DatabaseTestCase):
         self.assertEqual(seen, [["/a"]])
 
 
+class _CheckpointFailureScanner(scanner.InventoryScanner):
+    """A scan whose checkpoint write fails after a chunk's rows are written."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.fail_once = True
+
+    def _persist_state(
+        self, state: scanner._RunState, *, finished_at: str | None = None
+    ) -> None:
+        # ``active_cursor`` is only set immediately before a chunk's checkpoint
+        # write, so this fails exactly once, after the chunk rows are written.
+        if self.fail_once and state.active_cursor is not None:
+            self.fail_once = False
+            raise sqlite3.OperationalError("simulated checkpoint write failure")
+        super()._persist_state(state, finished_at=finished_at)
+
+
+class ScannerChunkAtomicityTest(DatabaseTestCase):
+    """R1c remediation 2: a chunk and its checkpoint commit or roll back together."""
+
+    def make_root(self, name: str) -> Path:
+        root = Path(self._temp.name) / name
+        root.mkdir()
+        return root
+
+    def test_checkpoint_failure_after_a_chunk_rolls_it_back_for_a_clean_resume(
+        self,
+    ) -> None:
+        root = self.make_root("checkpoint-failure")
+        (root / "kept.txt").write_text("kept\n", encoding="utf-8")
+        (root / "other.txt").write_text("other\n", encoding="utf-8")
+
+        failing = _CheckpointFailureScanner(
+            self.connection, profile=FakePosixProfile(root)
+        )
+        with self.assertRaises(sqlite3.OperationalError):
+            failing.scan([root])
+
+        # Releasing the chunk savepoint is the commit, so the checkpoint write
+        # must happen inside it: a failed write leaves no committed inventory row
+        # or seen path behind a stale counter.
+        self.assertEqual(self.rows("SELECT * FROM files"), [])
+        self.assertEqual(self.rows("SELECT * FROM scan_seen_paths"), [])
+
+        stats = scanner.InventoryScanner(
+            self.connection, profile=FakePosixProfile(root)
+        ).scan([root])
+
+        self.assertEqual(stats.status, "completed")
+        self.assertEqual(stats.files_scanned, 2)
+        self.assertEqual(stats.inserted, 2)
+        self.assertEqual(
+            [row["filename"] for row in self.rows("SELECT filename FROM files")],
+            ["kept.txt", "other.txt"],
+        )
+        checkpoint = self.rows(
+            "SELECT files_scanned, inserted FROM scan_checkpoints WHERE run_id = ?",
+            (stats.run_id,),
+        )[0]
+        self.assertEqual((checkpoint["files_scanned"], checkpoint["inserted"]), (2, 2))
+        run = self.rows(
+            "SELECT files_scanned FROM scan_runs WHERE run_id = ?", (stats.run_id,)
+        )[0]
+        self.assertEqual(run["files_scanned"], 2)
+
+    def test_abandoned_chunk_restores_queued_directories(self) -> None:
+        root = self.make_root("queued-rollback")
+        (root / "kept.txt").write_text("kept\n", encoding="utf-8")
+        nested = root / "nested"
+        nested.mkdir()
+        (nested / "deep.txt").write_text("deep\n", encoding="utf-8")
+        appeared = f"{root}/appeared"
+
+        inventory = _ScriptedMountScanner(
+            self.connection,
+            profile=FakePosixProfile(root),
+            mount_reads=[frozenset(), frozenset(), frozenset({appeared})],
+        )
+        events: list[scanner.ScanProgress] = []
+        stats = inventory.scan([root], progress_callback=events.append)
+
+        # The chunk queued ``nested`` before the mount appeared at commit time; the
+        # rollback must take the queue row and the pending counter back together.
+        self.assertEqual(inventory.mount_read_calls, 3)
+        self.assertEqual(stats.inserted, 0)
+        self.assertEqual(stats.skipped_mount, 1)
+        self.assertEqual(self.rows("SELECT * FROM scan_queue"), [])
+        abandoned = [
+            event
+            for event in events
+            if event.phase == "scanning" and event.directories_processed == 1
+        ]
+        self.assertEqual([event.pending_directories for event in abandoned], [0])
+
+
 class ScannerInventoryTests(DatabaseTestCase):
     def test_scans_files_across_all_mock_drives(self) -> None:
         with synthetic_drives() as fixtures:
@@ -2104,10 +2274,8 @@ class ScannerInventoryTests(DatabaseTestCase):
             )
             backup.write_bytes(b"synthetic pre-v5 backup")
             settings = scanner.ScanSettings(database_path=str(db_base))
-            inventory = scanner.InventoryScanner(
-                self.connection,
-                settings=settings,
-                volume_resolver=resolver_for({str(fixtures.c_mock): "FAKE-C"}),
+            inventory = self.fixture_inventory(
+                {str(fixtures.c_mock): "FAKE-C"}, settings=settings
             )
 
             stats = inventory.scan([fixtures.c_mock])
@@ -2129,6 +2297,7 @@ class ScannerInventoryTests(DatabaseTestCase):
                 inventory = scanner.InventoryScanner(
                     connection,
                     volume_resolver=resolver_for({str(fixtures.c_mock): "FAKE-C"}),
+                    profile=self.fixture_profile({str(fixtures.c_mock): "FAKE-C"}),
                 )
 
                 stats = inventory.scan([fixtures.c_mock])
@@ -2361,10 +2530,7 @@ class IncrementalRescanTests(DatabaseTestCase):
 
             renamed = fixtures.d_mock.with_name("D_mock_remounted")
             fixtures.d_mock.rename(renamed)
-            inventory = scanner.InventoryScanner(
-                self.connection,
-                volume_resolver=resolver_for({str(renamed): "FAKE-D"}),
-            )
+            inventory = self.fixture_inventory({str(renamed): "FAKE-D"})
             second = inventory.scan([renamed])
 
             self.assertEqual(second.inserted, 0)
@@ -2382,10 +2548,8 @@ class CheckpointedScanTests(DatabaseTestCase):
     def bulk_inventory(
         self, root: Path, *, batch_size: int = 11
     ) -> scanner.InventoryScanner:
-        return scanner.InventoryScanner(
-            self.connection,
-            volume_resolver=resolver_for({str(root): "FAKE-BULK"}),
-            checkpoint_batch_size=batch_size,
+        return self.fixture_inventory(
+            {str(root): "FAKE-BULK"}, checkpoint_batch_size=batch_size
         )
 
     def checkpoint_counts(self, run_id: int) -> tuple[int, int, int]:
@@ -2575,16 +2739,9 @@ class CheckpointedScanTests(DatabaseTestCase):
         files = build_bulk_tree(root, directories=4, files_per_directory=10)
         mounted = {"serial": "FAKE-DRIVE-A"}
 
-        def resolve(path: str) -> scanner.VolumeIdentity:
-            return scanner.VolumeIdentity(
-                root=str(root), serial=mounted["serial"], label="Mock swap drive"
-            )
-
         def inventory() -> scanner.InventoryScanner:
-            return scanner.InventoryScanner(
-                self.connection,
-                volume_resolver=resolve,
-                checkpoint_batch_size=5,
+            return self.fixture_inventory(
+                {str(root): mounted["serial"]}, checkpoint_batch_size=5
             )
 
         def interrupt(event: scanner.ScanProgress) -> None:
@@ -2604,7 +2761,12 @@ class CheckpointedScanTests(DatabaseTestCase):
         mounted["serial"] = "FAKE-DRIVE-B"
         with self.assertRaises(scanner.ScanResumeError) as caught:
             inventory().scan([root])
-        self.assertIn("mounted volume identity changed", str(caught.exception))
+        expected = (
+            "mounted volume identity changed"
+            if triage_platform.platform_kind() == triage_platform.PLATFORM_WINDOWS
+            else "mount identity changed"
+        )
+        self.assertIn(expected, str(caught.exception))
         with self.assertRaises(scanner.ScanResumeError):
             inventory().scan([root], resume_run_id=failed_id)
 
@@ -3015,10 +3177,8 @@ class GuardrailConsumerIntegrationTests(DatabaseTestCase):
             settings = scanner.settings_from_config(config)
             self.assertIsNotNone(settings.policy)
 
-            inventory = scanner.InventoryScanner(
-                self.connection,
-                settings=settings,
-                volume_resolver=resolver_for({str(fixtures.c_mock): "FAKE-C"}),
+            inventory = self.fixture_inventory(
+                {str(fixtures.c_mock): "FAKE-C"}, settings=settings
             )
             stats = inventory.scan([fixtures.c_mock])
             filenames = {
@@ -3031,10 +3191,8 @@ class GuardrailConsumerIntegrationTests(DatabaseTestCase):
             self.assertIn("README.md", filenames)
             self.assertGreaterEqual(stats.skipped_protected, 2)
 
-            blocked_root_stats = scanner.InventoryScanner(
-                self.connection,
-                settings=settings,
-                volume_resolver=resolver_for({str(fixtures.c_mock): "FAKE-C"}),
+            blocked_root_stats = self.fixture_inventory(
+                {str(fixtures.c_mock): "FAKE-C"}, settings=settings
             ).scan([custom])
             self.assertEqual(blocked_root_stats.skipped_roots, 1)
             self.assertEqual(blocked_root_stats.files_scanned, 0)
