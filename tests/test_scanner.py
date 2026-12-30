@@ -2053,16 +2053,26 @@ class ScannerChunkAtomicityTest(DatabaseTestCase):
         self.assertEqual(self.rows("SELECT * FROM files"), [])
         self.assertEqual(self.rows("SELECT * FROM scan_seen_paths"), [])
 
+        failed = self.rows("SELECT run_id, status FROM scan_runs")
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(failed[0]["status"], "failed")
+
+        events: list[scanner.ScanProgress] = []
         stats = scanner.InventoryScanner(
             self.connection, profile=FakePosixProfile(root)
-        ).scan([root])
+        ).scan([root], progress_callback=events.append)
 
+        # The rolled-back chunk must leave the failed run's checkpoint intact, so
+        # the next scan resumes that run instead of starting a fresh one.
+        self.assertEqual(stats.run_id, failed[0]["run_id"])
+        self.assertTrue(events)
+        self.assertTrue(events[0].resumed)
         self.assertEqual(stats.status, "completed")
         self.assertEqual(stats.files_scanned, 2)
         self.assertEqual(stats.inserted, 2)
         self.assertEqual(
-            [row["filename"] for row in self.rows("SELECT filename FROM files")],
-            ["kept.txt", "other.txt"],
+            {row["filename"] for row in self.rows("SELECT filename FROM files")},
+            {"kept.txt", "other.txt"},
         )
         checkpoint = self.rows(
             "SELECT files_scanned, inserted FROM scan_checkpoints WHERE run_id = ?",

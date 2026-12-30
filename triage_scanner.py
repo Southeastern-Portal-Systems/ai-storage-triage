@@ -277,7 +277,10 @@ def _binding_entry_fields(binding: scan_identity.RootBinding) -> dict[str, Any]:
     added here because a replaced filesystem can keep both of those *and* the
     serial (two ext4 roots both report ``fs_root`` ``/`` and may have no UUID), so
     without the device a resume could mix two filesystems mounted at one path.
-    ``st_dev`` is the mount's ``major:minor``, which survives a reboot.
+    ``st_dev`` is the mount's ``major:minor``.  The kernel allocates those numbers
+    at boot, so they can be renumbered across a reboot and a released number can be
+    reused by another device: the pair is a best-effort extra check that refuses a
+    mismatch, never a durable filesystem identity.
     """
 
     device = binding.scope.device
