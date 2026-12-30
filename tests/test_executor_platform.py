@@ -13,6 +13,7 @@ import tempfile
 import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 import triage_cli as cli
@@ -1931,6 +1932,34 @@ class ReconcileCommandTest(GateTestCase):
         self.assertEqual(
             set(models.UNWRITTEN_PHASES), set(reconcile._JOURNAL_ACTIVE_PHASES)
         )
+
+    def test_the_unwritten_diagnostic_passes_through_the_redactor(self) -> None:
+        for journal_id in (10, 20):
+            self.insert_journal(journal_id=journal_id)
+        real_redact = cli.lookup.redact_text
+        seen: list[str] = []
+
+        def spy(value: Any) -> Any:
+            if isinstance(value, str) and "journal entries unwritten" in value:
+                seen.append(value)
+                return "REDACTED-DIAGNOSTIC"
+            return real_redact(value)
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(cli.lookup, "redact_text", side_effect=spy),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = cli.main(["reconcile", "--db", str(self.db_path)])
+
+        self.assertEqual(code, 1)
+        self.assertEqual(stderr.getvalue().strip(), "REDACTED-DIAGNOSTIC")
+        self.assertEqual(len(seen), 1)
+        self.assertIn("journal_id 10 (overlapping_entry)", seen[0])
+        self.assertIn("journal_id 20 (overlapping_entry)", seen[0])
+        self.assertEqual(json.loads(stdout.getvalue())["counts"]["unwritten"], 2)
 
 
 if __name__ == "__main__":

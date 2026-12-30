@@ -750,9 +750,11 @@ def _run_reconcile(args: argparse.Namespace, config: dict[str, Any]) -> int:
         )
         noun = "entry" if result.unwritten == 1 else "entries"
         print(
-            f"reconciliation left {result.unwritten} journal {noun} unwritten: "
-            f"{held}; review the reported conflict_state before retrying "
-            "affected paths",
+            lookup.redact_text(
+                f"reconciliation left {result.unwritten} journal {noun} unwritten: "
+                f"{held}; review the reported conflict_state before retrying "
+                "affected paths"
+            ),
             file=sys.stderr,
         )
         exit_code = 1
