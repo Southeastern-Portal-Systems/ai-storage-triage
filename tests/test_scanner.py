@@ -1421,6 +1421,65 @@ class _AliasProfile:
         )
 
 
+class _SameMountProfile:
+    """One mount exposing a root and a subtree of itself (R1c alias ordering)."""
+
+    kind = "posix"
+
+    def __init__(
+        self, parent: str | os.PathLike[str], child: str | os.PathLike[str]
+    ) -> None:
+        self.parent = os.path.abspath(os.fspath(parent))
+        self.child = os.path.abspath(os.fspath(child))
+        # Both roots expose the same mount, so the child is a subtree of the
+        # parent's own filesystem path (the R1c alias-ordering case).
+        self.mapping = {self.parent: "/a", self.child: "/a/sub"}
+        self.point = "/a"
+        self.device = int(os.stat(self.parent).st_dev)
+
+    def _scope(self, root: str | os.PathLike[str]) -> triage_platform.RootScope:
+        absolute = os.path.abspath(os.fspath(root))
+        return triage_platform.RootScope(
+            root=self.mapping[absolute],
+            mount_point=self.point,
+            mount_id=1,
+            device=self.device,
+            nested_mounts=(),
+            serial="UUID-ONE",
+            kind="posix",
+            fs_root="/",
+        )
+
+    def begin_root(self, root: str) -> triage_platform.RootScope:
+        return self._scope(root)
+
+    def volume_identity(
+        self, path: str | os.PathLike[str]
+    ) -> triage_platform.VolumeIdentity:
+        return triage_platform.VolumeIdentity(
+            self.point, "UUID-ONE", "Fake volume", "fs-uuid"
+        )
+
+    def check_entry(
+        self,
+        scope: triage_platform.RootScope,
+        path: str,
+        stat_result: object | None = None,
+    ) -> triage_platform.MountCheck:
+        return triage_platform.MountCheck(True, "")
+
+
+class _ChildVolumeUnknown(_TwoMountProfile):
+    """The parent resolves and binds; the child's volume resolver refuses."""
+
+    def volume_identity(
+        self, path: str | os.PathLike[str]
+    ) -> triage_platform.VolumeIdentity:
+        if os.path.abspath(os.fspath(path)) == self.child:
+            raise triage_platform.MountIdentityUnknown("synthetic unreadable mount")
+        return super().volume_identity(path)
+
+
 class ScannerBindingTraversalTest(DatabaseTestCase):
     """R1c: root binding, the advance re-bind, resume proof and #5b live mounts."""
 
@@ -1647,6 +1706,232 @@ class ScannerBindingTraversalTest(DatabaseTestCase):
                 self.connection, profile=FakePosixProfile(root)
             ).scan([root])
         self.assertIn("mount identity changed", str(caught.exception))
+
+
+class ScannerBindingRemediationTest(DatabaseTestCase):
+    """R1c review remediation: one refusal per finding, each failing before it."""
+
+    def make_root(self, name: str) -> Path:
+        root = Path(self._temp.name) / name
+        root.mkdir()
+        return root
+
+    def rewind(self, run_id: int, *, phase: str = "reconciling") -> None:
+        """Reopen a finished run as resumable, keeping its persisted subsets."""
+
+        self.connection.execute(
+            "UPDATE scan_checkpoints SET status = 'failed', phase = ?, "
+            "finished_at = NULL, reconcile_last_file_id = 0 WHERE run_id = ?",
+            (phase, run_id),
+        )
+        self.connection.execute(
+            "UPDATE scan_runs SET status = 'failed', finished_at = NULL "
+            "WHERE run_id = ?",
+            (run_id,),
+        )
+        self.connection.commit()
+
+    def root_entry(self, run_id: int) -> dict:
+        row = self.rows(
+            "SELECT roots_json FROM scan_runs WHERE run_id = ?", (run_id,)
+        )[0]
+        return json.loads(row["roots_json"])[0]
+
+    def set_root_entry(self, run_id: int, **changes: object) -> None:
+        row = self.rows(
+            "SELECT roots_json FROM scan_runs WHERE run_id = ?", (run_id,)
+        )[0]
+        entries = json.loads(row["roots_json"])
+        for key, value in changes.items():
+            if value is None:
+                entries[0].pop(key, None)
+            else:
+                entries[0][key] = value
+        self.connection.execute(
+            "UPDATE scan_runs SET roots_json = ? WHERE run_id = ?",
+            (json.dumps(entries), run_id),
+        )
+        self.connection.commit()
+
+    def scanned_roots(self, run_id: int) -> list[str]:
+        row = self.rows(
+            "SELECT scanned_roots_json FROM scan_checkpoints WHERE run_id = ?",
+            (run_id,),
+        )[0]
+        return json.loads(row["scanned_roots_json"])
+
+    def filename_status(self, filename: str) -> str | None:
+        rows = self.rows(
+            "SELECT status FROM files WHERE filename = ?", (filename,)
+        )
+        return None if not rows else str(rows[0]["status"])
+
+    def test_one_unreadable_root_does_not_abort_the_others(self) -> None:
+        parent = self.make_root("resolver-parent")
+        (parent / "top.txt").write_text("top\n", encoding="utf-8")
+        child = parent / "sub"
+        child.mkdir()
+        (child / "deep.txt").write_text("deep\n", encoding="utf-8")
+
+        stats = scanner.InventoryScanner(
+            self.connection, profile=_ChildVolumeUnknown(parent, child)
+        ).scan([parent, child])
+
+        self.assertEqual(stats.status, "completed")
+        self.assertEqual(self.scanned_roots(stats.run_id), [str(parent)])
+        self.assertEqual(stats.skipped_mount, 2)  # the unknown root, the nested entry
+        self.assertEqual(
+            [row["filename"] for row in self.rows("SELECT filename FROM files")],
+            ["top.txt"],
+        )
+
+    def test_mount_appearing_while_entries_are_recorded_rolls_back_the_chunk(
+        self,
+    ) -> None:
+        root = self.make_root("late-mount")
+        (root / "kept.txt").write_text("kept\n", encoding="utf-8")
+        appeared = f"{root}/sub"
+
+        inventory = _ScriptedMountScanner(
+            self.connection,
+            profile=FakePosixProfile(root),
+            mount_reads=[frozenset(), frozenset(), frozenset({appeared})],
+        )
+        stats = inventory.scan([root])
+
+        self.assertEqual(inventory.mount_read_calls, 3)
+        self.assertEqual(stats.inserted, 0)
+        self.assertEqual(stats.files_scanned, 0)
+        self.assertEqual(stats.skipped_mount, 1)
+        self.assertEqual(self.rows("SELECT * FROM files"), [])
+        self.assertEqual(self.rows("SELECT * FROM scan_seen_paths"), [])
+        self.assertEqual(self.scanned_roots(stats.run_id), [])
+
+    def abandoned_nested_root(
+        self, *, interrupt: bool = False
+    ) -> tuple[Path, Path, int, object]:
+        """A parent scan plus a child root that #5b abandons mid-run."""
+
+        parent = self.make_root("abandon-parent")
+        (parent / "top.txt").write_text("top\n", encoding="utf-8")
+        child = parent / "sub"
+        child.mkdir()
+        (child / "deep.txt").write_text("deep\n", encoding="utf-8")
+        first = scanner.InventoryScanner(
+            self.connection, profile=_TwoMountProfile(parent, child)
+        ).scan([child])
+        self.assertEqual(first.inserted, 1)
+        inventory = _ScriptedMountScanner(
+            self.connection,
+            profile=_TwoMountProfile(parent, child),
+            # Read 1 lists the parent, 2 and 3 write and commit its only chunk;
+            # read 4 is the child's pre-listing check and shows the new mount.
+            mount_reads=[
+                frozenset(),
+                frozenset(),
+                frozenset(),
+                frozenset({"/late-nested-mount"}),
+            ],
+        )
+        if not interrupt:
+            stats = inventory.scan([parent, child])
+            return parent, child, stats.run_id, stats
+
+        def stop(event: scanner.ScanProgress) -> None:
+            # The parent directory is done and the child has been abandoned.
+            if event.directories_processed >= 2 and event.files_scanned >= 1:
+                raise SimulatedInterruption("stop after the abandoned child")
+
+        with (
+            self.assertLogs(scanner.logger, level="ERROR"),
+            self.assertRaises(SimulatedInterruption),
+        ):
+            inventory.scan([parent, child], progress_callback=stop)
+        row = self.rows("SELECT MAX(run_id) AS run_id FROM scan_runs")[0]
+        return parent, child, int(row["run_id"]), None
+
+    def test_abandoned_nested_root_is_not_reconciled_missing(self) -> None:
+        parent, _child, run_id, stats = self.abandoned_nested_root()
+
+        self.assertEqual(stats.status, "completed")
+        self.assertEqual(self.scanned_roots(run_id), [str(parent)])
+        self.assertEqual(self.filename_status("deep.txt"), "active")
+
+    def test_abandoned_nested_root_stays_unreconciled_after_resume(self) -> None:
+        parent, child, run_id, _stats = self.abandoned_nested_root(interrupt=True)
+
+        resumed = scanner.InventoryScanner(
+            self.connection, profile=_TwoMountProfile(parent, child)
+        ).scan([parent, child], resume_run_id=run_id)
+
+        self.assertEqual(resumed.status, "completed")
+        self.assertEqual(resumed.missing_marked, 0)
+        self.assertEqual(self.filename_status("deep.txt"), "active")
+        self.assertEqual(self.filename_status("top.txt"), "active")
+
+    def test_resume_refuses_when_the_device_was_replaced(self) -> None:
+        root = self.make_root("device-swap")
+        (root / "kept.txt").write_text("kept\n", encoding="utf-8")
+        first = scanner.InventoryScanner(
+            self.connection, profile=FakePosixProfile(root)
+        ).scan([root])
+        entry = self.root_entry(first.run_id)
+        self.assertIn("device", entry)
+        self.assertEqual(len(entry["device"]), 2)
+        self.rewind(first.run_id)
+        self.set_root_entry(
+            first.run_id, device=[entry["device"][0], entry["device"][1] + 1]
+        )
+
+        with self.assertRaises(scanner.ScanResumeError):
+            scanner.InventoryScanner(
+                self.connection, profile=FakePosixProfile(root)
+            ).scan([root])
+
+    def test_resume_refuses_when_the_device_was_not_recorded(self) -> None:
+        root = self.make_root("device-absent")
+        (root / "kept.txt").write_text("kept\n", encoding="utf-8")
+        first = scanner.InventoryScanner(
+            self.connection, profile=FakePosixProfile(root)
+        ).scan([root])
+        self.rewind(first.run_id)
+        self.set_root_entry(first.run_id, device=None)
+
+        with self.assertRaises(scanner.ScanResumeError):
+            scanner.InventoryScanner(
+                self.connection, profile=FakePosixProfile(root)
+            ).scan([root])
+
+    def test_alias_refusal_sees_only_the_selected_roots(self) -> None:
+        parent = self.make_root("same-mount")
+        (parent / "top.txt").write_text("top\n", encoding="utf-8")
+        child = parent / "sub"
+        child.mkdir()
+        (child / "deep.txt").write_text("deep\n", encoding="utf-8")
+        profile = _SameMountProfile(parent, child)
+        inventory = scanner.InventoryScanner(self.connection, profile=profile)
+        seen: list[list[str]] = []
+        refuse = scan_identity.refuse_aliased_roots
+
+        def spy(bindings: object) -> None:
+            items = list(bindings)
+            seen.append([item.scope.root for item in items])
+            refuse(items)
+
+        with (
+            mock.patch.object(scanner.scan_identity, "refuse_aliased_roots", spy),
+            mock.patch.object(
+                scanner.InventoryScanner, "_real_mount_table", lambda self: True
+            ),
+        ):
+            selected, bindings, volumes = inventory._prepare_roots([parent, child])
+
+        # The child shares the parent's mount, so ``select_roots`` drops it and
+        # the refusal must not see it: only the surviving root can alias.
+        self.assertEqual(selected, (str(parent),))
+        self.assertEqual(len(bindings), 1)
+        self.assertEqual(list(volumes), [str(parent)])
+        self.assertEqual(seen, [["/a"]])
 
 
 class ScannerInventoryTests(DatabaseTestCase):
@@ -2933,10 +3218,17 @@ class ForeignScannerPinTests(DatabaseTestCase):
     def test_host_pin_still_scans(self) -> None:
         root = self.make_root("host-pin")
         (root / "host.txt").write_text("host\n", encoding="utf-8")
+        host = triage_platform.platform_kind()
+        # A POSIX scan resolves the real mount identity itself, so a synthetic
+        # serial would contradict the binding and make the root unknown (R1c
+        # rule 2); only Windows keeps the fake serial for determinism.
+        overrides: dict[str, object] = (
+            {}
+            if host == triage_platform.PLATFORM_POSIX
+            else {"volume_resolver": resolver_for({str(root): "FAKE-HOST"})}
+        )
         stats = scanner.InventoryScanner(
-            self.connection,
-            platform_kind=triage_platform.platform_kind(),
-            volume_resolver=resolver_for({str(root): "FAKE-HOST"}),
+            self.connection, platform_kind=host, **overrides
         ).scan([root])
 
         self.assertEqual(stats.status, "completed")

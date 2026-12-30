@@ -28,6 +28,7 @@ import stat
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from dataclasses import fields as dataclass_fields
 from pathlib import Path
 from typing import Any
 
@@ -148,6 +149,11 @@ class VolumeIdentity:
     label: str | None
 
 
+#: Stand-in for a root whose volume the resolver could not read.  Nothing is
+#: scanned under such a root, so only its stored entry stays empty of identity.
+_NO_VOLUME = VolumeIdentity(root="", serial=None, label=None)
+
+
 def _drive_root(path: str) -> str:
     drive, _tail = os.path.splitdrive(path)
     if not drive:
@@ -253,6 +259,59 @@ def _normalized_serial(value: Any) -> str | None:
     return text.casefold() if text else None
 
 
+def _snapshot_counters(stats: ScanStats) -> dict[str, int]:
+    """Every counter of ``stats``, so a dropped chunk can restore them."""
+
+    return {name: int(getattr(stats, name)) for name in _COUNTER_FIELDS}
+
+
+def _restore_counters(stats: ScanStats, counters: dict[str, int]) -> None:
+    for name, value in counters.items():
+        setattr(stats, name, value)
+
+
+def _binding_entry_fields(binding: scan_identity.RootBinding) -> dict[str, Any]:
+    """The stored ``roots_json`` fields of one proven binding (R1c rule 3).
+
+    The identity module owns ``fs_root`` and ``nested_mounts``; the device pair is
+    added here because a replaced filesystem can keep both of those *and* the
+    serial (two ext4 roots both report ``fs_root`` ``/`` and may have no UUID), so
+    without the device a resume could mix two filesystems mounted at one path.
+    ``st_dev`` is the mount's ``major:minor``, which survives a reboot.
+    """
+
+    device = binding.scope.device
+    entry = scan_identity.root_entry_fields(binding)
+    entry["device"] = (
+        None
+        if device is None
+        else [
+            triage_platform.dev_major(int(device)),
+            triage_platform.dev_minor(int(device)),
+        ]
+    )
+    return entry
+
+
+def _stored_device_matches(entry: Any, binding: scan_identity.RootBinding) -> bool:
+    """Whether a stored entry records the current binding's device.
+
+    A missing, malformed, boolean or non-integer pair is refused, and so is a
+    binding whose own device is unknown: an unproven device can never be matched.
+    """
+
+    device = binding.scope.device
+    stored = entry.get("device") if isinstance(entry, dict) else None
+    if device is None or not isinstance(stored, (list, tuple)) or len(stored) != 2:
+        return False
+    if any(isinstance(part, bool) or not isinstance(part, int) for part in stored):
+        return False
+    return tuple(stored) == (
+        triage_platform.dev_major(int(device)),
+        triage_platform.dev_minor(int(device)),
+    )
+
+
 # --------------------------------------------------------------------------- #
 # Scan statistics
 # --------------------------------------------------------------------------- #
@@ -303,6 +362,14 @@ class ScanStats:
         if self.platform == triage_platform.PLATFORM_POSIX:
             payload["skipped_mount"] = self.skipped_mount
         return payload
+
+
+#: Every counter a dropped chunk must restore, so a rollback leaves no trace.
+_COUNTER_FIELDS: tuple[str, ...] = tuple(
+    item.name
+    for item in dataclass_fields(ScanStats)
+    if item.name not in ("run_id", "roots", "status", "platform")
+)
 
 
 @dataclass(frozen=True)
@@ -652,10 +719,11 @@ class InventoryScanner:
             "drive_label": volume.label,
             "platform": self.platform_kind,
         }
-        # POSIX entries record the binding's fs_root and nested mounts; an
-        # unknown root records neither (R1c rule 3).  Windows keeps today's keys.
+        # POSIX entries record the binding's fs_root, nested mounts and device; an
+        # unknown root records none of them (R1c rule 3).  Windows keeps today's
+        # keys.
         if self._mount_gate_enabled() and binding is not None:
-            entry.update(scan_identity.root_entry_fields(binding))
+            entry.update(_binding_entry_fields(binding))
         return entry
 
     def _real_mount_table(self) -> bool:
@@ -709,6 +777,25 @@ class InventoryScanner:
             label=volume.label,
         )
 
+    def _safe_volume(self, root: str) -> VolumeIdentity | None:
+        """Resolve one root's volume; ``None`` when its identity is unknown.
+
+        One unreadable mount must never abort a scan that has other roots: the
+        caller records the root as unknown and counts it in ``skipped_mount``
+        (R1c rule 1).  The shipped Linux resolver raises for a mount it cannot
+        prove, and a Windows probe only fails with an ``OSError``.
+        """
+
+        try:
+            return self.volume_resolver(root)
+        except (triage_platform.PlatformError, OSError) as error:
+            logger.warning(
+                "scan root volume identity is unknown: %s: %s",
+                guardrails.redact_text(str(root)),
+                guardrails.redact_text(str(error)),
+            )
+            return None
+
     def _prepare_roots(
         self, roots: Iterable[str | os.PathLike[str]]
     ) -> tuple[
@@ -718,24 +805,35 @@ class InventoryScanner:
     ]:
         """Bind every requested root, then select and refuse aliased ones.
 
-        On POSIX the binding happens before any resume lookup, an unknown root
-        is kept so it is counted as skipped, and two roots whose filesystem
+        On POSIX the binding happens before any resume lookup, an unknown root is
+        kept so it is counted as skipped, and two selected roots whose filesystem
         paths overlap on one device refuse the whole scan before a run row is
-        written (R1c rule 1).  Windows keeps ``_dedupe_roots`` and its output.
+        written (R1c rules 1 and 8).  Windows keeps ``_dedupe_roots`` and its
+        output.
         """
 
         plain = tuple(os.fspath(root) for root in roots)
         if not self._mount_gate_enabled():
             return _dedupe_roots(plain), (), None
         requested = tuple(dict.fromkeys(plain))
-        resolved = {root: self.volume_resolver(root) for root in requested}
-        bindings: dict[str, scan_identity.RootBinding | None] = {
-            root: self._start_binding(root, resolved[root]) for root in requested
-        }
+        resolved: dict[str, VolumeIdentity] = {}
+        bindings: dict[str, scan_identity.RootBinding | None] = {}
+        for root in requested:
+            volume = self._safe_volume(root)
+            if volume is None:
+                resolved[root] = _NO_VOLUME
+                bindings[root] = None
+                continue
+            resolved[root] = volume
+            bindings[root] = self._start_binding(root, volume)
         selected = scan_identity.select_roots(bindings)
         if self._real_mount_table():
+            # Only the roots that survived selection can alias each other.  A
+            # same-mount child that ``select_roots`` dropped is already covered by
+            # its parent, so passing it here would refuse a scan that is not
+            # ambiguous.
             scan_identity.refuse_aliased_roots(
-                binding for binding in bindings.values() if binding is not None
+                bindings[root] for root in selected if bindings[root] is not None
             )
         return (
             selected,
@@ -876,7 +974,9 @@ class InventoryScanner:
                     "resume=False after verifying the mount"
                 )
             if strict:
-                proven_ok = scan_identity.historical_binding_matches(entry, binding)
+                proven_ok = scan_identity.historical_binding_matches(
+                    entry, binding
+                ) and _stored_device_matches(entry, binding)
             else:
                 proven_ok = self._recorded_binding_matches(entry, binding)
             if not proven_ok:
@@ -908,6 +1008,7 @@ class InventoryScanner:
             == _normalized_serial(binding.scope.serial)
             and entry.get("fs_root") == binding.fs_root
             and tuple(stored_points or ()) == binding.nested_points
+            and _stored_device_matches(entry, binding)
         )
 
     def _state_from_rows(
@@ -1024,7 +1125,9 @@ class InventoryScanner:
         if self._mount_gate_enabled():
             proven = self._resume_bindings(roots, root_entries, bindings)
             volumes = {
-                root: self._binding_volume(binding, self.volume_resolver(root))
+                root: self._binding_volume(
+                    binding, self._safe_volume(root) or _NO_VOLUME
+                )
                 for root, binding in zip(roots, proven)
             }
         else:
@@ -1733,15 +1836,18 @@ class InventoryScanner:
     ) -> bool:
         """Commit one directory chunk; ``False`` means the root was abandoned."""
 
-        # #5b: the mount table is read again before the chunk commits.  A mount
+        directory = state.active_dir or ""
+        # #5b: the mount table is read again before the chunk is written.  A mount
         # that appeared while the chunk was listed drops the chunk and stops the
         # directory, so nothing is recorded under an unproven identity (rule 7).
-        points = self._live_points(state, root_index, state.active_dir or "")
+        points = self._live_points(state, root_index, directory)
         if self._points_unstable(state, root_index, points):
-            self._abandon_unstable_root(state, root_index, state.active_dir or "")
+            self._abandon_unstable_root(state, root_index, directory)
             self._emit_progress(state, progress_callback, started, resumed)
             return False
-        with self.connection:
+        counters = _snapshot_counters(state.stats)
+        self.connection.execute("SAVEPOINT scan_chunk")
+        try:
             for entry in chunk:
                 if self._at_or_below(entry.path, points):
                     state.stats.skipped_mount += 1
@@ -1756,10 +1862,36 @@ class InventoryScanner:
                 if (cursor.rowcount or 0) == 0:
                     continue
                 self._process_entry(state, entry, anchor, root_index, volume)
-            state.active_cursor = chunk[-1].name
-            self._persist_state(state)
+            # #5b: and again once every entry is processed, immediately before the
+            # commit.  A mount that appeared while the entries were stat'ed or
+            # hashed would otherwise slip into this inventory (rule 7).
+            commit_points = self._live_points(state, root_index, directory)
+        except BaseException:
+            self._roll_back_chunk(state, counters)
+            raise
+        if self._points_unstable(state, root_index, commit_points):
+            self._roll_back_chunk(state, counters)
+            self._abandon_unstable_root(state, root_index, directory)
+            self._emit_progress(state, progress_callback, started, resumed)
+            return False
+        self.connection.execute("RELEASE SAVEPOINT scan_chunk")
+        state.active_cursor = chunk[-1].name
+        self._persist_state(state)
+        self.connection.commit()
         self._emit_progress(state, progress_callback, started, resumed)
         return True
+
+    def _roll_back_chunk(self, state: _RunState, counters: dict[str, int]) -> None:
+        """Discard every row and counter a chunk changed (rule 7).
+
+        The chunk is written inside ``SAVEPOINT scan_chunk``, so rows, queued
+        directories and seen paths all disappear together.  The counters are
+        Python state and are restored from the snapshot taken beside it.
+        """
+
+        self.connection.execute("ROLLBACK TO SAVEPOINT scan_chunk")
+        self.connection.execute("RELEASE SAVEPOINT scan_chunk")
+        _restore_counters(state.stats, counters)
 
     def _process_entry(
         self,
@@ -2007,6 +2139,19 @@ class InventoryScanner:
             now_iso=utc_now_iso(),
         )
 
+    @staticmethod
+    def _skipped_subtree(
+        abs_norm: str, excluded_norms: list[str], scanned_norms: set[str]
+    ) -> bool:
+        """Whether the deepest requested root covering a row was never walked."""
+
+        covering = [
+            norm
+            for norm in [*excluded_norms, *scanned_norms]
+            if _is_within(abs_norm, norm)
+        ]
+        return bool(covering) and max(covering, key=len) in excluded_norms
+
     def _reconcile_missing(
         self,
         state: _RunState,
@@ -2023,7 +2168,21 @@ class InventoryScanner:
             return
         if not state.scanned_roots:
             return
-        root_norms = [self._traversal_key(root) for root in state.scanned_roots]
+        scanned_norms = {self._traversal_key(root) for root in state.scanned_roots}
+        root_norms = sorted(scanned_norms)
+        # POSIX only: a requested root that was never walked — its mount identity
+        # was unknown, or #5b abandoned it — cannot prove any of its files gone, so
+        # nothing below it is reconciled.  Both lists are persisted, so a resume
+        # keeps the same exclusion.
+        excluded_norms = (
+            [
+                norm
+                for norm in (self._traversal_key(root) for root in state.roots)
+                if norm not in scanned_norms
+            ]
+            if self._mount_gate_enabled()
+            else []
+        )
         last_id = max(0, int(state.reconcile_last_file_id or 0))
         while True:
             rows = self.connection.execute(
@@ -2040,8 +2199,10 @@ class InventoryScanner:
                 file_id = int(row["file_id"])
                 last_id = file_id
                 abs_norm = self._traversal_key(str(row["abs_path"]))
-                if not any(
-                    _is_within(abs_norm, root_norm) for root_norm in root_norms
+                if not any(_is_within(abs_norm, norm) for norm in root_norms):
+                    continue
+                if excluded_norms and self._skipped_subtree(
+                    abs_norm, excluded_norms, scanned_norms
                 ):
                     continue
                 # Scoped by the traversal key that scan_seen_paths is written with,
