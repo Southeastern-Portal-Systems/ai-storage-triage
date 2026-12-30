@@ -4,7 +4,7 @@ A binding pins one scan root to the mount that owns it, validates that mount's
 ``fs_root`` and records the nested mount points strictly below the root.  From
 it the identity key of any path below the mount is ``fs_root`` joined with the
 mount-relative path, without a leading ``/``: two bind mounts of one filesystem
-therefore never share a key.
+give one file one key, while ``/a`` and ``/ab`` never share one.
 
 Every helper here is pure string or mount-table work.  Nothing opens, stats or
 walks a user path, the stored ``roots_json`` stays untrusted, and the module is
@@ -73,9 +73,8 @@ def _absolute(value: object, *, what: str = "path") -> str:
 def validate_fs_root(value: str | None) -> str:
     """Return the validated ``fs_root`` a binding may use, else refuse.
 
-    A missing, relative, traversal or ``//deleted`` root means the mount's
-    identity is unknown, so the caller skips the root without reconciling it
-    (roadmap 3.2).
+    A missing, relative, traversal or ``//deleted`` root means the mount is
+    unknown, so the caller skips it without reconciling (roadmap 3.2).
     """
 
     if isinstance(value, str) and value.endswith(_DELETED_SUFFIX):
@@ -103,9 +102,15 @@ def _join_fs(fs_root: str, relative: str) -> str:
     prefix = fs_root.rstrip("/")
     if not relative:
         return prefix or "/"
-    if not prefix:
-        return "/" + relative
-    return f"{prefix}/{relative}"
+    return f"{prefix}/{relative}" if prefix else "/" + relative
+
+
+def _relative_below(path: str, root: str) -> str:
+    """The part of ``path`` below ``root``, by component; ``""`` when equal."""
+
+    if path == root:
+        return ""
+    return path[1:] if root == "/" else path[len(root) + 1 :]
 
 
 def _mount_relative(binding: RootBinding, path: str) -> str:
@@ -115,9 +120,7 @@ def _mount_relative(binding: RootBinding, path: str) -> str:
     mount_point = binding.scope.mount_point
     if not _covers(mount_point, target):
         raise platform.MountIdentityUnknown("path is outside the mount point")
-    if target == mount_point:
-        return ""
-    return target[len(mount_point) + 1 :]
+    return _relative_below(target, mount_point)
 
 
 def filesystem_path(binding: RootBinding, path: str) -> str:
@@ -140,16 +143,12 @@ def bind_root(profile: platform.PlatformProfile, root: str) -> RootBinding:
 
     scope = profile.begin_root(root)
     fs_root = validate_fs_root(scope.fs_root)
-    nested = tuple(
-        sorted(
-            {
-                mount.mount_point
-                for mount in scope.nested_mounts
-                if _is_below(mount.mount_point, scope.root)
-            }
-        )
-    )
-    return RootBinding(scope, fs_root, nested)
+    points = {
+        mount.mount_point
+        for mount in scope.nested_mounts
+        if _is_below(mount.mount_point, scope.root)
+    }
+    return RootBinding(scope, fs_root, tuple(sorted(points)))
 
 
 def select_roots(
@@ -157,9 +156,8 @@ def select_roots(
 ) -> tuple[str, ...]:
     """The roots to scan: input order, minus roots nested in a sibling mount.
 
-    Unknown (``None``) bindings stay so a later slice can count them as
-    skipped, and a root nested in another *mount* is kept because only shared
-    mounts alias one filesystem path.
+    Unknown (``None``) bindings stay for the skip count, and a root nested in
+    another *mount* is kept because only shared mounts alias one path.
     """
 
     items = list(bindings.items())
@@ -253,22 +251,30 @@ def live_nested_points(
 def _entries(roots_json: object) -> tuple[Mapping[str, Any], ...] | None:
     """The stored entry mappings, or ``None`` when the payload is unusable."""
 
-    if isinstance(roots_json, str):
+    payload = roots_json
+    if isinstance(payload, str):
         try:
-            payload = json.loads(roots_json)
+            payload = json.loads(payload)
         except (TypeError, ValueError, RecursionError):
             return None
-    else:
-        payload = roots_json
-    if isinstance(payload, Mapping):
-        payload = [payload]
+    payload = [payload] if isinstance(payload, Mapping) else payload
     if not isinstance(payload, (list, tuple)):
         return None
     return tuple(entry for entry in payload if isinstance(entry, Mapping))
 
 
+def _annotation(entry: Mapping[str, Any]) -> dict[str, Any]:
+    """The binding keys an entry records; a legacy entry records none."""
+
+    return {key: entry[key] for key in ("fs_root", "nested_mounts") if key in entry}
+
+
 def covering_entry(roots_json: object, abs_path: str) -> Mapping[str, Any] | None:
-    """The deepest stored root entry that covers ``abs_path``; malformed is None."""
+    """The deepest stored entry covering ``abs_path``; malformed is ``None``.
+
+    Two entries for one root path must record one binding; a disagreement
+    raises :class:`AmbiguousMountRoots` rather than letting order pick a key.
+    """
 
     try:
         target = _absolute(abs_path)
@@ -279,6 +285,7 @@ def covering_entry(roots_json: object, abs_path: str) -> Mapping[str, Any] | Non
         return None
     best: Mapping[str, Any] | None = None
     best_depth = -1
+    seen: dict[str, Mapping[str, Any]] = {}
     for entry in entries:
         try:
             root = _absolute(entry.get("path"))
@@ -286,9 +293,14 @@ def covering_entry(roots_json: object, abs_path: str) -> Mapping[str, Any] | Non
             continue
         if not _covers(root, target):
             continue
+        prior = seen.setdefault(root, entry)
+        if _annotation(prior) != _annotation(entry):
+            raise AmbiguousMountRoots(
+                f"stored roots disagree on the binding for {_redact(root)}"
+            )
         depth = _depth(root)
         if depth > best_depth:
-            best, best_depth = entry, depth
+            best, best_depth = prior, depth
     return best
 
 
@@ -317,8 +329,8 @@ def historical_binding_matches(
 ) -> bool:
     """Whether a stored entry proves the current binding (roadmap 3.4 rule 3).
 
-    ``nested_mounts`` is compared only below the deeper of the two root paths,
-    so a mount outside the current scan root changes nothing.
+    A root unrelated to the current one never proves it, and ``nested_mounts``
+    is compared only below the deeper of the two nested root paths.
     """
 
     if not isinstance(entry, Mapping):
@@ -348,12 +360,9 @@ def historical_binding_matches(
     if stored_fs_root != binding.fs_root:
         return False
     current_root = binding.scope.root
-    if _depth(entry_root) == _depth(current_root):
-        if entry_root != current_root:
-            return False
-        deeper = entry_root
-    else:
-        deeper = entry_root if _depth(entry_root) > _depth(current_root) else current_root
+    if not (_covers(entry_root, current_root) or _covers(current_root, entry_root)):
+        return False
+    deeper = entry_root if _depth(entry_root) > _depth(current_root) else current_root
     stored_below = tuple(point for point in stored_points if _is_below(point, deeper))
     current_below = tuple(
         point for point in binding.nested_points if _is_below(point, deeper)
@@ -386,5 +395,5 @@ def historical_rel_key(roots_json: object, abs_path: str, rel_path: str) -> str:
         raise platform.MountIdentityUnknown("recorded nested mounts are malformed")
     if not _covers(volume_root, target):
         raise platform.MountIdentityUnknown("path is outside the recorded volume root")
-    relative = "" if target == volume_root else target[len(volume_root) + 1 :]
+    relative = _relative_below(target, volume_root)
     return _join_fs(fs_root, relative)[1:]

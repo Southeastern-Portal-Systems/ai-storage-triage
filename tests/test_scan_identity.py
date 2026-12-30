@@ -187,6 +187,21 @@ class FilesystemTableTest(unittest.TestCase):
             ),
         )
 
+    def test_a_mount_at_slash_keeps_the_whole_path(self) -> None:
+        binding = identity.bind_root(self.profile, "/")
+        self.assertEqual(binding.scope.mount_point, "/")
+        self.assertEqual(binding.fs_root, "/")
+        self.assertEqual(identity.filesystem_path(binding, "/home/x"), "/home/x")
+        self.assertEqual(identity.filesystem_rel_key(binding, "/home/x"), "home/x")
+        self.assertEqual(identity.filesystem_rel_key(binding, "/"), "")
+
+    def test_a_mount_at_slash_drops_no_component(self) -> None:
+        binding = identity.bind_root(self.profile, "/")
+        self.assertNotEqual(
+            identity.filesystem_rel_key(binding, "/a/x"),
+            identity.filesystem_rel_key(binding, "/b/x"),
+        )
+
 
 class FsRootValidationTest(unittest.TestCase):
     """Roadmap 3.2: an unusable ``fs_root`` skips the root, never guesses."""
@@ -494,6 +509,45 @@ class CoveringEntryTest(unittest.TestCase):
         self.assertIsNotNone(entry)
         self.assertEqual(entry["path"], "/mnt/a")
 
+    def _root_entry(self, *, fs_root: str) -> dict[str, object]:
+        return {
+            "path": "/mnt/a",
+            "volume_root": "/mnt/a",
+            "drive_serial": _UUID,
+            "fs_root": fs_root,
+            "nested_mounts": [],
+        }
+
+    def test_conflicting_duplicate_roots_are_refused_in_either_order(self) -> None:
+        entries = [self._root_entry(fs_root="/a"), self._root_entry(fs_root="/b")]
+        for ordered in (entries, entries[::-1]):
+            with self.subTest(first=ordered[0]["fs_root"]), self.assertRaises(
+                identity.AmbiguousMountRoots
+            ):
+                identity.covering_entry(json.dumps(ordered), "/mnt/a/x")
+            with self.assertRaises(identity.AmbiguousMountRoots):
+                identity.historical_rel_key(json.dumps(ordered), "/mnt/a/x", "x")
+
+    def test_identical_duplicate_roots_are_accepted_in_either_order(self) -> None:
+        entries = [self._root_entry(fs_root="/a"), self._root_entry(fs_root="/a")]
+        for ordered in (entries, entries[::-1]):
+            with self.subTest(first=ordered[0]["fs_root"]):
+                self.assertEqual(
+                    identity.covering_entry(json.dumps(ordered), "/mnt/a/x"),
+                    self._root_entry(fs_root="/a"),
+                )
+
+    def test_a_mixed_legacy_and_annotated_duplicate_is_refused(self) -> None:
+        entries = [
+            {"path": "/mnt/a", "volume_root": "/mnt/a"},
+            self._root_entry(fs_root="/a"),
+        ]
+        for ordered in (entries, entries[::-1]):
+            with self.subTest(first=sorted(ordered[0])), self.assertRaises(
+                identity.AmbiguousMountRoots
+            ):
+                identity.covering_entry(json.dumps(ordered), "/mnt/a/x")
+
 
 class HistoricalBindingMatchTest(unittest.TestCase):
     """Roadmap 3.4 rule 3: all four fields, compared below the deeper root."""
@@ -587,6 +641,19 @@ class HistoricalBindingMatchTest(unittest.TestCase):
         entry = self._entry(path="/mnt/a/x", nested_mounts=[])
         self.assertFalse(identity.historical_binding_matches(entry, binding))
 
+    def test_an_unrelated_root_at_another_depth_is_false(self) -> None:
+        cases = (
+            ("/mnt/a/sub", "/mnt/a/inner/deep"),
+            ("/mnt/a/y/z", "/mnt/a/x"),
+        )
+        for root, historical in cases:
+            with self.subTest(root=root):
+                binding = identity.bind_root(self.profile, root)
+                entry = self._entry(path=historical, nested_mounts=[])
+                self.assertFalse(
+                    identity.historical_binding_matches(entry, binding)
+                )
+
 
 class HistoricalRelKeyTest(unittest.TestCase):
     """Roadmap 3.4: the only acceptable stored key for one row."""
@@ -626,6 +693,19 @@ class HistoricalRelKeyTest(unittest.TestCase):
                 self.assertEqual(
                     identity.historical_rel_key(roots, abs_path, rel), expected
                 )
+
+    def test_a_root_volume_keeps_the_whole_path(self) -> None:
+        entry = {
+            "path": "/",
+            "volume_root": "/",
+            "drive_serial": _UUID,
+            "fs_root": "/",
+            "nested_mounts": [],
+        }
+        self.assertEqual(
+            identity.historical_rel_key(self._roots(entry), "/home/x", "home/x"),
+            "home/x",
+        )
 
     def test_the_deepest_of_two_entries_wins(self) -> None:
         entries = [
