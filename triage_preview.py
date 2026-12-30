@@ -27,6 +27,7 @@ import triage_executor as executor
 import triage_guardrails as guardrails
 import triage_schema as schema
 from triage_executor_models import DEFAULT_MIN_CONFIDENCE, QuarantineResult
+from triage_executor_numeric import size_or_none as _size_or_none
 
 PREVIEW_BATCH_ID = "preview-dry-run"
 BUCKET_ORDER: tuple[str, ...] = (
@@ -87,14 +88,21 @@ def _drive_of(path: str) -> str:
 
 
 def _empty_totals() -> dict[str, dict[str, int]]:
-    return {bucket: {"count": 0, "bytes": 0} for bucket in BUCKET_ORDER}
+    return {
+        bucket: {"count": 0, "bytes": 0, "unknown_sizes": 0}
+        for bucket in BUCKET_ORDER
+    }
 
 
 def _add_to_totals(
-    totals: dict[str, dict[str, int]], bucket: str, size_bytes: int
+    totals: dict[str, dict[str, int]], bucket: str, size_bytes: int | None
 ) -> None:
     totals[bucket]["count"] += 1
-    totals[bucket]["bytes"] += int(size_bytes)
+    if size_bytes is None:
+        # An unreadable byte count is counted, never folded into zero bytes.
+        totals[bucket]["unknown_sizes"] += 1
+        return
+    totals[bucket]["bytes"] += size_bytes
 
 
 def _is_stale_reason(reason: str) -> bool:
@@ -221,7 +229,7 @@ def _fingerprint_row(row: sqlite3.Row, dry_item: Any) -> dict[str, Any]:
         "abs_path": row["abs_path"],
         "parent_dir": row["parent_dir"],
         "filename": row["filename"],
-        "size_bytes": int(row["size_bytes"] or 0),
+        "size_bytes": _size_or_none(row["size_bytes"]),
         "mtime_utc": row["mtime_utc"],
         "ctime_utc": row["ctime_utc"],
         "inode_id": row["inode_id"],
@@ -329,7 +337,7 @@ def build_cleanup_preview(
         bucket, reason = _classify(
             row, dry_item, min_confidence=threshold, limit=limit
         )
-        size_bytes = int(row["size_bytes"] or 0)
+        size_bytes = _size_or_none(row["size_bytes"])
         reason = _display_reason(row, bucket, reason)
         abs_path = str(row["abs_path"] or "")
         item = {
@@ -372,11 +380,15 @@ def build_cleanup_preview(
                     "label": _group_label(dimension, key, row),
                     "counts": {name: 0 for name in BUCKET_ORDER},
                     "bytes": {name: 0 for name in BUCKET_ORDER},
+                    "unknown_sizes": {name: 0 for name in BUCKET_ORDER},
                     "items": [],
                 }
                 grouped[dimension][key] = entry
             entry["counts"][bucket] += 1
-            entry["bytes"][bucket] += size_bytes
+            if size_bytes is None:
+                entry["unknown_sizes"][bucket] += 1
+            else:
+                entry["bytes"][bucket] += size_bytes
             entry["items"].append(item)
 
     dimensions = (
@@ -408,7 +420,14 @@ def build_cleanup_preview(
         "buckets": buckets,
         "total": {
             "decisions": len(items),
-            "bytes": sum(int(item["size_bytes"]) for item in items),
+            "bytes": sum(
+                item["size_bytes"]
+                for item in items
+                if item["size_bytes"] is not None
+            ),
+            "unknown_sizes": sum(
+                1 for item in items if item["size_bytes"] is None
+            ),
         },
         "groups": groups,
         "items": items,

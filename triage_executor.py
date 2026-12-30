@@ -717,7 +717,9 @@ def _execute_quarantine_locked(
         size = db_size
         if db_size is None:
             # A stored size that is not exact and in range cannot be compared
-            # with the live file, so block it before any path or file access.
+            # with the live file, so block it before this row's path validation
+            # or any filesystem access (inventory path normalization precedes
+            # this loop).
             items.append(
                 QuarantineItem(
                     file_id=file_id,

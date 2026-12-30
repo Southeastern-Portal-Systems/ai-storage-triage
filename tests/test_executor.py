@@ -2230,6 +2230,113 @@ class ExecutorTestCase(unittest.TestCase):
                 expected_preview_id=123,  # type: ignore[arg-type]
             )
 
+    def test_cli_dry_run_keeps_healthy_rows_and_blocks_malformed_sizes(self) -> None:
+        healthy_payload = b"healthy preview payload"
+        healthy_path = self.write("Archive/healthy-preview.bin", healthy_payload)
+        healthy_file = self.add_decision(healthy_path, confidence=0.95)
+        malformed_payload = b"malformed preview payload"
+        malformed_path = self.write("Archive/malformed-preview.bin", malformed_payload)
+        malformed_file = self.add_decision(malformed_path, confidence=0.95)
+        self.connection.execute(
+            "UPDATE files SET size_bytes = ? WHERE file_id = ?",
+            ("not-a-size", malformed_file),
+        )
+        self.connection.commit()
+        lock_path = schema.writer_lock_path(self.connection)
+
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            code = cli.main(
+                [
+                    "execute",
+                    "--db",
+                    str(self.db_path),
+                    "--drive-root",
+                    str(self.drive),
+                    "--batch-id",
+                    "batch-cli-mixed-size",
+                ]
+            )
+
+        self.assertEqual(code, 0)
+        payload = json.loads(stdout.getvalue())
+        self.assertTrue(payload["dry_run"])
+        self.assertEqual(payload["buckets"]["move"]["count"], 1)
+        self.assertEqual(payload["buckets"]["blocked"]["count"], 1)
+        self.assertEqual(
+            payload["buckets"]["move"]["bytes"], len(healthy_payload)
+        )
+        self.assertEqual(payload["buckets"]["blocked"]["unknown_sizes"], 1)
+        by_file = {item["file_id"]: item for item in payload["items"]}
+        self.assertEqual(by_file[healthy_file]["status"], "planned")
+        self.assertEqual(by_file[malformed_file]["status"], "blocked")
+        self.assertIsNone(by_file[malformed_file]["size_bytes"])
+        self.assertIn(
+            "inventory size is malformed", by_file[malformed_file]["reason"]
+        )
+
+        # A dry run is read-only, even with one unreadable stored size.
+        self.assertTrue(healthy_path.exists())
+        self.assertTrue(malformed_path.exists())
+        self.assertEqual(self.actions(), [])
+        self.assertEqual(self.journals(), [])
+        self.assertFalse(lock_path.exists())
+        self.assertEqual(self.decision(healthy_file)["status"], "pending")
+        self.assertEqual(self.decision(malformed_file)["status"], "pending")
+
+    def test_preview_bound_apply_moves_healthy_rows_and_keeps_malformed_blocked(
+        self,
+    ) -> None:
+        healthy_payload = b"bound preview payload"
+        healthy_path = self.write("Archive/bound-healthy.bin", healthy_payload)
+        healthy_file = self.add_decision(healthy_path, confidence=0.95)
+        malformed_payload = b"bound malformed payload"
+        malformed_path = self.write("Archive/bound-malformed.bin", malformed_payload)
+        malformed_file = self.add_decision(malformed_path, confidence=0.95)
+        self.connection.execute(
+            "UPDATE files SET size_bytes = ? WHERE file_id = ?",
+            (float("inf"), malformed_file),
+        )
+        self.connection.commit()
+
+        first = preview.build_cleanup_preview(
+            self.connection, drive_root=self.drive, now=NOW
+        )
+        self.assertEqual(first["buckets"]["move"]["count"], 1)
+        self.assertEqual(first["buckets"]["blocked"]["count"], 1)
+        self.assertEqual(first["total"]["bytes"], len(healthy_payload))
+        self.assertEqual(first["total"]["unknown_sizes"], 1)
+        by_file = {item["file_id"]: item for item in first["items"]}
+        self.assertEqual(by_file[healthy_file]["bucket"], "move")
+        self.assertEqual(by_file[malformed_file]["bucket"], "blocked")
+        self.assertIsNone(by_file[malformed_file]["size_bytes"])
+        self.assertEqual(
+            preview.preview_fingerprint(
+                self.connection, drive_root=self.drive, now=NOW
+            ),
+            first["preview_id"],
+        )
+
+        applied = executor.execute_quarantine(
+            self.connection,
+            dry_run=False,
+            drive_root=self.drive,
+            batch_id="batch-bound-mixed-size",
+            now=NOW,
+            expected_preview_id=first["preview_id"],
+        )
+
+        self.assertEqual(applied.moved, 1)
+        self.assertEqual(applied.blocked, 1)
+        self.assertFalse(healthy_path.exists())
+        self.assertTrue(malformed_path.exists())
+        self.assertEqual(malformed_path.read_bytes(), malformed_payload)
+        self.assertEqual(len(self.actions("batch-bound-mixed-size")), 1)
+        self.assertEqual(self.decision(healthy_file)["status"], "applied")
+        self.assertEqual(
+            self.decision(malformed_file)["status"], "blocked_by_guardrail"
+        )
+
     def test_schema_exposes_quarantine_actions_and_constraints(self) -> None:
         schema.verify_schema(self.connection)
         indexes = {
