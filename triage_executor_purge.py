@@ -29,13 +29,14 @@ from triage_executor_models import (
     _require_bool,
     executor_facade,
 )
+from triage_executor_numeric import int_or_none as _int_or_none
+from triage_executor_numeric import size_or_none as _size_or_none
 from triage_executor_paths import (
     _validate_mounted_volume_identity,
     _validated_action_provenance,
     validate_batch_id,
 )
 from triage_executor_platform import (
-    _int_or_none,
     action_footprint,
     action_history_reason,
     action_platform_reason,
@@ -46,6 +47,7 @@ from triage_executor_platform import (
 _MALFORMED_ACTION = (
     "quarantine action identity is malformed; operator review required"
 )
+_MALFORMED_SIZE = "quarantine action size is malformed; operator review required"
 
 
 def purge_quarantine(
@@ -104,10 +106,22 @@ def _purge_item(
         quarantine_path=(
             str(row["quarantine_path"] or "") if source is None else str(source)
         ),
-        size_bytes=int(row["size_bytes"] or 0),
+        size_bytes=_size_or_none(row["size_bytes"]),
         status=status,
         reason=reason,
     )
+
+
+def _candidate_gate(
+    row: sqlite3.Row, action_id: int | None, file_id: int | None
+) -> tuple[int | None, QuarantineItem | None]:
+    """The validated size, or the blocked line for a malformed identity/size."""
+    if action_id is None or (row["file_id"] is not None and file_id is None):
+        return None, _purge_item(row, file_id, "blocked", _MALFORMED_ACTION)
+    size = _size_or_none(row["size_bytes"])
+    if row["size_bytes"] is not None and size is None:
+        return None, _purge_item(row, file_id, "blocked", _MALFORMED_SIZE)
+    return size, None
 
 
 def _mark_action_missing(connection: sqlite3.Connection, action_id: int) -> None:
@@ -179,10 +193,10 @@ def _purge_quarantine_locked(
     for row in rows:
         action_id = _int_or_none(row["action_id"])
         file_id = _int_or_none(row["file_id"])
-        if action_id is None or (row["file_id"] is not None and file_id is None):
-            items.append(_purge_item(row, file_id, "blocked", _MALFORMED_ACTION))
+        size, blocked = _candidate_gate(row, action_id, file_id)
+        if blocked is not None:
+            items.append(blocked)
             continue
-        size = int(row["size_bytes"] or 0)
         platform_reason = action_platform_reason(connection, row)
         if platform_reason:
             items.append(

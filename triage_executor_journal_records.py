@@ -19,6 +19,7 @@ from triage_executor_models import (
     _clean_reason,
     executor_facade,
 )
+from triage_executor_numeric import size_or_none as _size_or_none
 from triage_executor_paths import (
     _normalized_drive_identity,
     _validated_provenance,
@@ -255,13 +256,14 @@ def _reconcile_action_hash(
         return None, "hash_mismatch", (
             "journal expected SHA-256 does not match the quarantine action"
         )
-    try:
-        if int(action["size_bytes"]) != int(row["size_bytes"]):
-            return None, "size_mismatch", (
-                "journal size does not match the quarantine action"
-            )
-    except (TypeError, ValueError):
+    action_size = _size_or_none(action["size_bytes"])
+    journal_size = _size_or_none(row["size_bytes"])
+    if action_size is None or journal_size is None:
         return None, "size_unavailable", "quarantine action size is unavailable"
+    if action_size != journal_size:
+        return None, "size_mismatch", (
+            "journal size does not match the quarantine action"
+        )
     return action_sha, "", ""
 
 def _validated_journal_paths(row: sqlite3.Row) -> dict[str, Any]:
@@ -305,7 +307,7 @@ def _journal_item_from_row(
         original_path=str(row["original_path"] or ""),
         quarantine_path=str(row["quarantine_path"] or ""),
         temp_path=str(row["temp_path"]) if row["temp_path"] else None,
-        size_bytes=int(row["size_bytes"]) if row["size_bytes"] is not None else None,
+        size_bytes=_size_or_none(row["size_bytes"]),
         reason=_clean_reason(reason),
         conflict_state=conflict_state,
     )

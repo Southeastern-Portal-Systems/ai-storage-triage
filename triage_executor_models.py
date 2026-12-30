@@ -62,7 +62,7 @@ class QuarantineItem:
     file_id: int | None
     original_path: str
     quarantine_path: str
-    size_bytes: int
+    size_bytes: int | None
     status: str
     reason: str = ""
 
@@ -186,7 +186,7 @@ class QuarantineResult:
 
     @property
     def total_bytes(self) -> int:
-        return sum(item.size_bytes for item in self.items)
+        return sum(item.size_bytes for item in self.items if item.size_bytes is not None)
 
     def as_dict(self) -> dict[str, Any]:
         return {

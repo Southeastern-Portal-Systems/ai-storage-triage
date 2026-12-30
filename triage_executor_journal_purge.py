@@ -22,6 +22,7 @@ from triage_executor_journal_records import (
     _verify_journal_file,
 )
 from triage_executor_models import JournalReconciliationItem, _clean_reason
+from triage_executor_numeric import size_or_none as _size_or_none
 from triage_executor_platform import _int_or_none
 
 
@@ -195,10 +196,14 @@ def _purge_file_inventory_scope(
             "quarantine action hash does not match the bound decision identity",
             int(file_id),
         )
-    if (
-        action["size_bytes"] is not None
-        and int(action["size_bytes"]) != snapshot["size_bytes"]
-    ):
+    action_size = _size_or_none(action["size_bytes"])
+    if action["size_bytes"] is not None and action_size is None:
+        return (
+            "ambiguous",
+            "quarantine action size is malformed",
+            int(file_id),
+        )
+    if action_size is not None and action_size != snapshot["size_bytes"]:
         return (
             "ambiguous",
             "quarantine action size does not match the bound decision identity",

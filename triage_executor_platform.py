@@ -12,6 +12,8 @@ from typing import Any
 import triage_guardrails as guardrails
 import triage_platform
 from triage_executor_journal_records import _journal_path_key
+from triage_executor_numeric import int_or_none as _int_or_none
+from triage_executor_numeric import size_or_none as _size_or_none
 from triage_path_kind import classify_path_kind, resolve_run_platform
 
 _MISMATCH = "recorded platform does not match this host"
@@ -33,29 +35,22 @@ _ACTION_PATHS = ("original_path", "quarantine_path")
 _ENTRY_PATHS = (*_JOURNAL_PATHS, "drive_root", "quarantine_root")
 _ACTION_ALL_PATHS = (*_ACTION_PATHS, "drive_root", "quarantine_root")
 _JOURNAL_IDS = ("journal_id", "action_id", "decision_id", "file_id")
-_ID_LIMIT = 2**63  # SQLite stores signed 64-bit integers only.
-
-
-def _int_or_none(value: Any) -> int | None:
-    """An exactly integral id inside SQLite's range; text and reals never convert."""
-    if isinstance(value, str) and value.isascii():
-        text = value.strip()
-        try:
-            value = int(text) if text.lstrip("-").isdigit() else None
-        except ValueError:  # e.g. "--1", or more digits than int() accepts
-            return None
-    if isinstance(value, bool) or not isinstance(value, int):
-        return None
-    return value if -_ID_LIMIT <= value < _ID_LIMIT else None
+_SIZE_COLUMNS = ("size_bytes",)
 
 
 def journal_identity_reason(
-    row: Mapping[str, Any], columns: tuple[str, ...] = _JOURNAL_IDS
+    row: Mapping[str, Any],
+    columns: tuple[str, ...] = _JOURNAL_IDS,
+    sizes: tuple[str, ...] = _SIZE_COLUMNS,
 ) -> str:
-    """Refuse a stored row whose id columns are not exactly integral."""
+    """Refuse a stored row whose id or size columns are not exactly integral."""
     for column in columns:
         value = row[column]
         if value is not None and _int_or_none(value) is None:
+            return _MALFORMED
+    for column in sizes:
+        value = row[column]
+        if value is not None and _size_or_none(value) is None:
             return _MALFORMED
     return ""
 
@@ -125,7 +120,7 @@ def _decision_file_id(connection: sqlite3.Connection, decision_id: Any) -> int |
 def decision_identity_reason(connection: sqlite3.Connection, decision_id: Any) -> str:
     """Refuse a linked decision row whose own ids are not exactly integral."""
     row = _decision_row(connection, decision_id)
-    return "" if row is None else journal_identity_reason(row, ("decision_id", "file_id"))
+    return "" if row is None else journal_identity_reason(row, ("decision_id", "file_id"), ())
 
 
 def _latest_decision(connection: sqlite3.Connection, file_id: int | None) -> sqlite3.Row | None:

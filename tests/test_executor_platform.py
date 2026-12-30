@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 import triage_executor as executor
+import triage_executor_journal_purge as journal_purge
 import triage_executor_journal_reconcile as reconcile
 import triage_executor_platform as gate
 import triage_identity as identity
@@ -333,6 +334,14 @@ class GateTestCase(unittest.TestCase):
         self.connection.commit()
         self.connection.execute("PRAGMA foreign_keys = ON")
 
+    def corrupt_action_size(self, action_id: int, value: object) -> None:
+        """Simulate a hand-edited size; SQLite keeps nonnumeric text under the check."""
+        self.connection.execute(
+            "UPDATE quarantine_actions SET size_bytes = ? WHERE action_id = ?",
+            (value, int(action_id)),
+        )
+        self.connection.commit()
+
     def db_dump(self) -> str:
         return "\n".join(self.connection.iterdump())
 
@@ -390,6 +399,7 @@ class ModuleInvariantTest(unittest.TestCase):
             "triage_guardrails",
             "triage_platform",
             "triage_executor_journal_records",
+            "triage_executor_numeric",
             "triage_path_kind",
         }
         tree = ast.parse(self._source())
@@ -848,6 +858,23 @@ class PlatformReasonTest(GateTestCase):
         self.assertEqual(convert(" 12 "), 12)
         self.assertEqual(convert("0007"), 7)
 
+    def test_sizes_convert_only_non_negative_exact_integers(self) -> None:
+        convert = gate._size_or_none
+        for rejected in (
+            "--1",
+            "4.5",
+            "not-a-size",
+            4.5,
+            -1,
+            True,
+            None,
+            2**63,
+        ):
+            with self.subTest(value=rejected):
+                self.assertIsNone(convert(rejected))
+        self.assertEqual(convert(0), 0)
+        self.assertEqual(convert(" 4 "), 4)
+
     def test_a_double_signed_entry_id_is_held_and_a_healthy_entry_reconciles(
         self,
     ) -> None:
@@ -959,6 +986,93 @@ class PlatformReasonTest(GateTestCase):
         self.assertEqual(by_id[broken_id].reason, gate._MALFORMED)
         self.assertEqual(self.file_snapshot(), files_before)
 
+    def test_a_malformed_journal_size_is_held_before_any_write(self) -> None:
+        real = self.crash_move(
+            batch_id="batch-healthy-size",
+            rel="Archive/healthy-size.bin",
+            payload=b"healthy-size",
+        )
+        broken = self.insert_journal(
+            journal_id=903,
+            operation="move",
+            phase="prepared",
+            original_path=str(self.drive / "Archive" / "absent-size.bin"),
+            quarantine_path=str(
+                self.qroot / "batch-gate" / "Archive" / "absent-size.bin"
+            ),
+            batch_rel_path="Archive/absent-size.bin",
+            size_bytes="not-a-size",
+        )
+        before = self.connection.execute(
+            "SELECT * FROM quarantine_journal WHERE journal_id = ?",
+            (int(broken["journal_id"]),),
+        ).fetchone()
+        files_before = self.file_snapshot()
+
+        result = executor.reconcile_quarantine_journal(self.connection, now=NOW)
+
+        healthy = self.connection.execute(
+            "SELECT phase FROM quarantine_journal WHERE journal_id = ?",
+            (int(real["journal_id"]),),
+        ).fetchone()
+        self.assertEqual(healthy["phase"], "moved")
+        after = self.connection.execute(
+            "SELECT * FROM quarantine_journal WHERE journal_id = ?",
+            (int(broken["journal_id"]),),
+        ).fetchone()
+        # The malformed size must be refused before the needs_operator write.
+        self.assertEqual(after["phase"], "prepared")
+        self.assertIsNone(after["conflict_state"])
+        self.assertEqual(after["updated_at"], before["updated_at"])
+        by_id = {item.journal_id: item for item in result.items}
+        self.assertEqual(by_id[903].phase, "prepared")
+        self.assertEqual(by_id[903].conflict_state, "malformed_journal")
+        self.assertEqual(by_id[903].reason, gate._MALFORMED)
+        self.assertIsNone(by_id[903].size_bytes)
+        self.assertEqual(self.file_snapshot(), files_before)
+
+    def test_a_fractional_journal_size_is_held_before_any_write(self) -> None:
+        real = self.crash_move(
+            batch_id="batch-healthy-fraction",
+            rel="Archive/healthy-fraction.bin",
+            payload=b"healthy-fraction",
+        )
+        broken = self.insert_journal(
+            journal_id=904,
+            operation="move",
+            phase="prepared",
+            original_path=str(self.drive / "Archive" / "absent-fraction.bin"),
+            quarantine_path=str(
+                self.qroot / "batch-gate" / "Archive" / "absent-fraction.bin"
+            ),
+            batch_rel_path="Archive/absent-fraction.bin",
+            size_bytes=4.5,
+        )
+        before = self.connection.execute(
+            "SELECT * FROM quarantine_journal WHERE journal_id = ?",
+            (int(broken["journal_id"]),),
+        ).fetchone()
+
+        result = executor.reconcile_quarantine_journal(self.connection, now=NOW)
+
+        healthy = self.connection.execute(
+            "SELECT phase FROM quarantine_journal WHERE journal_id = ?",
+            (int(real["journal_id"]),),
+        ).fetchone()
+        self.assertEqual(healthy["phase"], "moved")
+        after = self.connection.execute(
+            "SELECT * FROM quarantine_journal WHERE journal_id = ?",
+            (int(broken["journal_id"]),),
+        ).fetchone()
+        # int(4.5) == 4 would let the broken entry write needs_operator; refuse it.
+        self.assertEqual(after["phase"], "prepared")
+        self.assertIsNone(after["conflict_state"])
+        self.assertEqual(after["updated_at"], before["updated_at"])
+        by_id = {item.journal_id: item for item in result.items}
+        self.assertEqual(by_id[904].phase, "prepared")
+        self.assertEqual(by_id[904].conflict_state, "malformed_journal")
+        self.assertEqual(by_id[904].reason, gate._MALFORMED)
+
 
 class PurgeGateTest(GateTestCase):
     def test_a_foreign_action_is_blocked_in_dry_and_approved_modes(self) -> None:
@@ -1051,6 +1165,92 @@ class PurgeGateTest(GateTestCase):
         self.assertTrue(Path(seeded["quarantine_path"]).exists())
         self.assertEqual(self.db_dump(), before)
         self.assertEqual(self.file_snapshot(), files_before)
+
+    def test_a_malformed_action_size_is_blocked_in_dry_and_approved_modes(self) -> None:
+        seeded = self.seed_action()
+        self.age_action(int(seeded["action_id"]))
+        self.corrupt_action_size(int(seeded["action_id"]), "not-a-size")
+        before = self.db_dump()
+        files_before = self.file_snapshot()
+
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run):
+                result = executor.purge_quarantine(
+                    self.connection,
+                    batch_id="batch-gate",
+                    older_than_days=30,
+                    confirm=True,
+                    dry_run=dry_run,
+                    now=NOW,
+                )
+                self.assertEqual(result.purged, 0)
+                self.assertEqual(result.items[0].status, "blocked")
+                self.assertEqual(
+                    result.items[0].reason,
+                    "quarantine action size is malformed; "
+                    "operator review required",
+                )
+                self.assertIsNone(result.items[0].size_bytes)
+                self.assertTrue(Path(seeded["quarantine_path"]).exists())
+
+        self.assertEqual(self.db_dump(), before)
+        self.assertEqual(self.file_snapshot(), files_before)
+
+    def test_a_fractional_action_size_is_not_truncated_into_a_purge(self) -> None:
+        seeded = self.seed_action()
+        self.age_action(int(seeded["action_id"]))
+        self.corrupt_action_size(int(seeded["action_id"]), 4.5)
+        # Keep the move journal coherent with the action so only the numeric
+        # contract stops int(4.5) from matching the four-byte source.
+        self.connection.execute(
+            "UPDATE quarantine_journal SET size_bytes = ? WHERE journal_id = ?",
+            (4.5, int(seeded["move"]["journal_id"])),
+        )
+        self.connection.commit()
+        before = self.db_dump()
+        files_before = self.file_snapshot()
+
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run):
+                result = executor.purge_quarantine(
+                    self.connection,
+                    batch_id="batch-gate",
+                    older_than_days=30,
+                    confirm=True,
+                    dry_run=dry_run,
+                    now=NOW,
+                )
+                self.assertEqual(result.purged, 0)
+                self.assertEqual(result.items[0].status, "blocked")
+                # int(4.5) == 4 matches the real file; refuse instead of deleting it.
+                self.assertEqual(
+                    result.items[0].reason,
+                    "quarantine action size is malformed; "
+                    "operator review required",
+                )
+                self.assertIsNone(result.items[0].size_bytes)
+                self.assertTrue(Path(seeded["quarantine_path"]).exists())
+
+        self.assertEqual(self.db_dump(), before)
+        self.assertEqual(self.file_snapshot(), files_before)
+
+    def test_purge_inventory_scope_refuses_a_malformed_action_size(self) -> None:
+        seeded = self.seed_action()
+        self.corrupt_action_size(int(seeded["action_id"]), "not-a-size")
+        action = self.connection.execute(
+            "SELECT * FROM quarantine_actions WHERE action_id = ?",
+            (int(seeded["action_id"]),),
+        ).fetchone()
+
+        scope, detail, file_id = journal_purge._purge_file_inventory_scope(
+            self.connection, action
+        )
+
+        # The public purge path blocks earlier; this locks the shared contract
+        # at the internal boundary instead of leaving a raw int() truncation.
+        self.assertEqual(scope, "ambiguous")
+        self.assertEqual(detail, "quarantine action size is malformed")
+        self.assertEqual(file_id, int(seeded["file_id"]))
 
     def test_a_disagreeing_history_blocks_before_any_file_access(self) -> None:
         seeded = self.seed_action()
