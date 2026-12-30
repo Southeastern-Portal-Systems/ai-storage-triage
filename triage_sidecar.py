@@ -63,6 +63,7 @@ from typing import Any, Iterator
 
 import triage_guardrails as guardrails
 import triage_identity as identity
+import triage_path_kind as path_kind
 import triage_platform as platform
 import triage_schema as schema
 from triage_executor_paths import validate_batch_id
@@ -93,8 +94,6 @@ _SELECT_SQL = (
     "SELECT f.file_id, f.scan_run_id, f.drive_serial, f.rel_path, f.abs_path, "
     "       f.size_bytes, f.mtime_utc, f.ctime_utc, f.inode_id, f.nlink, "
     "       f.full_hash, f.content_generation, "
-    "       (SELECT sr.platform FROM scan_runs sr "
-    "        WHERE sr.run_id = f.scan_run_id) AS scan_platform, "
     "       d.decision_id, d.verdict, d.confidence, d.category, "
     "       d.decision_source, d.status AS decision_status, "
     "       d.source_content_generation, d.source_content_identity, "
@@ -437,22 +436,12 @@ def _artifact_snapshot_ids(
     return ids
 
 
-def _scan_platform_kind(value: Any) -> str:
-    """Resolve a stored ``scan_runs.platform`` the way D2-A does."""
-
-    if not isinstance(value, str) or not value:
-        return platform.PLATFORM_WINDOWS
-    if value not in (platform.PLATFORM_WINDOWS, platform.PLATFORM_POSIX):
-        raise platform.PlatformError(f"unsupported scan platform: {value!r}")
-    return value
-
-
-def _volume_serial_kind(value: Any, scan_platform: Any) -> str | None:
+def _volume_serial_kind(value: Any, platform_kind: str) -> str | None:
     """Return the §2.4 discriminator for one artifact entry's volume serial."""
 
     if not isinstance(value, str) or not value:
         return None
-    if _scan_platform_kind(scan_platform) == platform.PLATFORM_WINDOWS:
+    if platform_kind == platform.PLATFORM_WINDOWS:
         return "volume-serial"
     return "fs-uuid"
 
@@ -462,6 +451,7 @@ def _artifact(
     *,
     root: str | None,
     db_snapshot_id: str,
+    platform_kind: str,
 ) -> dict[str, Any]:
     decision = _decision_view(row)
     quarantine_status = row["quarantine_status"]
@@ -483,7 +473,7 @@ def _artifact(
     return {
         "raw_path": guardrails.redact_text(_display_path(row, root)),
         "volume_serial": volume_serial,
-        "volume_serial_kind": _volume_serial_kind(raw_serial, row["scan_platform"]),
+        "volume_serial_kind": _volume_serial_kind(raw_serial, platform_kind),
         "size_bytes": _as_int(row["size_bytes"]),
         "sha256": (
             guardrails.redact_text(raw_hash) if raw_hash is not None else None
@@ -546,6 +536,7 @@ def _collect_artifacts(
     sql = f"{sql}{_ORDER_BY}"
 
     artifacts: list[dict[str, Any]] = []
+    kinds: dict[int, str] = {}
     cursor = connection.execute(sql, params)
     try:
         for row in cursor:
@@ -566,8 +557,23 @@ def _collect_artifacts(
                 for anchor in anchors
             ):
                 continue
+            run_id = _as_int(row["scan_run_id"])
+            if run_id is None:
+                platform_kind = platform.PLATFORM_WINDOWS
+            else:
+                platform_kind = kinds.get(run_id)
+                if platform_kind is None:
+                    platform_kind = path_kind.resolve_run_platform(
+                        connection, run_id
+                    ).kind
+                    kinds[run_id] = platform_kind
             artifacts.append(
-                _artifact(row, root=root, db_snapshot_id=db_snapshot_id)
+                _artifact(
+                    row,
+                    root=root,
+                    db_snapshot_id=db_snapshot_id,
+                    platform_kind=platform_kind,
+                )
             )
     finally:
         cursor.close()

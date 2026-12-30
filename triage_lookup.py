@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 import triage_guardrails as guardrails
+import triage_path_kind as path_kind
 import triage_platform as platform
 import triage_schema as schema
 
@@ -99,8 +100,8 @@ def resolve_platform_kind(
     """The collation kind a read surface must use (D2-C).
 
     An explicit ``platform_kind`` wins.  Otherwise the recorded inventory decides:
-    the newest ``scan_runs.platform``, with ``NULL`` resolving to ``windows`` (D2-A)
-    and an unrecognised stored value failing closed exactly like the v5 triggers.
+    the newest run through the shared resolver, which reads the column, then
+    ``roots_json``, then path evidence, and only then defaults to ``windows``.
     """
 
     if platform_kind is not None:
@@ -112,16 +113,7 @@ def resolve_platform_kind(
                 f"unsupported platform kind: {platform_kind!r}"
             )
         return platform_kind
-    row = connection.execute(
-        "SELECT platform FROM scan_runs "
-        "ORDER BY COALESCE(finished_at, started_at) DESC, run_id DESC LIMIT 1"
-    ).fetchone()
-    stored = None if row is None else row[0]
-    if stored is None:
-        return platform.PLATFORM_WINDOWS
-    if stored not in (platform.PLATFORM_WINDOWS, platform.PLATFORM_POSIX):
-        raise platform.PlatformError(f"unsupported scan platform: {stored!r}")
-    return str(stored)
+    return path_kind.latest_run_platform(connection).kind
 
 
 _SELECT_SQL = (
