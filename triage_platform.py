@@ -99,6 +99,7 @@ class RootScope:
     nested_mounts: tuple[MountRecord, ...]
     serial: str | None
     kind: str
+    fs_root: str | None = None
 
 
 @dataclass(frozen=True)
@@ -674,7 +675,7 @@ class LinuxProfile:
         serial, _label = self._lookup_serial(device)
         return RootScope(
             target, mount.mount_point, mount.mount_id, device, nested, serial,
-            PLATFORM_POSIX,
+            PLATFORM_POSIX, mount.fs_root,
         )
 
     def check_entry(
