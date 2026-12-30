@@ -26,6 +26,7 @@ import triage_identity as identity
 import triage_platform
 import triage_scan_identity as scan_identity
 import triage_scanner as scanner
+import triage_scanner_mounts as scanner_mounts
 import triage_schema as schema
 from tests.helpers import (
     DUPLICATE_PAYLOAD,
@@ -1998,7 +1999,9 @@ class ScannerBindingRemediationTest(DatabaseTestCase):
                 scanner.InventoryScanner, "_real_mount_table", lambda self: True
             ),
         ):
-            selected, bindings, volumes = inventory._prepare_roots([parent, child])
+            selected, bindings, volumes = scanner_mounts._prepare_roots(
+                inventory, [parent, child]
+            )
 
         # The child shares the parent's mount, so ``select_roots`` drops it and
         # the refusal must not see it: only the surviving root can alias.
@@ -3461,6 +3464,68 @@ def foreign_platform_kind() -> str:
     if triage_platform.platform_kind() == triage_platform.PLATFORM_WINDOWS:
         return triage_platform.PLATFORM_POSIX
     return triage_platform.PLATFORM_WINDOWS
+
+
+class ScannerHelperExtractionTest(DatabaseTestCase):
+    """R1c follow-up: the mount/chunk helpers have exactly one owner.
+
+    The helpers moved to :mod:`triage_scanner_mounts`; the four policy hooks that
+    a test overrides or patches (``_mount_gate_enabled``, ``_real_mount_table``,
+    ``_live_points``, ``_points_unstable``) must stay on the scanner, because a
+    free function cannot be reached by ``mock.patch.object`` or a subclass.
+    """
+
+    MOVED = (
+        "_prepare_roots",
+        "_root_entry",
+        "_start_binding",
+        "_binding_volume",
+        "_safe_volume",
+        "_resume_bindings",
+        "_validated_resume_volumes",
+        "_recorded_binding_matches",
+        "_entries_match_roots",
+        "_allows_mount_entry",
+        "_abandon_unstable_root",
+        "_skipped_subtree",
+        "_roll_back_chunk",
+        "_at_or_below",
+        "_dedupe_roots",
+        "_binding_entry_fields",
+        "_stored_device_matches",
+        "_snapshot_counters",
+        "_restore_counters",
+    )
+    SEAMS = ("_mount_gate_enabled", "_real_mount_table", "_live_points", "_points_unstable")
+
+    def test_each_moved_helper_has_one_owner(self) -> None:
+        for name in self.MOVED:
+            self.assertNotIn(name, vars(scanner.InventoryScanner), name)
+            self.assertTrue(callable(getattr(scanner_mounts, name)), name)
+
+    def test_policy_seams_stay_on_the_scanner(self) -> None:
+        for name in self.SEAMS:
+            self.assertIn(name, vars(scanner.InventoryScanner), name)
+            self.assertFalse(hasattr(scanner_mounts, name), name)
+
+    def test_public_names_are_the_same_objects(self) -> None:
+        self.assertIs(scanner.ScanResumeError, scanner_mounts.ScanResumeError)
+        self.assertIs(scanner.VolumeIdentity, scanner_mounts.VolumeIdentity)
+        self.assertIs(scanner._NO_VOLUME, scanner_mounts._NO_VOLUME)
+
+    def test_mount_module_imports_no_scanner_state_at_run_time(self) -> None:
+        # A run-time import of ``triage_scanner`` would be circular; only the
+        # annotation-only import under ``TYPE_CHECKING`` may exist.
+        self.assertNotIn("triage_scanner", vars(scanner_mounts))
+        self.assertNotIn("ScanStats", vars(scanner_mounts))
+
+    def test_both_modules_stay_within_their_line_bounds(self) -> None:
+        scanner_lines = len(Path(scanner.__file__).read_text(encoding="utf-8").splitlines())
+        module_lines = len(
+            Path(scanner_mounts.__file__).read_text(encoding="utf-8").splitlines()
+        )
+        self.assertLessEqual(scanner_lines, 1909)
+        self.assertLess(module_lines, 800)
 
 
 if __name__ == "__main__":
