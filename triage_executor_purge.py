@@ -35,12 +35,18 @@ from triage_executor_paths import (
     validate_batch_id,
 )
 from triage_executor_platform import (
+    _int_or_none,
     action_footprint,
     action_history_reason,
     action_platform_reason,
     blocking_journal_index,
     footprint_blocked,
 )
+
+_MALFORMED_ACTION = (
+    "quarantine action identity is malformed; operator review required"
+)
+
 
 def purge_quarantine(
     connection: sqlite3.Connection,
@@ -104,6 +110,16 @@ def _purge_item(
     )
 
 
+def _mark_action_missing(connection: sqlite3.Connection, action_id: int) -> None:
+    """Record that a quarantined source disappeared during an approved pass."""
+    with schema.durable_write(connection):
+        with connection:
+            connection.execute(
+                "UPDATE quarantine_actions SET status = 'missing' WHERE action_id = ?",
+                (action_id,),
+            )
+
+
 def _purge_quarantine_locked(
     connection: sqlite3.Connection,
     *,
@@ -161,9 +177,12 @@ def _purge_quarantine_locked(
     items: list[QuarantineItem] = []
 
     for row in rows:
-        action_id = int(row["action_id"])
+        action_id = _int_or_none(row["action_id"])
+        file_id = _int_or_none(row["file_id"])
+        if action_id is None or (row["file_id"] is not None and file_id is None):
+            items.append(_purge_item(row, file_id, "blocked", _MALFORMED_ACTION))
+            continue
         size = int(row["size_bytes"] or 0)
-        file_id = int(row["file_id"]) if row["file_id"] is not None else None
         platform_reason = action_platform_reason(connection, row)
         if platform_reason:
             items.append(
@@ -227,13 +246,7 @@ def _purge_quarantine_locked(
                     _purge_item(row, file_id, "missing", reason, original, source)
                 )
                 if approved:
-                    with schema.durable_write(connection):
-                        with connection:
-                            connection.execute(
-                                "UPDATE quarantine_actions SET status = 'missing' "
-                                "WHERE action_id = ?",
-                                (action_id,),
-                            )
+                    _mark_action_missing(connection, action_id)
                 continue
             reason = "quarantined path blocked: " + source_result.reason
             items.append(_purge_item(row, file_id, "blocked", reason, original, source))
@@ -245,13 +258,7 @@ def _purge_quarantine_locked(
             reason = "quarantined file is no longer present"
             items.append(_purge_item(row, file_id, "missing", reason, original, source))
             if approved:
-                with schema.durable_write(connection):
-                    with connection:
-                        connection.execute(
-                            "UPDATE quarantine_actions SET status = 'missing' "
-                            "WHERE action_id = ?",
-                            (action_id,),
-                        )
+                _mark_action_missing(connection, action_id)
             continue
         except OSError:
             reason = "quarantined path is not readable"

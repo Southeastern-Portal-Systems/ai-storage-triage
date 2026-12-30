@@ -300,7 +300,9 @@ def is_host_file(connection: sqlite3.Connection, file_id: int | None) -> bool:
 
 def linkage_conflict_reason(connection: sqlite3.Connection, journal: sqlite3.Row) -> str:
     """The linkage refusal for one active journal entry, or ``""``."""
-    malformed = journal_identity_reason(journal)
+    malformed = journal_identity_reason(journal) or decision_identity_reason(
+        connection, journal["decision_id"]
+    )
     if malformed:
         return malformed
     action = _action_row(connection, journal["action_id"])
