@@ -34,6 +34,14 @@ ITEM_STATUSES: tuple[str, ...] = (
     "purged",
 )
 
+# Journal phases that still mean "interrupted": reconciliation leaves an entry in
+# its active phase when a preflight hold blocks it, so it is reported as unwritten.
+# These keys mirror ``_JOURNAL_ACTIVE_PHASES`` in
+# ``triage_executor_journal_reconcile`` (locked by a test against drift).
+UNWRITTEN_PHASES: frozenset[str] = frozenset(
+    {"prepared", "rollback_prepared", "purge_prepared"}
+)
+
 @dataclass(frozen=True)
 class FileIdentity:
     """Handle-validated identity for a mutation source or destination."""
@@ -124,10 +132,20 @@ class JournalReconciliationResult:
     def needs_operator(self) -> int:
         return self._count("needs_operator")
 
+    @property
+    def unwritten_items(self) -> tuple[JournalReconciliationItem, ...]:
+        """Entries reconciliation left in an active phase (held, not written)."""
+        return tuple(item for item in self.items if item.phase in UNWRITTEN_PHASES)
+
+    @property
+    def unwritten(self) -> int:
+        return len(self.unwritten_items)
+
     def as_dict(self) -> dict[str, Any]:
         counts = {
             "processed": len(self.items),
             "needs_operator": self.needs_operator,
+            "unwritten": self.unwritten,
             "aborted": self._count("aborted"),
             "moved": self._count("moved"),
             "rollback_blocked": self._count("rollback_blocked"),

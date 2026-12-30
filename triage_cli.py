@@ -742,14 +742,28 @@ def _run_reconcile(args: argparse.Namespace, config: dict[str, Any]) -> int:
     finally:
         connection.close()
     _print(result.as_dict())
+    exit_code = 0
+    if result.unwritten:
+        held = ", ".join(
+            f"journal_id {item.journal_id} ({item.conflict_state or 'held'})"
+            for item in result.unwritten_items
+        )
+        noun = "entry" if result.unwritten == 1 else "entries"
+        print(
+            f"reconciliation left {result.unwritten} journal {noun} unwritten: "
+            f"{held}; review the reported conflict_state before retrying "
+            "affected paths",
+            file=sys.stderr,
+        )
+        exit_code = 1
     if result.needs_operator:
         print(
             "reconciliation left conflict(s) in needs_operator; review the journal "
             "before retrying affected paths",
             file=sys.stderr,
         )
-        return 1
-    return 0
+        exit_code = 1
+    return exit_code
 
 
 def _run_batches(args: argparse.Namespace, config: dict[str, Any]) -> int:

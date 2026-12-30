@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import hashlib
+import io
+import json
 import os
 import sqlite3
 import tempfile
@@ -12,9 +15,11 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
+import triage_cli as cli
 import triage_executor as executor
 import triage_executor_journal_purge as journal_purge
 import triage_executor_journal_reconcile as reconcile
+import triage_executor_models as models
 import triage_executor_platform as gate
 import triage_identity as identity
 import triage_platform as platform
@@ -1872,6 +1877,60 @@ class ReconcilePreflightTest(GateTestCase):
         self.assertTrue(Path(seeded["quarantine_path"]).exists())
         self.assertEqual(self.db_dump(), before)
         self.assertEqual(self.file_snapshot(), files_before)
+
+
+class ReconcileCommandTest(GateTestCase):
+    """Slice R2d: the reconcile command reports entries it left unwritten."""
+
+    def run_reconcile(self) -> tuple[int, str, str]:
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = cli.main(["reconcile", "--db", str(self.db_path)])
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_held_entries_are_reported_and_the_command_returns_1(self) -> None:
+        for journal_id in (10, 20):
+            self.insert_journal(journal_id=journal_id)
+
+        code, stdout, stderr = self.run_reconcile()
+
+        self.assertEqual(code, 1, stderr)
+        payload = json.loads(stdout)
+        self.assertEqual(payload["counts"]["unwritten"], 2)
+        self.assertEqual(payload["counts"]["needs_operator"], 0)
+        self.assertEqual(
+            {item["conflict_state"] for item in payload["items"]},
+            {"overlapping_entry"},
+        )
+        self.assertIn("left 2 journal entries unwritten", stderr)
+        self.assertIn("journal_id 10 (overlapping_entry)", stderr)
+        self.assertIn("journal_id 20 (overlapping_entry)", stderr)
+        phases = self.connection.execute(
+            "SELECT journal_id, phase FROM quarantine_journal ORDER BY journal_id"
+        ).fetchall()
+        self.assertEqual(
+            [(int(row["journal_id"]), str(row["phase"])) for row in phases],
+            [(10, "prepared"), (20, "prepared")],
+        )
+
+    def test_a_written_entry_returns_0_without_unwritten_entries(self) -> None:
+        self.write("Archive/aged.bin", b"aged")
+        self.insert_journal(journal_id=7)
+
+        code, stdout, stderr = self.run_reconcile()
+
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(stderr, "")
+        payload = json.loads(stdout)
+        self.assertEqual(payload["counts"]["unwritten"], 0)
+        self.assertEqual(payload["counts"]["aborted"], 1)
+        self.assertEqual(payload["items"][0]["phase"], "aborted")
+
+    def test_unwritten_phases_match_the_active_journal_phases(self) -> None:
+        self.assertEqual(
+            set(models.UNWRITTEN_PHASES), set(reconcile._JOURNAL_ACTIVE_PHASES)
+        )
 
 
 if __name__ == "__main__":
