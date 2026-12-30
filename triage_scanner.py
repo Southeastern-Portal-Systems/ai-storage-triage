@@ -1608,12 +1608,18 @@ class InventoryScanner:
                 self._update_file(existing, record, run_id)
                 stats.updated += 1
         except sqlite3.IntegrityError:
-            stats.errors += 1
+            # Part of this entry may already have been written — a file row's new
+            # hash or generation, or one half of a swapped pair — so counting the
+            # error and carrying on would commit that partial reset with the chunk.
+            # Re-raise instead: the chunk savepoint rolls back as a unit, ``scan()``
+            # fails the run, and the next run resumes from the last committed
+            # checkpoint (R1d review, HIGH: partial reset can commit).
             logger.warning(
-                "conflicting inventory row for volume %s path %s",
+                "conflicting inventory row for volume %s path %s; chunk rolled back",
                 guardrails.redact_text(str(record.drive_serial)),
                 guardrails.redact_text(str(record.rel_path)),
             )
+            raise
 
     # -- persistence ------------------------------------------------------- #
 

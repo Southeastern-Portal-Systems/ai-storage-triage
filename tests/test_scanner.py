@@ -3283,8 +3283,12 @@ class _MappedPosixProfile:
 class ScannerRebindReconciliationTest(DatabaseTestCase):
     """M2 R1d: a rebound path inherits nothing, and history gates reconciliation.
 
-    Each test fails on ``fa28258``: a rebind kept its hashes and approval, and a
-    row was marked ``missing`` whenever its mount identity could not be proven.
+    Of the nine behaviour tests added with R1d, seven fail on ``fa28258``: a rebind
+    kept its hashes and approval, and a row was marked ``missing`` whenever its
+    mount identity could not be proven.  Two are safe-direction guards that pass on
+    both sides by design.  The two fault-injection tests added in the R1d
+    remediation fail on ``89cea3f`` (the partial reset committed) and pass only with
+    the chunk rollback.
     """
 
     def make_root(self, name: str) -> Path:
@@ -3333,6 +3337,35 @@ class ScannerRebindReconciliationTest(DatabaseTestCase):
         )
         self.assertTrue(rows, "no decision for the file")
         return rows[0]
+
+    def file_state(self) -> dict[str, tuple[int, str, str, int, str]]:
+        """The identity columns a rebind owns, keyed by absolute path."""
+
+        return {
+            str(row["abs_path"]): (
+                int(row["file_id"]),
+                str(row["path_key"]),
+                str(row["rel_path_key"]),
+                int(row["scan_run_id"]),
+                str(row["status"]),
+            )
+            for row in self.rows("SELECT * FROM files")
+        }
+
+    def fail_decision_update(self, file_id: int) -> None:
+        """Make every decision update for one row raise, as a constraint would.
+
+        ``RAISE(ABORT)`` fails the statement exactly like a violated constraint and
+        leaves the surrounding ``scan_chunk`` savepoint intact, so the scanner's own
+        rollback path is what gets exercised.
+        """
+
+        self.connection.execute(
+            "CREATE TRIGGER fail_decision_update BEFORE UPDATE ON triage_decisions "
+            f"WHEN OLD.file_id = {int(file_id)} "
+            "BEGIN SELECT RAISE(ABORT, 'injected decision failure'); END"
+        )
+        self.connection.commit()
 
     def test_a_rebound_path_clears_hashes_and_resets_every_decision(self) -> None:
         root = self.make_root("rebind")
@@ -3435,30 +3468,27 @@ class ScannerRebindReconciliationTest(DatabaseTestCase):
     def test_two_swapped_binds_reset_both_rows_and_skip_reconciliation(self) -> None:
         mount_a = self.make_root("swap-a")
         mount_b = self.make_root("swap-b")
+        control = self.make_root("swap-control")
         for mount in (mount_a, mount_b):
             (mount / "report.txt").write_text(f"{mount.name}\n", encoding="utf-8")
         gone = mount_a / "gone.txt"
         gone.write_text("gone\n", encoding="utf-8")
+        control_gone = control / "control-gone.txt"
+        control_gone.write_text("control\n", encoding="utf-8")
         first = scanner.InventoryScanner(
             self.connection,
             profile=_MappedPosixProfile(
                 {
                     str(mount_a): ("/a", "UUID-SWAP"),
                     str(mount_b): ("/b", "UUID-SWAP"),
+                    # An unaffected third root: same binding in both passes, with its
+                    # own deleted file behind a fully annotated history.
+                    str(control): ("/c", "UUID-CONTROL"),
                 }
             ),
-        ).scan([mount_a, mount_b])
-        self.assertEqual(first.inserted, 3)
-        before = {
-            str(row["abs_path"]): (
-                int(row["file_id"]),
-                str(row["path_key"]),
-                str(row["rel_path_key"]),
-                int(row["scan_run_id"]),
-                str(row["status"]),
-            )
-            for row in self.rows("SELECT * FROM files")
-        }
+        ).scan([mount_a, mount_b, control])
+        self.assertEqual(first.inserted, 4)
+        before = self.file_state()
         first_id = before[str(mount_a / "report.txt")][0]
         second_id = before[str(mount_b / "report.txt")][0]
         self.set_decision(first_id, source="operator", status="applied")
@@ -3468,6 +3498,7 @@ class ScannerRebindReconciliationTest(DatabaseTestCase):
         )
         self.connection.commit()
         gone.unlink()
+        control_gone.unlink()
 
         swapped = scanner.InventoryScanner(
             self.connection,
@@ -3475,38 +3506,31 @@ class ScannerRebindReconciliationTest(DatabaseTestCase):
                 {
                     str(mount_a): ("/b", "UUID-SWAP"),
                     str(mount_b): ("/a", "UUID-SWAP"),
+                    str(control): ("/c", "UUID-CONTROL"),
                 }
             ),
-        ).scan([mount_a, mount_b])
+        ).scan([mount_a, mount_b, control])
 
         self.assertEqual(swapped.errors, 2)
         self.assertEqual(swapped.updated, 0)
         self.assertEqual(swapped.inserted, 0)
         self.assertEqual(swapped.missing_marked, 0)
-        after = {
-            str(row["abs_path"]): (
-                int(row["file_id"]),
-                str(row["path_key"]),
-                str(row["rel_path_key"]),
-                int(row["scan_run_id"]),
-                str(row["status"]),
-            )
-            for row in self.rows("SELECT * FROM files")
-        }
+        # The control root kept its binding and `control-gone.txt` carries a fully
+        # annotated history, so only the run-wide error suppression keeps that row
+        # active.  The settled pass at the end proves the proof chain otherwise holds.
+        self.assertEqual(self.file_row("control-gone.txt")["status"], "active")
+        after = self.file_state()
         self.assertEqual(after, before)
         self.assertEqual(self.file_row("gone.txt")["status"], "active")
         roots_json = self.rows(
             "SELECT roots_json FROM scan_runs WHERE run_id = ?", (first.run_id,)
         )[0]["roots_json"]
-        for abs_path, (file_id, _key, rel_path_key, _run, _status) in after.items():
-            row = self.rows(
-                "SELECT rel_path FROM files WHERE file_id = ?", (file_id,)
-            )[0]
+        for row in self.rows("SELECT abs_path, rel_path, rel_path_key FROM files"):
             self.assertEqual(
                 scan_identity.historical_rel_key(
-                    roots_json, abs_path, str(row["rel_path"])
+                    roots_json, str(row["abs_path"]), str(row["rel_path"])
                 ),
-                rel_path_key,
+                row["rel_path_key"],
             )
         for file_id in (first_id, second_id):
             row = self.rows(
@@ -3522,6 +3546,130 @@ class ScannerRebindReconciliationTest(DatabaseTestCase):
             self.assertEqual(decision["status"], "pending")
             self.assertEqual(decision["decision_source"], "rule")
             self.assertIsNone(decision["source_content_identity"])
+
+        # Same tree with no swap: the run error is gone, the control root's proof
+        # holds, and reconciliation marks both deleted files missing.  This is what
+        # the active control row above is measuring: suppression, not a broken proof.
+        settled = scanner.InventoryScanner(
+            self.connection,
+            profile=_MappedPosixProfile(
+                {
+                    str(mount_a): ("/a", "UUID-SWAP"),
+                    str(mount_b): ("/b", "UUID-SWAP"),
+                    str(control): ("/c", "UUID-CONTROL"),
+                }
+            ),
+        ).scan([mount_a, mount_b, control])
+        self.assertEqual(settled.errors, 0)
+        self.assertEqual(settled.missing_marked, 2)
+        for name in ("gone.txt", "control-gone.txt"):
+            self.assertEqual(self.file_row(name)["status"], "missing")
+
+    def test_a_failed_rebind_reset_rolls_the_inventory_back(self) -> None:
+        root = self.make_root("rebind-fault")
+        (root / "report.txt").write_text("report\n", encoding="utf-8")
+        first = scanner.InventoryScanner(
+            self.connection,
+            profile=_MappedPosixProfile({str(root): ("/a", "UUID-FAULT")}),
+        ).scan([root])
+        file_id = int(self.file_row("report.txt")["file_id"])
+        self.set_decision(file_id, source="operator", status="applied")
+        self.connection.execute(
+            "UPDATE files SET partial_hash = 'partial', full_hash = 'full'"
+        )
+        self.connection.commit()
+        self.fail_decision_update(file_id)
+
+        with self.assertRaises(sqlite3.IntegrityError):
+            scanner.InventoryScanner(
+                self.connection,
+                profile=_MappedPosixProfile({str(root): ("/c", "UUID-FAULT")}),
+            ).scan([root])
+
+        # The rebind's file UPDATE landed before the decision reset failed; the
+        # chunk savepoint must take it back with the decision.
+        row = self.file_row("report.txt")
+        self.assertEqual(row["rel_path_key"], "a/report.txt")
+        self.assertEqual(row["content_generation"], 1)
+        self.assertEqual(row["partial_hash"], "partial")
+        self.assertEqual(row["full_hash"], "full")
+        self.assertEqual(row["scan_run_id"], first.run_id)
+        decision = self.decision_for(file_id)
+        self.assertEqual(decision["verdict"], "quarantine")
+        self.assertEqual(decision["status"], "applied")
+        self.assertEqual(decision["decision_source"], "operator")
+        self.assertEqual(
+            self.rows("SELECT status FROM scan_runs ORDER BY run_id")[-1]["status"],
+            "failed",
+        )
+
+    def test_a_failed_swap_reset_rolls_both_rows_back(self) -> None:
+        mount_a = self.make_root("swap-fault-a")
+        mount_b = self.make_root("swap-fault-b")
+        for mount in (mount_a, mount_b):
+            (mount / "report.txt").write_text(f"{mount.name}\n", encoding="utf-8")
+        first = scanner.InventoryScanner(
+            self.connection,
+            profile=_MappedPosixProfile(
+                {
+                    str(mount_a): ("/a", "UUID-FAULT"),
+                    str(mount_b): ("/b", "UUID-FAULT"),
+                }
+            ),
+        ).scan([mount_a, mount_b])
+        first_id = int(
+            self.rows(
+                "SELECT file_id FROM files WHERE abs_path = ?",
+                (str(mount_a / "report.txt"),),
+            )[0]["file_id"]
+        )
+        second_id = int(
+            self.rows(
+                "SELECT file_id FROM files WHERE abs_path = ?",
+                (str(mount_b / "report.txt"),),
+            )[0]["file_id"]
+        )
+        self.assertLess(first_id, second_id)
+        self.set_decision(first_id, source="operator", status="applied")
+        self.set_decision(second_id, source="llm", status="dismissed")
+        self.connection.execute(
+            "UPDATE files SET partial_hash = 'partial', full_hash = 'full'"
+        )
+        self.connection.commit()
+        # ``_reset_swapped_paths`` resets the lower id first, so the trigger fires
+        # after one row is fully reset: the chunk must still roll both rows back.
+        self.fail_decision_update(second_id)
+
+        with self.assertRaises(sqlite3.IntegrityError):
+            scanner.InventoryScanner(
+                self.connection,
+                profile=_MappedPosixProfile(
+                    {
+                        str(mount_a): ("/b", "UUID-FAULT"),
+                        str(mount_b): ("/a", "UUID-FAULT"),
+                    }
+                ),
+            ).scan([mount_a, mount_b])
+
+        for file_id, source, status in (
+            (first_id, "operator", "applied"),
+            (second_id, "llm", "dismissed"),
+        ):
+            row = self.rows(
+                "SELECT * FROM files WHERE file_id = ?", (file_id,)
+            )[0]
+            self.assertEqual(row["content_generation"], 1)
+            self.assertEqual(row["partial_hash"], "partial")
+            self.assertEqual(row["full_hash"], "full")
+            self.assertEqual(row["scan_run_id"], first.run_id)
+            decision = self.decision_for(file_id)
+            self.assertEqual(decision["verdict"], "quarantine")
+            self.assertEqual(decision["status"], status)
+            self.assertEqual(decision["decision_source"], source)
+        self.assertEqual(
+            self.rows("SELECT status FROM scan_runs ORDER BY run_id")[-1]["status"],
+            "failed",
+        )
 
     def test_a_mount_that_moves_before_reconciliation_never_marks_missing(
         self,
