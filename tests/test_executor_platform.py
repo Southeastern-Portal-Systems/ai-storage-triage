@@ -1477,6 +1477,151 @@ class PurgeGateTest(GateTestCase):
         self.assertEqual(file_row["status"], "missing")
 
 
+class ExecutorSizeGateTest(GateTestCase):
+    """R2a: one malformed stored inventory size must never abort a pass."""
+
+    def corrupt_file_size(self, file_id: int, value: object) -> None:
+        """Simulate a hand-edited inventory size; SQLite keeps text under the check."""
+        self.connection.execute(
+            "UPDATE files SET size_bytes = ? WHERE file_id = ?",
+            (value, int(file_id)),
+        )
+        self.connection.commit()
+
+    def test_a_malformed_inventory_size_blocks_in_dry_and_approved_modes(
+        self,
+    ) -> None:
+        cases = (
+            ("nonnumeric text", "not-a-size"),
+            ("infinite real", float("inf")),
+            ("out-of-range digits", "9" * 40),
+        )
+        for index, (label, stored) in enumerate(cases):
+            with self.subTest(size=label):
+                payload = b"payload"
+                path = self.write(f"Archive/overflow-{index}.bin", payload)
+                file_id = self.add_file(path, size_bytes=len(payload))
+                self.add_decision(file_id)
+                self.corrupt_file_size(file_id, stored)
+                files_before = self.file_snapshot()
+
+                for dry_run in (True, False):
+                    with self.subTest(size=label, dry_run=dry_run):
+                        result = executor.execute_quarantine(
+                            self.connection,
+                            dry_run=dry_run,
+                            drive_root=self.drive,
+                            batch_id=f"batch-size-gate-{index}",
+                            now=NOW,
+                        )
+                        self.assertEqual(result.blocked, 1)
+                        self.assertEqual(result.moved, 0)
+                        self.assertEqual(result.items[0].status, "blocked")
+                        self.assertEqual(
+                            result.items[0].reason,
+                            "inventory size is malformed; "
+                            "operator review required",
+                        )
+                        self.assertIsNone(result.items[0].size_bytes)
+                        self.assertTrue(path.exists())
+                        self.assertEqual(path.read_bytes(), payload)
+
+                self.assertEqual(self.file_snapshot(), files_before)
+                self.assertEqual(self.count_rows("quarantine_actions"), 0)
+                self.assertEqual(self.count_rows("quarantine_journal"), 0)
+                decision = self.connection.execute(
+                    "SELECT status FROM triage_decisions WHERE file_id = ?",
+                    (int(file_id),),
+                ).fetchone()
+                # Only an approved pass may record the guardrail block.
+                self.assertEqual(decision["status"], "blocked_by_guardrail")
+
+    def test_a_fractional_inventory_size_is_not_truncated_into_a_move(self) -> None:
+        payload = b"AAAA"
+        path = self.write("Archive/fractional-size.bin", payload)
+        file_id = self.add_file(path, size_bytes=len(payload))
+        self.add_decision(file_id)
+        self.corrupt_file_size(file_id, 4.5)
+        files_before = self.file_snapshot()
+
+        result = executor.execute_quarantine(
+            self.connection,
+            dry_run=True,
+            drive_root=self.drive,
+            batch_id="batch-size-gate",
+            now=NOW,
+        )
+
+        # int(4.5) == 4 would match the four-byte file; the gate must refuse it.
+        self.assertEqual(result.blocked, 1)
+        self.assertEqual(
+            result.items[0].reason,
+            "inventory size is malformed; operator review required",
+        )
+        self.assertIsNone(result.items[0].size_bytes)
+        self.assertTrue(path.exists())
+        self.assertEqual(self.file_snapshot(), files_before)
+
+    def test_a_malformed_sibling_size_blocks_the_group_survivor_check(self) -> None:
+        payload = b"AAAA"
+        full_hash = hashlib.sha256(payload).hexdigest()
+        candidate = self.write("Archive/group-candidate.bin", payload)
+        sibling = self.write("Archive/group-sibling.bin", payload)
+        candidate_id = insert_file_row(
+            self.connection,
+            candidate,
+            run_id=self.run_id,
+            size_bytes=len(payload),
+            full_hash=full_hash,
+            drive_serial="FAKE-D",
+        )
+        sibling_id = insert_file_row(
+            self.connection,
+            sibling,
+            run_id=self.run_id,
+            size_bytes=len(payload),
+            full_hash=full_hash,
+            drive_serial="FAKE-D",
+        )
+        cursor = self.connection.execute(
+            "INSERT INTO duplicate_groups ("
+            "full_hash, size_bytes, file_count, reclaimable_bytes, "
+            "created_at, updated_at) VALUES (?, ?, 2, ?, ?, ?)",
+            (full_hash, len(payload), len(payload), NOW_ISO, NOW_ISO),
+        )
+        self.connection.commit()
+        group_id = cursor.lastrowid
+        decision_id = self.add_decision(candidate_id)
+        self.connection.execute(
+            "UPDATE triage_decisions SET group_id = ? WHERE decision_id = ?",
+            (int(group_id), int(decision_id)),
+        )
+        self.connection.commit()
+        self.corrupt_file_size(sibling_id, "not-a-size")
+        files_before = self.file_snapshot()
+
+        result = executor.execute_quarantine(
+            self.connection,
+            dry_run=True,
+            drive_root=self.drive,
+            batch_id="batch-size-gate",
+            now=NOW,
+        )
+
+        self.assertEqual(result.blocked, 1)
+        self.assertEqual(result.moved, 0)
+        self.assertIn("inventory size is malformed", result.items[0].reason)
+        self.assertTrue(candidate.exists())
+        self.assertTrue(sibling.exists())
+        self.assertEqual(self.file_snapshot(), files_before)
+
+    def count_rows(self, table: str) -> int:
+        row = self.connection.execute(
+            f"SELECT COUNT(*) AS total FROM {table}"
+        ).fetchone()
+        return int(row["total"])
+
+
 class ReconcilePreflightTest(GateTestCase):
     def test_two_overlapping_entries_are_both_held_in_either_order(self) -> None:
         real = self.crash_move(

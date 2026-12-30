@@ -103,6 +103,7 @@ from triage_executor_models import (
     _require_bool,
     _utc_iso_for,
 )
+from triage_executor_numeric import size_or_none as _size_or_none
 from triage_executor_paths import (
     QUARANTINE_FOLDER_NAME,
     _BATCH_ID_RE,
@@ -133,6 +134,8 @@ from triage_executor_verify import (
     verify_quarantine_hashes,
     verify_quarantine_provenance,
 )
+
+_MALFORMED_SIZE = "inventory size is malformed; operator review required"
 
 
 # --------------------------------------------------------------------------- #
@@ -420,9 +423,14 @@ def _check_group_survivor(
             ),
         ).fetchone():
             continue
+        member_size = _size_or_none(member["size_bytes"])
+        if member_size is None:
+            # An uncomparable sibling size cannot prove the copy survives.
+            failures.append(_MALFORMED_SIZE)
+            continue
         unavailable = _survivor_unavailable_reason(
             member_path,
-            expected_size=int(member["size_bytes"] or 0),
+            expected_size=member_size,
             expected_hash=member["full_hash"],
             extra_deny=extra_deny,
             policy=policy,
@@ -705,8 +713,24 @@ def _execute_quarantine_locked(
     items: list[QuarantineItem] = []
     for row in rows:
         file_id = int(row["file_id"])
-        db_size = int(row["size_bytes"] or 0)
+        db_size = _size_or_none(row["size_bytes"])
         size = db_size
+        if db_size is None:
+            # A stored size that is not exact and in range cannot be compared
+            # with the live file, so block it before any path or file access.
+            items.append(
+                QuarantineItem(
+                    file_id=file_id,
+                    original_path=str(row["abs_path"] or ""),
+                    quarantine_path="",
+                    size_bytes=None,
+                    status="blocked",
+                    reason=_MALFORMED_SIZE,
+                )
+            )
+            if not dry_run:
+                _block_decision(connection, int(row["decision_id"]), now_iso)
+            continue
         raw_original = row["abs_path"]
         try:
             guardrails.validate_path_form(raw_original)
