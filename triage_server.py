@@ -409,12 +409,20 @@ def _source_identity_digest(value: Any) -> str | None:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+def _generation_or_none(value: Any) -> int | None:
+    """A stored content generation, or ``None`` when missing or refused."""
+
+    try:
+        return content_identity.identity_number("content_generation", value)
+    except ValueError:
+        return None
+
+
 def _queue_selection_binding(row: sqlite3.Row) -> dict[str, Any]:
-    source_generation = row["source_content_generation"]
     return {
-        "content_generation": int(row["content_generation"]),
-        "source_content_generation": (
-            int(source_generation) if source_generation is not None else None
+        "content_generation": _generation_or_none(row["content_generation"]),
+        "source_content_generation": _generation_or_none(
+            row["source_content_generation"]
         ),
         "source_content_identity_sha256": _source_identity_digest(
             row["source_content_identity"]
@@ -650,6 +658,38 @@ def _record_operator_rule(
     return record
 
 
+def _require_binding(row: sqlite3.Row, decision_id: int) -> tuple[int, str]:
+    """The decision binding for one inventory row, or the 409 refusal."""
+
+    binding = content_identity.try_decision_binding(row)
+    if binding is None:
+        raise ApiError(
+            409,
+            "identity_unavailable",
+            f"decision {decision_id}: inventory content identity is malformed; "
+            "operator review required",
+            extra={"decision_id": int(decision_id)},
+        )
+    return binding
+
+
+def _require_reviewed_binding(
+    row: sqlite3.Row, decision_id: int
+) -> tuple[int, str]:
+    """:func:`_require_binding`, also refusing a malformed stored generation."""
+
+    stored = row["source_content_generation"]
+    if stored is not None and _generation_or_none(stored) is None:
+        raise ApiError(
+            409,
+            "identity_unavailable",
+            f"decision {decision_id}: stored content generation is malformed; "
+            "operator review required",
+            extra={"decision_id": int(decision_id)},
+        )
+    return _require_binding(row, decision_id)
+
+
 def override_decision(
     connection: sqlite3.Connection,
     decision_id: int,
@@ -725,7 +765,7 @@ def override_decision(
             confidence = 1.0 if verdict in ("keep", "quarantine") else 0.0
             effective_category = category if category is not None else row["category"]
             now_iso = schema.utc_now_iso()
-            source_generation, source_identity = content_identity.decision_binding(row)
+            source_generation, source_identity = _require_binding(row, decision_id)
 
             with connection:
                 connection.execute(
@@ -945,6 +985,7 @@ def bulk_override_decisions(
                     extra={"missing_ids": missing},
                 )
 
+            bindings: dict[int, tuple[int, str]] = {}
             for decision_id in decision_ids:
                 row = by_id[decision_id]
                 if row["status"] == "applied" or row["file_status"] == "quarantined":
@@ -961,6 +1002,7 @@ def bulk_override_decisions(
                         f"decision {decision_id} is not pending",
                         extra={"decision_id": decision_id},
                     )
+                bindings[decision_id] = _require_reviewed_binding(row, decision_id)
                 if _selection_mismatch_reason(
                     selection_by_id[decision_id], row
                 ):
@@ -1013,9 +1055,7 @@ def bulk_override_decisions(
                 effective_category = (
                     category if category is not None else row["category"]
                 )
-                source_generation, source_identity = (
-                    content_identity.decision_binding(row)
-                )
+                source_generation, source_identity = bindings[decision_id]
                 updates.append(
                     (
                         verdict,

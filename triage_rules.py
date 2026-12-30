@@ -214,6 +214,7 @@ class RuleStats:
     stale_unassigned: int = 0
     guardrail_blocked: int = 0
     skipped_existing: int = 0
+    skipped_malformed: int = 0
     decisions_written: int = 0
     decisions_cleared: int = 0
 
@@ -230,6 +231,7 @@ class RuleStats:
             "stale_unassigned": self.stale_unassigned,
             "guardrail_blocked": self.guardrail_blocked,
             "skipped_existing": self.skipped_existing,
+            "skipped_malformed": self.skipped_malformed,
             "decisions_written": self.decisions_written,
             "decisions_cleared": self.decisions_cleared,
         }
@@ -477,9 +479,11 @@ def apply_rules(
             if existing_sources.get(file_id) in {"llm", "operator"}:
                 stats.skipped_existing += 1
                 continue
-            source_generation, source_identity = content_identity.decision_binding(
-                rows_by_id[file_id]
-            )
+            binding = content_identity.try_decision_binding(rows_by_id[file_id])
+            if binding is None:
+                stats.skipped_malformed += 1
+                continue
+            source_generation, source_identity = binding
             connection.execute(
                 "INSERT INTO triage_decisions ("
                 "file_id, group_id, verdict, confidence, category, reason, "

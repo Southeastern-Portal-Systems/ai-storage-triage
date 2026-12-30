@@ -152,7 +152,7 @@ def _purge_file_inventory_scope(
             int(file_id),
         )
     snapshot = content_identity.parse_content_identity(raw_identity)
-    if snapshot is None or snapshot.get("content_generation") != bound_generation:
+    if snapshot is None:
         return (
             "ambiguous",
             "linked decision content identity snapshot is inconsistent",
@@ -165,23 +165,21 @@ def _purge_file_inventory_scope(
                 "linked decision content identity snapshot is incomplete",
                 int(file_id),
             )
-    numeric_fields = {"size_bytes", "nlink", "content_generation"}
-    for name in numeric_fields:
-        value = snapshot[name]
-        if isinstance(value, bool):
-            return (
-                "ambiguous",
-                "linked decision content identity snapshot is malformed",
-                int(file_id),
-            )
+    for name in ("size_bytes", "nlink", "content_generation"):
         try:
-            snapshot[name] = int(value)
-        except (TypeError, ValueError):
+            snapshot[name] = content_identity.identity_number(name, snapshot[name])
+        except ValueError:
             return (
                 "ambiguous",
                 "linked decision content identity snapshot is malformed",
                 int(file_id),
             )
+    if snapshot["content_generation"] != bound_generation:
+        return (
+            "ambiguous",
+            "linked decision content identity snapshot is inconsistent",
+            int(file_id),
+        )
     stored_sha, _ = _stored_action_hash(
         action, action_label="linked quarantine action"
     )

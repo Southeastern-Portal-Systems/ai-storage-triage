@@ -1188,9 +1188,11 @@ def persist_verdicts(
                 if file_row is None:
                     stats.skipped += 1
                     continue
-                source_generation, source_identity = content_identity.decision_binding(
-                    file_row
-                )
+                binding = content_identity.try_decision_binding(file_row)
+                if binding is None:
+                    stats.skipped += 1
+                    continue
+                source_generation, source_identity = binding
                 connection.execute(
                     "INSERT INTO triage_decisions ("
                     "file_id, group_id, verdict, confidence, category, reason, "

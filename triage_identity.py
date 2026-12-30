@@ -16,6 +16,7 @@ import sqlite3
 from collections.abc import Mapping
 from typing import Any
 
+from triage_executor_numeric import size_or_none
 from triage_schema import utc_now_iso
 
 CONTENT_IDENTITY_FIELDS: tuple[str, ...] = (
@@ -30,6 +31,9 @@ CONTENT_IDENTITY_FIELDS: tuple[str, ...] = (
     "full_hash",
     "content_generation",
 )
+
+# The smallest value each stored identity number may hold.
+_NUMERIC_MINIMUMS = {"size_bytes": 0, "nlink": 1, "content_generation": 1}
 
 _INVALIDATION_REASON = (
     "invalidated: file content changed since decision; re-review required"
@@ -48,16 +52,27 @@ def _field(row: Any, name: str) -> Any:
         return getattr(row, name, None)
 
 
+def identity_number(name: str, value: Any) -> int:
+    """One stored identity number, exactly integral and in range.
+
+    Raises ``ValueError`` for everything else (booleans, reals including ``1.0``,
+    NaN, infinity, out-of-range values), so a caller never sees a truncated
+    number or an ``OverflowError``.
+    """
+
+    number = size_or_none(value)
+    if number is None or number < _NUMERIC_MINIMUMS[name]:
+        raise ValueError(f"file {name} is not an exact integer in range")
+    return number
+
+
 def content_generation(row: Any) -> int:
     """Return a row's positive durable content generation."""
 
     raw = _field(row, "content_generation")
     if raw is None:
         raise ValueError("file row has no content_generation")
-    generation = int(raw)
-    if generation < 1:
-        raise ValueError("file content_generation must be >= 1")
-    return generation
+    return identity_number("content_generation", raw)
 
 
 def content_identity(row: Any) -> dict[str, Any]:
@@ -66,13 +81,11 @@ def content_identity(row: Any) -> dict[str, Any]:
     identity: dict[str, Any] = {}
     for name in CONTENT_IDENTITY_FIELDS:
         value = _field(row, name)
-        if name in {"size_bytes", "nlink", "content_generation"} and value is not None:
-            value = int(value)
+        if name in _NUMERIC_MINIMUMS and value is not None:
+            value = identity_number(name, value)
         identity[name] = value
     if identity["content_generation"] is None:
         raise ValueError("file row has no content_generation")
-    if identity["content_generation"] < 1:
-        raise ValueError("file content_generation must be >= 1")
     return identity
 
 
@@ -80,7 +93,7 @@ def decision_binding(row: Any) -> tuple[int, str]:
     """Return ``(generation, canonical_json_snapshot)`` for a decision writer."""
 
     identity = content_identity(row)
-    generation = int(identity["content_generation"])
+    generation = identity["content_generation"]
     snapshot = json.dumps(
         identity,
         sort_keys=True,
@@ -90,6 +103,15 @@ def decision_binding(row: Any) -> tuple[int, str]:
     return generation, snapshot
 
 
+def try_decision_binding(row: Any) -> tuple[int, str] | None:
+    """:func:`decision_binding`, or ``None`` when the row's numbers are refused."""
+
+    try:
+        return decision_binding(row)
+    except ValueError:
+        return None
+
+
 def parse_content_identity(value: Any) -> dict[str, Any] | None:
     """Parse a stored snapshot, returning ``None`` when missing or malformed."""
 
@@ -97,7 +119,7 @@ def parse_content_identity(value: Any) -> dict[str, Any] | None:
         return None
     try:
         parsed = json.loads(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return None
     if not isinstance(parsed, dict):
         return None
@@ -127,18 +149,20 @@ def validate_decision_binding(decision_row: Any, file_row: Any) -> str:
     raw_identity = _field(decision_row, "source_content_identity")
     if raw_generation is None or raw_identity is None or raw_identity == "":
         return "decision has no content identity binding; re-review required"
-    if isinstance(raw_generation, bool):
-        return "decision content identity binding is malformed; re-review required"
     try:
-        bound_generation = int(raw_generation)
-    except (TypeError, ValueError):
-        return "decision content identity binding is malformed; re-review required"
-    if bound_generation < 1:
+        bound_generation = identity_number("content_generation", raw_generation)
+    except ValueError:
         return "decision content identity binding is malformed; re-review required"
     snapshot = parse_content_identity(raw_identity)
     if snapshot is None:
         return "decision content identity binding is malformed; re-review required"
-    if snapshot.get("content_generation") != bound_generation:
+    try:
+        snapshot_generation = identity_number(
+            "content_generation", snapshot.get("content_generation")
+        )
+    except ValueError:
+        return "decision content identity binding is malformed; re-review required"
+    if snapshot_generation != bound_generation:
         return (
             "decision content identity binding is inconsistent; "
             "re-review required"
@@ -160,15 +184,10 @@ def validate_decision_binding(decision_row: Any, file_row: Any) -> str:
             )
         expected = snapshot[name]
         actual = current[name]
-        if name in {"size_bytes", "nlink", "content_generation"}:
-            if expected is None:
-                return (
-                    "decision content identity binding is malformed; "
-                    "re-review required"
-                )
+        if name in _NUMERIC_MINIMUMS:
             try:
-                expected = int(expected)
-            except (TypeError, ValueError):
+                expected = identity_number(name, expected)
+            except ValueError:
                 return (
                     "decision content identity binding is malformed; "
                     "re-review required"
@@ -195,6 +214,7 @@ def invalidate_stale_decisions(
     mismatch stays auditable, while the decision itself is never silently approved.
     """
 
+    generation = identity_number("content_generation", new_generation)
     timestamp = now_iso or utc_now_iso()
     cursor = connection.execute(
         "UPDATE triage_decisions SET "
@@ -212,7 +232,7 @@ def invalidate_stale_decisions(
             _INVALIDATION_REASON,
             timestamp,
             int(file_id),
-            int(new_generation),
+            generation,
         ),
     )
     return max(0, cursor.rowcount)
