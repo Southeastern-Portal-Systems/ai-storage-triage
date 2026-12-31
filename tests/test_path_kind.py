@@ -269,7 +269,11 @@ class ResolveRunPlatformTests(_V5Case):
         self.assertEqual(checked.kind, "windows")
 
     def test_unknown_or_empty_column_raises(self) -> None:
+        # A database upgraded before R3a can still hold these values: its scan_runs column
+        # had no CHECK and no platform trigger (roadmap §2.3.1, R3a).
         self.connection.execute("PRAGMA ignore_check_constraints = ON")
+        for name in ("trg_scan_runs_platform_insert", "trg_scan_runs_platform_update"):
+            self.connection.execute(f"DROP TRIGGER {name}")
         for value in ("darwin", ""):
             with self.subTest(value=value):
                 run_id = _insert_v5_run(self.connection, kind=value or None)

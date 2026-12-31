@@ -33,10 +33,21 @@ _FILES_COLUMNS = (
 )
 _FILES_V5_REBUILD_SQL = "CREATE TABLE files_v5 (" + _FILES_COLUMNS + ");"
 
-_HEAD_SQL = """
-CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS scan_runs (run_id INTEGER PRIMARY KEY AUTOINCREMENT, started_at TEXT NOT NULL, finished_at TEXT, roots_json TEXT NOT NULL DEFAULT '[]', files_scanned INTEGER NOT NULL DEFAULT 0 CHECK (files_scanned >= 0), bytes_scanned INTEGER NOT NULL DEFAULT 0 CHECK (bytes_scanned >= 0), status TEXT NOT NULL DEFAULT 'running' CHECK (status IN ('running', 'completed', 'failed', 'aborted')), platform TEXT CHECK (platform IS NULL OR platform IN ('windows', 'posix')));
-"""
+# One text for the platform rule, so the fresh table and the column an upgrade adds
+# reject exactly the same values (roadmap §2.3.1, R3a).  ``ALTER TABLE ... ADD COLUMN``
+# keeps a column-level ``CHECK``, so an upgraded database carries it too.
+_PLATFORM_CHECK = "CHECK (platform IS NULL OR platform IN ('windows', 'posix'))"
+
+_HEAD_SQL = (
+    "\nCREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);\n"
+    "CREATE TABLE IF NOT EXISTS scan_runs (run_id INTEGER PRIMARY KEY AUTOINCREMENT, "
+    "started_at TEXT NOT NULL, finished_at TEXT, roots_json TEXT NOT NULL DEFAULT '[]', "
+    "files_scanned INTEGER NOT NULL DEFAULT 0 CHECK (files_scanned >= 0), "
+    "bytes_scanned INTEGER NOT NULL DEFAULT 0 CHECK (bytes_scanned >= 0), "
+    "status TEXT NOT NULL DEFAULT 'running'"
+    " CHECK (status IN ('running', 'completed', 'failed', 'aborted')), "
+    "platform TEXT " + _PLATFORM_CHECK + ");\n"
+)
 
 _FILES_SQL = "CREATE TABLE IF NOT EXISTS files (" + _FILES_COLUMNS + ");\n"
 
@@ -168,6 +179,24 @@ _QUARANTINE_TRIGGER_SQL = (
     " BEFORE UPDATE OF original_path, original_path_key, file_id ON quarantine_actions"
     + _QUARANTINE_KEY_WHEN
 )
+# ``scan_runs.platform`` is checked by the fresh table's ``CHECK``; an older upgrade added
+# the column as plain ``TEXT``, so both shapes also get a trigger.  Values already stored
+# are not re-checked: a pre-v5 run with no platform stays ``NULL`` until the migration
+# resolves it (roadmap §2.3.1, R3a).
+_SCAN_RUNS_PLATFORM_WHEN = """
+WHEN NEW.platform IS NOT NULL AND NEW.platform NOT IN ('windows', 'posix')
+BEGIN
+    SELECT RAISE(ABORT, 'scan run platform is not supported');
+END;
+"""
+_SCAN_RUNS_TRIGGER_SQL = (
+    "CREATE TRIGGER IF NOT EXISTS trg_scan_runs_platform_insert"
+    " BEFORE INSERT ON scan_runs"
+    + _SCAN_RUNS_PLATFORM_WHEN
+    + "CREATE TRIGGER IF NOT EXISTS trg_scan_runs_platform_update"
+    " BEFORE UPDATE OF platform ON scan_runs"
+    + _SCAN_RUNS_PLATFORM_WHEN
+)
 _DOWNGRADE_TRIGGER_SQL = """CREATE TRIGGER IF NOT EXISTS trg_schema_no_downgrade
 BEFORE UPDATE ON schema_meta
 WHEN NEW.key = 'schema_version'
@@ -199,7 +228,7 @@ _V3_ADDED_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
 # only by the quarantine phase, because a files-only database must still accept the
 # v4 writers until Slice 4f moves them (review H1).
 _V4_ADDED_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
-    "scan_runs": (("platform", "TEXT"),),
+    "scan_runs": (("platform", "TEXT " + _PLATFORM_CHECK),),
     "scan_checkpoints": (
         ("skipped_mount", "INTEGER NOT NULL DEFAULT 0 CHECK (skipped_mount >= 0)"),
     ),
@@ -294,9 +323,10 @@ def key_index_statements(include_quarantine: bool = True, *, legacy_live: bool =
 
 
 def trigger_statements(include_quarantine: bool = True) -> tuple[str, ...]:
-    """The ``files`` guards, the quarantine guards, and the downgrade guard."""
+    """The ``files`` guards, the platform guards, the quarantine guards, and the downgrade
+    guard."""
 
-    script = _FILES_TRIGGER_SQL
+    script = _FILES_TRIGGER_SQL + _SCAN_RUNS_TRIGGER_SQL
     if include_quarantine:
         script += _QUARANTINE_TRIGGER_SQL
     return split_sql_statements(script + _DOWNGRADE_TRIGGER_SQL)

@@ -596,6 +596,11 @@ class QuarantineKeyEnforcementTest(SchemaCase):
                                     " WHERE action_id = ?", (action,))
 
     def test_unknown_recorded_platform_is_refused(self):
+        # Only a database upgraded before R3a can hold this value: its platform column had
+        # no CHECK and no trigger (roadmap §2.3.1, R3a).  The action insert must still refuse.
+        self.connection.execute("PRAGMA ignore_check_constraints = ON")
+        for name in ("trg_scan_runs_platform_insert", "trg_scan_runs_platform_update"):
+            self.connection.execute(f"DROP TRIGGER {name}")
         self.connection.execute("UPDATE scan_runs SET platform = 'darwin' WHERE run_id = ?",
                                 (self.posix_run,))
         with self.assertRaises(sqlite3.IntegrityError):
