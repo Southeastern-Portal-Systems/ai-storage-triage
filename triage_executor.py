@@ -42,6 +42,7 @@ from typing import Any
 
 import triage_guardrails as guardrails
 import triage_identity as content_identity
+import triage_linux_preview as linux_preview
 import triage_platform as platform
 import triage_scanner as scanner
 import triage_schema as schema
@@ -615,6 +616,8 @@ def execute_quarantine(
     """
 
     dry_run = _require_bool(dry_run, "dry_run")
+    if not dry_run:
+        linux_preview.require_mutation_allowed("execute")
     min_confidence = guardrails.validate_quarantine_min_confidence(
         min_confidence, label="min_confidence"
     )

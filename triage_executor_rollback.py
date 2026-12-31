@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 import triage_guardrails as guardrails
+import triage_linux_preview as linux_preview
 import triage_platform as platform
 import triage_schema as schema
 
@@ -535,6 +536,8 @@ def rollback_batch(
     """Restore every live quarantined action in ``batch_id`` to its original path."""
 
     dry_run = _require_bool(dry_run, "dry_run")
+    if not dry_run:
+        linux_preview.require_mutation_allowed("rollback-batch")
     validated_batch = validate_batch_id(batch_id)
     if connection.row_factory is None:
         connection.row_factory = sqlite3.Row
@@ -593,6 +596,8 @@ def rollback_path(
     """Restore one file by its exact original path."""
 
     dry_run = _require_bool(dry_run, "dry_run")
+    if not dry_run:
+        linux_preview.require_mutation_allowed("rollback-path")
     absolute = _absolute(original_path)
     if connection.row_factory is None:
         connection.row_factory = sqlite3.Row

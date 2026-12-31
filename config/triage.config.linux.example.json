@@ -1,0 +1,16 @@
+{
+  "scan": {
+    "roots": [],
+    "exclude_drive_letters": []
+  },
+  "drive_priority": [
+    {
+      "pattern": "/srv/archive",
+      "rank": 10
+    },
+    {
+      "pattern": "/mnt/backup",
+      "rank": 90
+    }
+  ]
+}

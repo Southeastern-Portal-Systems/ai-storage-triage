@@ -90,27 +90,58 @@ _AUTHORITATIVE_DECISION_STATUSES: frozenset[str] = frozenset(
     {"pending", "applied"}
 )
 
-_SELECT_SQL = (
-    "SELECT f.file_id, f.scan_run_id, f.drive_serial, f.rel_path, f.abs_path, "
-    "       f.size_bytes, f.mtime_utc, f.ctime_utc, f.inode_id, f.nlink, "
-    "       f.full_hash, f.content_generation, "
-    "       d.decision_id, d.verdict, d.confidence, d.category, "
-    "       d.decision_source, d.status AS decision_status, "
-    "       d.source_content_generation, d.source_content_identity, "
-    "       q.action_id AS quarantine_action_id, "
-    "       q.status AS quarantine_status, "
-    "       q.quarantine_path AS quarantined_path "
-    "FROM files f "
-    "LEFT JOIN triage_decisions d ON d.file_id = f.file_id "
-    "LEFT JOIN quarantine_actions q ON q.action_id = ("
-    "    SELECT qa.action_id FROM quarantine_actions qa "
-    "    WHERE qa.file_id = f.file_id "
-    "       OR (qa.file_id IS NULL "
-    "           AND qa.original_path = f.abs_path COLLATE NOCASE) "
-    "    ORDER BY qa.action_id DESC LIMIT 1"
-    ") "
-    "WHERE f.status <> 'missing'"
+# Legacy quarantine rows without ``file_id`` match by the v5 identity key:
+# BINARY-exact on POSIX and ASCII-folded on Windows.  The platform-gated
+# ``lower()`` fallback preserves Windows case-insensitive matches for a legacy
+# action whose key was stored un-folded; on POSIX it never folds distinct paths.
+_LEGACY_ACTION_MATCH = (
+    "qa.original_path_key = f.path_key "
+    "OR (COALESCE((SELECT r.platform FROM scan_runs r "
+    "WHERE r.run_id = f.scan_run_id), 'windows') = 'windows' "
+    "AND lower(qa.original_path_key) COLLATE BINARY = f.path_key)"
 )
+
+_LEGACY_V4_ACTION_MATCH = "qa.original_path = f.abs_path COLLATE NOCASE"
+
+
+def _has_v5_path_keys(connection: sqlite3.Connection) -> bool:
+    file_columns = {
+        str(row[1]) for row in connection.execute("PRAGMA table_info(files)")
+    }
+    action_columns = {
+        str(row[1])
+        for row in connection.execute("PRAGMA table_info(quarantine_actions)")
+    }
+    return (
+        {"path_key", "rel_path_key"} <= file_columns
+        and "original_path_key" in action_columns
+    )
+
+
+def _select_sql(*, use_v5_keys: bool) -> str:
+    action_match = (
+        _LEGACY_ACTION_MATCH if use_v5_keys else _LEGACY_V4_ACTION_MATCH
+    )
+    return (
+        "SELECT f.file_id, f.scan_run_id, f.drive_serial, f.rel_path, f.abs_path, "
+        "       f.size_bytes, f.mtime_utc, f.ctime_utc, f.inode_id, f.nlink, "
+        "       f.full_hash, f.content_generation, "
+        "       d.decision_id, d.verdict, d.confidence, d.category, "
+        "       d.decision_source, d.status AS decision_status, "
+        "       d.source_content_generation, d.source_content_identity, "
+        "       q.action_id AS quarantine_action_id, "
+        "       q.status AS quarantine_status, "
+        "       q.quarantine_path AS quarantined_path "
+        "FROM files f "
+        "LEFT JOIN triage_decisions d ON d.file_id = f.file_id "
+        "LEFT JOIN quarantine_actions q ON q.action_id = ("
+        "    SELECT qa.action_id FROM quarantine_actions qa "
+        "    WHERE qa.file_id = f.file_id "
+        "       OR (qa.file_id IS NULL AND (" + action_match + ")) "
+        "    ORDER BY qa.action_id DESC LIMIT 1"
+        ") "
+        "WHERE f.status <> 'missing'"
+    )
 
 _ORDER_BY = " ORDER BY f.abs_path COLLATE NOCASE ASC, f.file_id ASC"
 
@@ -517,14 +548,16 @@ def _validate_path_filter(value: str | None, label: str) -> str | None:
     return guardrails.validate_path_form(value)
 
 
-def _batch_clause(batch: str) -> tuple[str, list[Any]]:
+def _batch_clause(batch: str, *, use_v5_keys: bool) -> tuple[str, list[Any]]:
+    action_match = (
+        _LEGACY_ACTION_MATCH if use_v5_keys else _LEGACY_V4_ACTION_MATCH
+    )
     return (
         "EXISTS ("
-        "SELECT 1 FROM quarantine_actions qb "
-        "WHERE qb.batch_id = ? AND ("
-        "qb.file_id = f.file_id OR ("
-        "qb.file_id IS NULL "
-        "AND qb.original_path = f.abs_path COLLATE NOCASE)))",
+        "SELECT 1 FROM quarantine_actions qa "
+        "WHERE qa.batch_id = ? AND ("
+        "qa.file_id = f.file_id OR ("
+        "qa.file_id IS NULL AND (" + action_match + "))))",
         [validate_batch_id(batch)],
     )
 
@@ -538,10 +571,13 @@ def _collect_artifacts(
     root: str | None,
     db_snapshot_id: str,
 ) -> list[dict[str, Any]]:
-    sql = _SELECT_SQL
+    use_v5_keys = _has_v5_path_keys(connection)
+    sql = _select_sql(use_v5_keys=use_v5_keys)
     params: list[Any] = []
     if batch is not None:
-        clause, batch_params = _batch_clause(batch)
+        clause, batch_params = _batch_clause(
+            batch, use_v5_keys=use_v5_keys
+        )
         sql = f"{sql} AND {clause}"
         params.extend(batch_params)
     sql = f"{sql}{_ORDER_BY}"

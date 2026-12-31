@@ -26,7 +26,9 @@ Endpoints
 * ``GET  /api/quarantine/batches/<id>`` — every action in one batch.
 * ``POST /api/quarantine/batches/<id>/rollback`` — preview (default) or restore a
   whole batch.  A real restore requires ``{"dry_run": false, "confirm": true}``.
+  Refused with HTTP 403 on POSIX in the read-only Linux preview.
 * ``POST /api/quarantine/actions/<id>/rollback`` — restore one quarantined file.
+  Refused with HTTP 403 on POSIX in the read-only Linux preview.
 
 The frontend lives in ``frontend/`` and is served from a fixed allow-list.  It uses
 only safe DOM APIs (``createElement``/``textContent``) so filenames and LLM text can
@@ -58,6 +60,7 @@ from urllib.parse import parse_qs, unquote, unquote_plus, urlsplit
 import triage_executor as executor
 import triage_guardrails as guardrails
 import triage_identity as content_identity
+import triage_linux_preview as linux_preview
 import triage_lookup as lookup
 import triage_platform as platform
 import triage_preview as preview
@@ -147,6 +150,12 @@ class ApiError(Exception):
 # --------------------------------------------------------------------------- #
 # Small helpers
 # --------------------------------------------------------------------------- #
+
+
+def _require_rollback_allowed(operation: str) -> None:
+    reason = linux_preview.mutation_refusal_reason()
+    if reason:
+        raise ApiError(403, "mutation_disabled", f"{operation}: {reason}")
 
 
 def _clean_text(value: Any, limit: int = MAX_REASON_CHARS) -> str:
@@ -1190,6 +1199,7 @@ def rollback_batch(
     *,
     policy: guardrails.GuardrailPolicy | None = None,
 ) -> dict[str, Any]:
+    _require_rollback_allowed("rollback-batch")
     validated_batch = _validated_batch_id(batch_id)
     dry_run, _confirm = _rollback_options(payload)
     try:
@@ -1208,6 +1218,7 @@ def rollback_action(
     *,
     policy: guardrails.GuardrailPolicy | None = None,
 ) -> dict[str, Any]:
+    _require_rollback_allowed("rollback-action")
     dry_run, _confirm = _rollback_options(payload)
     row = connection.execute(
         "SELECT * FROM quarantine_actions WHERE action_id = ? AND status = 'quarantined'",
@@ -1531,6 +1542,7 @@ class TriageRequestHandler(BaseHTTPRequestHandler):
 
         match = _BATCH_ROLLBACK_RE.fullmatch(path)
         if match:
+            _require_rollback_allowed("rollback-batch")
             batch_id = _validated_batch_id(match.group(1))
             with open_database(self.server.db_path) as connection:
                 response = rollback_batch(
@@ -1544,6 +1556,7 @@ class TriageRequestHandler(BaseHTTPRequestHandler):
 
         match = _ACTION_ROLLBACK_RE.fullmatch(path)
         if match:
+            _require_rollback_allowed("rollback-action")
             with open_database(self.server.db_path) as connection:
                 response = rollback_action(
                     connection,
@@ -1760,7 +1773,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             rules_path=rules_path,
             policy=policy,
         )
-    except (guardrails.ConfigError, FileNotFoundError, ValueError, OSError) as error:
+    except (
+        guardrails.ConfigError,
+        FileNotFoundError,
+        schema.SchemaMigrationError,
+        ValueError,
+        OSError,
+    ) as error:
         print(f"error: {guardrails.redact_text(str(error))}", file=sys.stderr)
         return 1
 

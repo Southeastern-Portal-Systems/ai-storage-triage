@@ -56,6 +56,55 @@ These boundaries sit beside the install and verification steps on purpose:
 
 Full boundaries: `docs/LIMITATIONS.md`. Security reports: `SECURITY.md`.
 
+## Linux read-only preview (source checkout)
+
+Linux support in this preview is deliberately read-only. Use it for `scan`,
+`analyze`, `triage`, `preview`, `find`, `export-sidecar`, and the loopback
+review console. The mutation commands `execute`, `rollback`,
+`purge-quarantine`, `verify-quarantine-hashes`, `verify-quarantine-roots`, and
+`reconcile` refuse on Linux before reading config or opening the database, and
+the console rollback endpoints return `403 mutation_disabled`. No quarantine
+moves, restores, or purges run on Linux in this release. No separate Linux
+download asset is published yet; run from a source checkout.
+
+Prerequisites: Linux, Python 3.11+, standard library only, and an unprivileged
+user. Entrypoints are plain scripts invoked with `python3` (no shebang or
+executable bit is required). Use a restrictive umask so `.runtime/` databases
+and sidecar output stay private:
+
+```bash
+umask 077
+python3 -m compileall -q .
+cp config/triage.config.linux.example.json config/triage.config.local.json
+# Edit config/triage.config.local.json to set your POSIX scan.roots and
+# drive_priority patterns; the tracked Windows defaults remain inert.
+
+python3 triage_cli.py scan --roots /srv/archive --fresh --no-progress
+python3 triage_cli.py analyze
+infisical run --path=/ai-storage-triage -- python3 triage_cli.py triage
+python3 triage_cli.py preview --group-by folder --limit 25
+python3 triage_cli.py find --q report --page-size 25
+python3 triage_cli.py export-sidecar --output .runtime/triage-sidecar.json
+python3 triage_server.py --db .runtime/triage.sqlite3 --port 8765
+```
+
+The preview console keeps loopback-only binding, read/preview endpoints, and
+pending-decision overrides, but its rollback endpoints are refused.
+`verify-quarantine-hashes` and `verify-quarantine-roots` are refused on Linux as
+well (including `--dry-run`), so no quarantine audit or upgrade flow is offered
+in this preview. Back up existing databases first; do not perform in-place
+migration or mutations on Linux. Any existing database that is not already a
+complete schema-v5 database is refused before any write (with a clear error and
+exit code 1), and existing schema-v5 databases open read-only without a WAL
+upgrade or migration. Inspect a backed-up schema-v5 copy with `preview`, `find`,
+`export-sidecar`, `batches`, or the loopback console read routes; use a fresh
+database under `.runtime/` for new `scan`/`analyze`/`triage` work. Pre-v5 and
+Windows schema migration approval remains a separate decision. Known Linux
+limitations (including the POSIX filename-validation policy and unsupported
+`/`, tmpfs, or network quarantine targets) are in `docs/LIMITATIONS.md`. Draft
+release notes and the Linux checksum entry format are in
+`docs/LINUX_PREVIEW_RELEASE_NOTES.md`.
+
 ## Safety invariants
 
 - No permanent deletion in automated code; quarantine-only moves with rollback. Quarantine
@@ -183,8 +232,10 @@ triage_sidecar.py                read-only triage-sidecar/1 derived-artifact JSO
 triage_sidecar_output.py         create-only, link-safe sidecar output writer
 triage_server.py                  loopback-only review API and static frontend host
 triage_cli.py                    scan, analyze, triage, execute, rollback, purge, batches, find, export
+triage_linux_preview.py          read-only Linux preview mutation-refusal guard
 frontend/                        index.html, app.js, style.css (safe DOM rendering only)
 config/triage.config.json        thresholds, drive priority, deny-list, Infisical references
+config/triage.config.linux.example.json  POSIX local-overlay example (roots, drive_priority)
 tests/helpers.py                 synthetic C_mock / D_mock / E_mock fixture builder
 tests/test_guardrails.py         guardrail, deny-list, reparse, and redaction tests
 tests/test_scanner.py            schema, inventory, rescan, and ancestor-gate tests
@@ -200,6 +251,7 @@ tests/test_adversarial.py        consolidated Phase 7 adversarial and crash-regr
 tests/test_stress_release.py     release stress: resume/--fresh, stale bindings, fail-closed, journal, loopback
 docs/ACCEPTANCE.md               console API, acceptance checklist, live-drive onboarding
 docs/LIMITATIONS.md              platform, CI, LLM, console, and storage scope boundaries
+docs/LINUX_PREVIEW_RELEASE_NOTES.md  draft Linux preview release notes and checksum format
 .github/workflows/ci.yml         windows-latest compileall + unittest workflow
 ```
 

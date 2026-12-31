@@ -17,6 +17,9 @@ Commands:
   transient ``-wal``/``-shm`` read scaffolding, and ``--output`` optionally
   creates a new file, but no inventory, decision, or quarantine row is written.
 
+On Linux this release is a read-only preview: mutation commands refuse before
+reading config or opening the database.
+
 Secrets are never read from files.  Run the LLM commands under
 ``infisical run --path=/ai-storage-triage -- py triage_cli.py triage`` (or inject
 the same variables explicitly) so ``llm.base_url_env`` and the referenced API key
@@ -37,6 +40,7 @@ from typing import Any
 import triage_dedupe as dedupe
 import triage_executor as executor
 import triage_guardrails as guardrails
+import triage_linux_preview as linux_preview
 import triage_lookup as lookup
 import triage_preview as preview
 import triage_rules as rules
@@ -848,6 +852,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     try:
+        if args.command in linux_preview.MUTATION_COMMANDS:
+            linux_preview.require_mutation_allowed(args.command)
         config = _load_config(args)
         handler = _HANDLERS[args.command]
         return handler(args, config)

@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import triage_guardrails as guardrails
+import triage_linux_preview as linux_preview
 import triage_schema as schema
 
 from triage_executor_fs import _prune_empty_parents
@@ -77,6 +78,8 @@ def purge_quarantine(
 
     confirm = _require_bool(confirm, "confirm")
     dry_run = _require_bool(dry_run, "dry_run")
+    if not dry_run:
+        linux_preview.require_mutation_allowed("purge-quarantine")
     if float(older_than_days) < 0:
         raise ValueError("older_than_days must be non-negative")
     if batch_id is not None:

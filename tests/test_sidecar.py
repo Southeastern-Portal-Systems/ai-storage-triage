@@ -9,11 +9,15 @@ and no network/LLM call is made.
 from __future__ import annotations
 
 import json
+import sqlite3
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import triage_guardrails as guardrails
+import triage_platform as platform
 import triage_sidecar as sidecar
+from tests import helpers
 from tests.sidecar_fixtures import (
     FIXTURE_TS,
     SidecarTestCase,
@@ -479,6 +483,128 @@ class ProvenanceContractTests(SidecarTestCase):
         self.assertEqual(
             second["artifacts"], first["artifacts"]
         )
+
+
+class PosixLegacyActionJoinTests(SidecarTestCase):
+    """Legacy NULL-file_id actions join by v5 path key, never POSIX NOCASE."""
+
+    def _add_posix_file(self, run_id: int, abs_path: str, rel_path: str) -> int:
+        assert self.connection is not None
+        parent, _separator, filename = abs_path.rpartition("/")
+        ext = "." + filename.rsplit(".", 1)[1] if "." in filename else ""
+        cursor = self.connection.execute(
+            "INSERT INTO files (rel_path, abs_path, path_key, rel_path_key, "
+            "parent_dir, filename, ext, size_bytes, mtime_utc, ctime_utc, "
+            "nlink, is_reparse, scan_run_id, status) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 100, ?, ?, 1, 0, ?, 'active')",
+            (
+                rel_path,
+                abs_path,
+                abs_path,
+                rel_path,
+                parent,
+                filename,
+                ext,
+                FIXTURE_TS,
+                FIXTURE_TS,
+                run_id,
+            ),
+        )
+        self.connection.commit()
+        return int(cursor.lastrowid)
+
+    def _seed_posix_case_pair(self) -> tuple[int, int, int]:
+        assert self.connection is not None
+        cursor = self.connection.execute(
+            "INSERT INTO scan_runs (started_at, finished_at, status, platform) "
+            "VALUES (?, ?, 'completed', 'posix')",
+            (FIXTURE_TS, FIXTURE_TS),
+        )
+        self.connection.commit()
+        run_id = int(cursor.lastrowid)
+        self.run_id = run_id
+        upper = self._add_posix_file(run_id, "/mnt/x/Report.txt", "Report.txt")
+        lower = self._add_posix_file(run_id, "/mnt/x/report.txt", "report.txt")
+        action = helpers.insert_quarantine_action_row(
+            self.connection,
+            None,
+            original_path="/mnt/x/Report.txt",
+            batch_id="batch-posix",
+            quarantine_path="/mnt/x/_QUARANTINE/batch-posix/Report.txt",
+            moved_at=FIXTURE_TS,
+            platform_kind="posix",
+        )
+        self.close_writer()
+        return upper, lower, action
+
+    def test_posix_case_variants_do_not_share_legacy_action(self) -> None:
+        _upper, _lower, action = self._seed_posix_case_pair()
+        payload = self.export()
+        by_rel = {item["raw_path"]: item for item in payload["artifacts"]}
+        self.assertEqual(set(by_rel), {"Report.txt", "report.txt"})
+        self.assertEqual(
+            by_rel["Report.txt"]["quarantined_path"],
+            "/mnt/x/_QUARANTINE/batch-posix/Report.txt",
+        )
+        self.assertIsNone(by_rel["report.txt"]["quarantined_path"])
+        action_id = f"{sidecar.QUARANTINE_SNAPSHOT_PREFIX}{action}"
+        self.assertIn(action_id, by_rel["Report.txt"]["input_snapshot_ids"])
+        self.assertNotIn(action_id, by_rel["report.txt"]["input_snapshot_ids"])
+
+        batched = self.export(batch="batch-posix")
+        self.assertEqual(
+            [item["raw_path"] for item in batched["artifacts"]], ["Report.txt"]
+        )
+
+    def test_copied_posix_fixture_exports_read_only_without_wal_upgrade(self) -> None:
+        _upper, _lower, action = self._seed_posix_case_pair()
+        raw = sqlite3.connect(self.db_path)
+        try:
+            raw.execute("PRAGMA journal_mode = DELETE")
+            raw.commit()
+        finally:
+            raw.close()
+        copied = self.tmp / "copied-posix.sqlite3"
+        copied.write_bytes(self.db_path.read_bytes())
+        before_hash = _sha256_file(copied)
+        with mock.patch.object(
+            platform, "platform_kind", return_value=platform.PLATFORM_POSIX
+        ):
+            payload = sidecar.export_from_path(copied)
+        by_rel = {item["raw_path"]: item for item in payload["artifacts"]}
+        self.assertEqual(set(by_rel), {"Report.txt", "report.txt"})
+        self.assertIn(
+            f"{sidecar.QUARANTINE_SNAPSHOT_PREFIX}{action}",
+            by_rel["Report.txt"]["input_snapshot_ids"],
+        )
+        self.assertIsNone(by_rel["report.txt"]["quarantined_path"])
+        self.assertEqual(_sha256_file(copied), before_hash)
+        self.assertFalse(Path(str(copied) + "-wal").exists())
+        self.assertFalse(Path(str(copied) + "-shm").exists())
+
+    def test_windows_legacy_exact_key_still_matches_case_insensitively(self) -> None:
+        self.ensure_scan()
+        self.add_file(r"E:\Archive\Temp.bin", rel_path=r"Archive\Temp.bin")
+        assert self.connection is not None
+        helpers.insert_quarantine_action_row(
+            self.connection,
+            None,
+            original_path=r"E:\Archive\temp.bin",
+            original_path_key=r"E:\Archive\temp.bin",
+            batch_id="batch-win",
+            quarantine_path=r"E:\_QUARANTINE\batch-win\Archive\Temp.bin",
+            moved_at=FIXTURE_TS,
+            platform_kind="windows",
+        )
+        self.close_writer()
+        payload = self.export()
+        entry = payload["artifacts"][0]
+        self.assertEqual(
+            entry["quarantined_path"],
+            r"E:\_QUARANTINE\batch-win\Archive\Temp.bin",
+        )
+        batched = self.export(batch="batch-win")
+        self.assertEqual(len(batched["artifacts"]), 1)
 
 
 class VolumeSerialKindTests(SidecarTestCase):

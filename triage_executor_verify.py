@@ -11,6 +11,7 @@ from datetime import datetime
 from typing import Any
 
 import triage_guardrails as guardrails
+import triage_linux_preview as linux_preview
 import triage_schema as schema
 
 from triage_executor_journal import (
@@ -61,6 +62,8 @@ def verify_quarantine_hashes(
     """
 
     dry_run = _require_bool(dry_run, "dry_run")
+    if not dry_run:
+        linux_preview.require_mutation_allowed("verify-quarantine-hashes")
     if batch_id is not None:
         validate_batch_id(batch_id)
     guard = schema.writer_lock(connection) if not dry_run else nullcontext()
@@ -353,6 +356,8 @@ def verify_quarantine_provenance(
     """
 
     dry_run = _require_bool(dry_run, "dry_run")
+    if not dry_run:
+        linux_preview.require_mutation_allowed("verify-quarantine-roots")
     if batch_id is not None:
         validate_batch_id(batch_id)
     explicit_qroot = validate_quarantine_root(drive_root, None)

@@ -42,9 +42,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import BinaryIO
 
+import triage_linux_preview as linux_preview
 from triage_schema_v5 import (
     SchemaMigrationError,
     migrate_v4_to_v5,
+    structure_problems,
     verify_v5_schema,
 )
 from triage_schema_v5 import compute_path_key as compute_path_key
@@ -52,6 +54,16 @@ from triage_schema_v5 import compute_rel_path_key as compute_rel_path_key
 
 SCHEMA_VERSION = 5
 MEMORY_DATABASE = ":memory:"
+
+EXISTING_DATABASE_MIGRATION_REFUSED_MESSAGE = (
+    "existing database requires schema v5 migration or repair on the read-only "
+    "Linux preview; back up the database first and use a copy or a fresh "
+    "database under .runtime/ instead of migrating in place"
+)
+
+
+class ExistingDatabaseMigrationRefused(SchemaMigrationError):
+    """Raised before any write when an existing DB needs v5 migration on POSIX."""
 
 FILE_STATUSES: tuple[str, ...] = ("active", "quarantined", "restored", "missing")
 SCAN_RUN_STATUSES: tuple[str, ...] = ("running", "completed", "failed", "aborted")
@@ -109,6 +121,55 @@ def _is_memory(db_path: str | Path) -> bool:
     return text == MEMORY_DATABASE or text.startswith("file::memory:")
 
 
+def _database_version_stamp(connection: sqlite3.Connection) -> int:
+    user_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+    recorded = 0
+    try:
+        row = connection.execute(
+            "SELECT value FROM schema_meta WHERE key = 'schema_version'"
+        ).fetchone()
+        if row is not None:
+            recorded = int(row[0])
+    except (sqlite3.Error, TypeError, ValueError):
+        recorded = 0
+    return max(user_version, recorded)
+
+
+def _inspect_existing_database(path: Path, *, timeout: float = 30.0) -> None:
+    """Fail closed when an existing DB is not already a complete v5 database.
+
+    Runs on a separate read-only connection before the caller opens a
+    read-write handle, so a POSIX preview open can never change journal mode,
+    run the v5 migration, or write a pre-v5 backup.  The default
+    ``connect_database`` path keeps its Windows migration behaviour.
+    """
+
+    try:
+        reader = sqlite3.connect(
+            f"{path.as_uri()}?mode=ro", uri=True, timeout=timeout
+        )
+    except sqlite3.Error as error:
+        raise SchemaMigrationError(f"schema v5 inspection failed: {error}") from error
+    try:
+        reader.row_factory = sqlite3.Row
+        reader.execute("PRAGMA busy_timeout = 5000")
+        newest = _database_version_stamp(reader)
+        if newest > SCHEMA_VERSION:
+            raise SchemaMigrationError(
+                f"database schema version {newest} is newer than this build "
+                f"({SCHEMA_VERSION}); upgrade the tool"
+            )
+        problems = structure_problems(reader, include_quarantine=True)
+    except sqlite3.Error as error:
+        raise SchemaMigrationError(f"schema v5 inspection failed: {error}") from error
+    finally:
+        reader.close()
+    if problems:
+        raise ExistingDatabaseMigrationRefused(
+            EXISTING_DATABASE_MIGRATION_REFUSED_MESSAGE
+        )
+
+
 def connect_database(
     db_path: str | Path = MEMORY_DATABASE,
     *,
@@ -123,28 +184,41 @@ def connect_database(
 
     Initialization runs the single-transaction v5 migration
     (:func:`triage_schema_v5.migrate_v4_to_v5`).  A refused, locked or corrupt
-    migration closes the handle before re-raising, so a failed open never leaks a
-    SQLite file handle on Windows.  ``locked``/``busy`` failures surface as
+    migration closes the handle before re-raising, so a failed open never leaks
+    a SQLite file handle on Windows.  ``locked``/``busy`` failures surface as
     :class:`SchemaMigrationError` with an :class:`sqlite3.OperationalError` cause.
+
+    On the read-only POSIX preview, an existing database is inspected read-only
+    first: if it is not already complete schema v5 the open is refused before
+    any journal-mode, WAL, migration, or backup write.  An existing complete v5
+    database is opened without a WAL upgrade or schema initialization.
     """
 
+    resolved: Path | None = None
+    guarded_existing = False
     if not _is_memory(db_path):
-        Path(db_path).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
+        resolved = Path(db_path).expanduser().resolve()
+        exists = resolved.is_file()
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+        guarded_existing = exists and linux_preview.is_read_only_preview_host()
+        if guarded_existing and resolved is not None:
+            _inspect_existing_database(resolved, timeout=timeout)
 
     connection = sqlite3.connect(str(db_path), timeout=timeout)
     try:
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA busy_timeout = 5000")
         connection.execute("PRAGMA foreign_keys = ON")
-        try:
-            connection.execute("PRAGMA journal_mode = WAL")
-        except sqlite3.DatabaseError as error:
-            # A non-SQLite file fails here before the migration can inspect it.
-            raise SchemaMigrationError(
-                f"schema v5 inspection failed: {error}"
-            ) from error
+        if not guarded_existing:
+            try:
+                connection.execute("PRAGMA journal_mode = WAL")
+            except sqlite3.DatabaseError as error:
+                # A non-SQLite file fails here before the migration can inspect it.
+                raise SchemaMigrationError(
+                    f"schema v5 inspection failed: {error}"
+                ) from error
         connection.execute("PRAGMA synchronous = NORMAL")
-        if initialize:
+        if initialize and not guarded_existing:
             initialize_schema(connection)
     except BaseException:
         connection.close()
@@ -158,12 +232,16 @@ def connect_readonly_database(
     """Open an existing database in SQLite read-only mode.
 
     Used by read-only preview commands so they cannot create a database, write
-    schema metadata, or change journal mode.  The caller closes the connection.
+    schema metadata, or change journal mode.  On the read-only POSIX preview an
+    existing database that still needs v5 migration or repair is refused with a
+    copy-first error before any query runs.  The caller closes the connection.
     """
 
     path = Path(db_path).expanduser().resolve()
     if not path.is_file():
         raise FileNotFoundError(f"database not found: {path}")
+    if linux_preview.is_read_only_preview_host():
+        _inspect_existing_database(path, timeout=timeout)
     connection = sqlite3.connect(
         f"{path.as_uri()}?mode=ro", uri=True, timeout=timeout
     )

@@ -19,6 +19,7 @@ from collections.abc import Iterable
 from datetime import datetime
 
 import triage_guardrails as guardrails
+import triage_linux_preview as linux_preview
 import triage_schema as schema
 
 from triage_executor_journal_purge import (
@@ -102,6 +103,7 @@ def reconcile_quarantine_journal(
     are recorded as ``needs_operator`` and block later operations on those paths.
     """
 
+    linux_preview.require_mutation_allowed("reconcile")
     if connection.row_factory is None:
         connection.row_factory = sqlite3.Row
     now_iso = _utc_iso_for(now)
