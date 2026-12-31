@@ -19,6 +19,7 @@ from triage_executor_models import (
     _clean_reason,
     executor_facade,
 )
+from triage_executor_numeric import int_or_none as _int_or_none
 from triage_executor_numeric import size_or_none as _size_or_none
 from triage_executor_paths import (
     _normalized_drive_identity,
@@ -225,6 +226,28 @@ def _verify_stored_quarantine_source(
     if not verified:
         return "blocked", f"quarantined file failed verification: {why}"
     return "ok", ""
+
+def _linked_action(
+    connection: sqlite3.Connection, row: sqlite3.Row
+) -> tuple[sqlite3.Row | None, str]:
+    """The entry's linked action, refusing an absent link instead of resolving ``-1``.
+
+    A purge or rollback entry is always written with its ``action_id``, so a NULL
+    link only means the link was lost or edited.  Resolving it to a sentinel id
+    could finalize the entry against an unrelated action that happens to own it.
+    """
+
+    action_id = _int_or_none(row["action_id"])
+    if action_id is None:
+        if row["action_id"] is None:
+            return None, "journal entry has no linked quarantine action"
+        return None, "journal action id is malformed"
+    action = connection.execute(
+        "SELECT * FROM quarantine_actions WHERE action_id = ?", (action_id,)
+    ).fetchone()
+    if action is None:
+        return None, "linked quarantine action is missing"
+    return action, ""
 
 def _stored_action_hash(
     row: sqlite3.Row, *, action_label: str = "quarantine action"

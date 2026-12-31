@@ -1494,11 +1494,16 @@ class PurgeGateTest(GateTestCase):
             now=NOW,
         )
 
-    def assert_blocked_for_missing_move(self, result: executor.QuarantineResult) -> None:
+    def assert_blocked_for_missing_move(
+        self,
+        result: executor.QuarantineResult,
+        item: executor.QuarantineItem | None = None,
+    ) -> None:
+        target = result.items[0] if item is None else item
         self.assertEqual(result.purged, 0)
-        self.assertEqual(result.items[0].status, "blocked")
+        self.assertEqual(target.status, "blocked")
         self.assertEqual(
-            result.items[0].reason,
+            target.reason,
             "purge requires exactly one completed move journal entry; "
             "operator review required",
         )
@@ -1542,7 +1547,15 @@ class PurgeGateTest(GateTestCase):
 
                 result = self.purge_once(dry_run=False)
 
-                self.assert_blocked_for_missing_move(result)
+                # Earlier cases stay queued as blocked candidates, so match this
+                # case's own item instead of whatever lands at items[0].
+                current = [
+                    item
+                    for item in result.items
+                    if item.quarantine_path == str(seeded["quarantine_path"])
+                ]
+                self.assertEqual(len(current), 1)
+                self.assert_blocked_for_missing_move(result, current[0])
                 self.assertTrue(Path(seeded["quarantine_path"]).exists())
                 self.assertEqual(self.file_snapshot(), files_before)
                 action = self.connection.execute(
@@ -1640,7 +1653,7 @@ class PurgeGateTest(GateTestCase):
         ).fetchone()
         self.assertEqual(journal["phase"], "needs_operator")
         self.assertEqual(journal["conflict_state"], "inventory_identity_ambiguous")
-        self.assertIn("unique move journal", journal["error"])
+        self.assertIn("unique completed move journal", journal["error"])
         action = self.connection.execute(
             "SELECT * FROM quarantine_actions WHERE action_id = ?",
             (int(seeded["action_id"]),),
@@ -1648,6 +1661,130 @@ class PurgeGateTest(GateTestCase):
         self.assertEqual(action["status"], "quarantined")
         self.assertIsNone(action["purged_at"])
         self.assertEqual(self.file_snapshot(), files_before)
+
+    def test_a_null_action_link_cannot_finalize_an_interrupted_purge(self) -> None:
+        # A purge entry is always written with its action_id, so a NULL link is a
+        # lost or edited link. Recovery must refuse it instead of resolving the
+        # sentinel -1, which is a legal SQLite action id another row can own.
+        payload = b"aged"
+        path = self.write("Archive/null-link.bin", payload)
+        file_id = self.add_file(path, status="quarantined", size_bytes=len(payload))
+        decision_id = self.add_decision(file_id)
+        qpath = self.qroot / "batch-gate" / "Archive" / "null-link.bin"
+        digest = hashlib.sha256(payload).hexdigest()
+        decoy = self.add_action(
+            file_id,
+            batch_id="batch-gate",
+            original_path=path,
+            quarantine_path=qpath,
+            size_bytes=len(payload),
+            sha256=digest,
+            batch_rel_path="Archive/null-link.bin",
+        )
+        self.connection.execute(
+            "UPDATE quarantine_actions SET action_id = -1 WHERE action_id = ?",
+            (decoy,),
+        )
+        purge_entry = self.insert_journal(
+            action_id=None,
+            batch_id="batch-gate",
+            decision_id=decision_id,
+            file_id=file_id,
+            operation="purge",
+            phase="purge_prepared",
+            original_path=str(path),
+            quarantine_path=str(qpath),
+            size_bytes=len(payload),
+            expected_sha256=digest,
+            batch_rel_path="Archive/null-link.bin",
+        )
+        # The only move row the sentinel -1 would own is an aborted move.
+        self.insert_journal(
+            action_id=-1,
+            batch_id="batch-gate",
+            decision_id=decision_id,
+            file_id=file_id,
+            operation="move",
+            phase="aborted",
+            original_path=str(path),
+            quarantine_path=str(qpath),
+            size_bytes=len(payload),
+            expected_sha256=digest,
+            batch_rel_path="Archive/null-link.bin",
+        )
+        # Absent source and no inventory row, so only the link stands in the way.
+        self.connection.execute("DELETE FROM files WHERE file_id = ?", (file_id,))
+        self.connection.commit()
+        files_before = self.file_snapshot()
+
+        result = self.purge_once(dry_run=False)
+
+        self.assertEqual(result.purged, 0)
+        journal = self.connection.execute(
+            "SELECT * FROM quarantine_journal WHERE journal_id = ?",
+            (int(purge_entry["journal_id"]),),
+        ).fetchone()
+        self.assertEqual(journal["phase"], "needs_operator")
+        self.assertEqual(journal["conflict_state"], "missing_action")
+        self.assertIn("no linked quarantine action", journal["error"])
+        action = self.connection.execute(
+            "SELECT * FROM quarantine_actions WHERE action_id = -1"
+        ).fetchone()
+        self.assertEqual(action["status"], "quarantined")
+        self.assertIsNone(action["purged_at"])
+        self.assertEqual(self.file_snapshot(), files_before)
+
+    def test_a_null_action_link_cannot_finalize_a_rollback(self) -> None:
+        payload = b"rollback payload"
+        original = self.write("Archive/null-link-rollback.bin", payload)
+        file_id = self.add_file(original, status="quarantined", size_bytes=len(payload))
+        decision_id = self.add_decision(file_id)
+        qpath = self.qroot / "batch-gate" / "Archive" / "null-link-rollback.bin"
+        digest = hashlib.sha256(payload).hexdigest()
+        decoy = self.add_action(
+            file_id,
+            batch_id="batch-gate",
+            original_path=original,
+            quarantine_path=qpath,
+            size_bytes=len(payload),
+            sha256=digest,
+            batch_rel_path="Archive/null-link-rollback.bin",
+        )
+        self.connection.execute(
+            "UPDATE quarantine_actions SET action_id = -1 WHERE action_id = ?",
+            (decoy,),
+        )
+        rollback_entry = self.insert_journal(
+            action_id=None,
+            batch_id="batch-gate",
+            decision_id=decision_id,
+            file_id=file_id,
+            operation="rollback",
+            phase="rollback_prepared",
+            original_path=str(original),
+            quarantine_path=str(qpath),
+            size_bytes=len(payload),
+            expected_sha256=digest,
+            batch_rel_path="Archive/null-link-rollback.bin",
+        )
+        self.connection.commit()
+
+        result = executor.reconcile_quarantine_journal(self.connection, now=NOW)
+
+        self.assertEqual(result.items[0].phase, "needs_operator")
+        journal = self.connection.execute(
+            "SELECT * FROM quarantine_journal WHERE journal_id = ?",
+            (int(rollback_entry["journal_id"]),),
+        ).fetchone()
+        self.assertEqual(journal["phase"], "needs_operator")
+        self.assertEqual(journal["conflict_state"], "missing_action")
+        self.assertIn("no linked quarantine action", journal["error"])
+        action = self.connection.execute(
+            "SELECT * FROM quarantine_actions WHERE action_id = -1"
+        ).fetchone()
+        self.assertEqual(action["status"], "quarantined")
+        self.assertIsNone(action["restored_at"])
+        self.assertTrue(Path(original).exists())
 
 
 class ExecutorSizeGateTest(GateTestCase):

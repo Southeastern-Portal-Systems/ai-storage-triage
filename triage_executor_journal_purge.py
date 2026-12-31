@@ -14,6 +14,7 @@ import triage_schema as schema
 from triage_executor_journal_records import (
     _action_matches_journal,
     _journal_item_from_row,
+    _linked_action,
     _mark_journal_needs_operator,
     _mark_journal_terminal,
     _observe_journal_path,
@@ -23,7 +24,7 @@ from triage_executor_journal_records import (
 )
 from triage_executor_models import JournalReconciliationItem, _clean_reason
 from triage_executor_numeric import size_or_none as _size_or_none
-from triage_executor_platform import _int_or_none
+from triage_executor_platform import _int_or_none, original_move
 
 
 def _linked_decision(
@@ -88,18 +89,14 @@ def _purge_file_inventory_scope(
             None,
         )
     file_id = action_file_id if action_file_id is not None else journal_file_id
-    move_rows = connection.execute(
-        "SELECT * FROM quarantine_journal "
-        "WHERE operation = 'move' AND action_id = ? ORDER BY journal_id",
-        (int(action["action_id"]),),
-    ).fetchall()
-    if len(move_rows) != 1:
+    action_id = _int_or_none(action["action_id"])
+    move_row = None if action_id is None else original_move(connection, action_id)
+    if move_row is None:
         return (
             "ambiguous",
-            "cannot resolve a unique move journal for this quarantine action",
+            "cannot resolve a unique completed move journal for this quarantine action",
             None if file_id is None else int(file_id),
         )
-    move_row = move_rows[0]
     if file_id is None:
         return "none", "", None
     file_row = connection.execute(
@@ -242,18 +239,13 @@ def _reconcile_purge_entry(
     extra_deny: Iterable[str | os.PathLike[str]] | None,
     policy: guardrails.GuardrailPolicy | None,
 ) -> JournalReconciliationItem:
-    action = connection.execute(
-        "SELECT * FROM quarantine_actions WHERE action_id = ?",
-        (int(row["action_id"]),)
-        if row["action_id"] is not None
-        else (-1,),
-    ).fetchone()
+    action, link_reason = _linked_action(connection, row)
     if action is None:
         return _mark_journal_needs_operator(
             connection,
             row,
             conflict_state="missing_action",
-            detail="linked quarantine action is missing",
+            detail=link_reason,
             now_iso=now_iso,
         )
     if not _action_matches_journal(action, validated):

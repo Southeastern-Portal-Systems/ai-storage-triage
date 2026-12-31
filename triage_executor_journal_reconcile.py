@@ -15,6 +15,7 @@ from triage_executor_journal_records import (
     _action_matches_journal,
     _journal_item_from_row,
     _journal_sha,
+    _linked_action,
     _mark_journal_needs_operator,
     _mark_journal_terminal,
     _observe_journal_path,
@@ -282,18 +283,13 @@ def _reconcile_rollback_entry(
     extra_deny: Iterable[str | os.PathLike[str]] | None,
     policy: guardrails.GuardrailPolicy | None,
 ) -> JournalReconciliationItem:
-    action = connection.execute(
-        "SELECT * FROM quarantine_actions WHERE action_id = ?",
-        (int(row["action_id"]),)
-        if row["action_id"] is not None
-        else (-1,),
-    ).fetchone()
+    action, link_reason = _linked_action(connection, row)
     if action is None:
         return _mark_journal_needs_operator(
             connection,
             row,
             conflict_state="missing_action",
-            detail="linked quarantine action is missing",
+            detail=link_reason,
             now_iso=now_iso,
         )
     if not _action_matches_journal(action, validated):
