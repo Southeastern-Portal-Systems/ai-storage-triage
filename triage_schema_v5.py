@@ -29,6 +29,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import triage_path_kind
 import triage_platform
 import triage_schema_v5_ddl as _ddl
 
@@ -472,10 +473,11 @@ def _roots_declaration(roots_json: Any, *, tolerant: bool) -> str | None:
 def _resolve_run_platforms(
     connection: sqlite3.Connection, default_platform: str
 ) -> tuple[dict[int, str], list[int]]:
-    """Per-run platform: the stored column first, then ``roots_json``, then the default.
+    """Per-run platform: the stored column, then ``roots_json``, then the paths.
 
-    Returns the resolved map and the runs whose stored column and ``roots_json`` disagree
-    (the column wins for the keys; review findings M1 and R1).
+    A run with no stored value is read exactly as every reader reads it, through
+    ``triage_path_kind.resolve_run_platform`` (review R3a); the column wins for the keys,
+    and the runs whose column and ``roots_json`` disagree come back too (M1, R1).
     """
 
     if "scan_runs" not in _names(connection, "table"):
@@ -494,6 +496,15 @@ def _resolve_run_platforms(
             if declared is not None and declared != stored:
                 conflicts.append(run_id)
             platforms[run_id] = stored
+            continue
+        if has_column:
+            # Read an unset run the way the readers do, never the default (review R3a).
+            try:
+                platforms[run_id] = triage_path_kind.resolve_run_platform(
+                    connection, run_id, default_platform=default_platform
+                ).kind
+            except triage_path_kind.PlatformEvidenceError as error:
+                raise SchemaMigrationError(str(error)) from error
             continue
         declared = _roots_declaration(row[1], tolerant=False)
         platforms[run_id] = default_platform if declared is None else declared
@@ -706,6 +717,9 @@ def migrate_v4_to_v5(
             return report
         # Read-only refusals first, so an unmigratable database writes no backup (M4).
         legacy = _legacy_live_required(connection, mode)
+        # Only an upgrade that adds the column fills it: an unset run in a database that
+        # already had ``platform`` is read through path evidence, never rewritten (R3a).
+        fills_platforms = "platform" not in _table_columns(connection, "scan_runs")
         runs, conflicts = _resolve_run_platforms(connection, default_platform)
         ticker.tick("platforms")
         report["platforms"] = runs
@@ -731,7 +745,8 @@ def migrate_v4_to_v5(
         ticker.tick("snapshot-verify")
         _refuse_orphans(connection)
         ticker.tick("foreign-key-check")
-        report["platforms_written"] = _apply_platforms(connection, ticker, runs)
+        if fills_platforms:
+            report["platforms_written"] = _apply_platforms(connection, ticker, runs)
         if mode:
             _backfill_quarantine_keys(connection, ticker)
         # Drop the key objects before recreating them: ``IF NOT EXISTS`` would keep a

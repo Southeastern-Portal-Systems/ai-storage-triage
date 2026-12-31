@@ -17,6 +17,7 @@ import unittest
 
 import tests.test_schema as base
 import tests.test_schema_migration as migration
+import triage_path_kind as path_kind
 import triage_schema_v5 as v5
 
 STAMP = base.STAMP
@@ -24,6 +25,7 @@ BAD_VALUES = ("linux", "", "Windows")
 GOOD_VALUES = ("windows", "posix")
 TRIGGERS = ("trg_scan_runs_platform_insert", "trg_scan_runs_platform_update")
 REASON = "scan run platform is not supported"
+POSIX_SERIAL = "12345678-1234-4234-8234-123456789abc"
 # ``canonical_sql`` lower-cases and drops the spaces beside ``(``, ``)`` and ``,``.
 FRESH_DEFINITION = "platform text check(platform is null or platform in('windows','posix'))"
 
@@ -50,11 +52,15 @@ class PlatformCase(base.SchemaCase):
         self.assertIn(REASON, str(caught.exception))
 
     def plain_column_database(self, name):
-        """A v4 database that already got ``platform`` as plain ``TEXT``, as an older
-        upgrade left it (roadmap §2.3.1)."""
+        """A v4 database an older upgrade left with ``platform`` as plain ``TEXT`` and
+        every run already filled, as that upgrade did (roadmap §2.3.1)."""
 
         path = self.build(4, name)
-        self.execute(path, ("ALTER TABLE scan_runs ADD COLUMN platform TEXT", ()))
+        self.execute(
+            path,
+            ("ALTER TABLE scan_runs ADD COLUMN platform TEXT", ()),
+            ("UPDATE scan_runs SET platform = 'windows' WHERE run_id = 1", ()),
+        )
         return path
 
 
@@ -196,8 +202,9 @@ class UpgradedPlatformCheckTest(PlatformCase):
         )
         report = self.migrate(path)
         self.assertEqual(
-            (report["migrated"], report["backup_path"], report["files_rebuilt"]),
-            (True, None, False),
+            (report["migrated"], report["backup_path"], report["files_rebuilt"],
+             report["platforms_written"]),
+            (True, None, False, 0),
         )
         # A repair writes no pre-v5 copy: nothing beyond what already existed appears.
         self.assertEqual(sorted(self.root.glob("*.pre-v5-*")), [])
@@ -219,6 +226,88 @@ class UpgradedPlatformCheckTest(PlatformCase):
             )
         finally:
             connection.close()
+
+
+def insert_v5_run(connection, *, platform_value=None, roots_json="[]"):
+    """A v5 run whose ``platform`` is unset and whose roots declare no platform."""
+
+    cursor = connection.execute(
+        "INSERT INTO scan_runs (started_at, finished_at, roots_json, status, platform)"
+        " VALUES (?, ?, ?, 'completed', ?)",
+        (STAMP, STAMP, roots_json, platform_value),
+    )
+    return int(cursor.lastrowid)
+
+
+def insert_v5_file(connection, run_id, abs_path):
+    """A ``files`` row with the identity keys a POSIX run writes (keys are exact)."""
+
+    name = abs_path.rpartition("/")[2]
+    cursor = connection.execute(
+        "INSERT INTO files (drive_serial, rel_path, abs_path, path_key, rel_path_key,"
+        " parent_dir, filename, ext, size_bytes, mtime_utc, ctime_utc, nlink, is_reparse,"
+        " scan_run_id, status)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, '', 100, ?, ?, 1, 0, ?, 'active')",
+        (
+            POSIX_SERIAL, name, abs_path, abs_path, name,
+            abs_path.rpartition("/")[0], name, STAMP, STAMP, run_id,
+        ),
+    )
+    return int(cursor.lastrowid)
+
+
+class RepairKeepsStoredPlatformTest(PlatformCase):
+    """A repaired v5 database installs the guards and writes no platform (review R3a).
+
+    The database is complete v5 apart from the two triggers, as a database upgraded
+    before R3a is, and one run has no platform while its paths are POSIX.  The repair
+    must not resolve that run to the Windows default: ``triage_path_kind`` reads it
+    through path evidence, and a write here would contradict every reader.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.path = self.fresh_v5("repair-posix.sqlite3")
+        self.connection = base.open_database(self.path)
+        self.addCleanup(self.connection.close)
+        self.run_id = insert_v5_run(self.connection)
+        insert_v5_file(self.connection, self.run_id, "/mnt/x/B.txt")
+        insert_v5_file(self.connection, self.run_id, "/mnt/x/a.txt")
+        self.connection.commit()
+        for name in TRIGGERS:
+            self.connection.execute(f"DROP TRIGGER {name}")
+        self.connection.commit()
+
+    def test_the_repair_installs_the_triggers_and_writes_no_platform(self):
+        self.assertTrue(v5.structure_problems(self.connection))
+        report = self.migrate(self.path)
+        self.assertEqual(
+            (
+                report["migrated"], report["platforms_written"], report["backup_path"],
+                report["files_rebuilt"],
+            ),
+            (True, 0, None, False),
+        )
+        # The report shows what the readers see; none of it is stored.
+        self.assertEqual(report["platforms"], {self.run_id: "posix"})
+        self.assertEqual(
+            base.rows(
+                self.connection,
+                "SELECT run_id, started_at, platform FROM scan_runs ORDER BY run_id",
+            ),
+            [(self.run_id, STAMP, None)],
+        )
+        self.assertTrue(set(TRIGGERS) <= self.triggers(self.connection))
+        self.assertEqual(v5.structure_problems(self.connection), [])
+        self.assertEqual(
+            path_kind.resolve_run_platform(self.connection, self.run_id),
+            path_kind.RunPlatform("posix", "paths", False),
+        )
+        self.assert_refused(
+            self.connection,
+            "INSERT INTO scan_runs (started_at, platform) VALUES (?, 'linux')",
+            (STAMP,),
+        )
 
 
 if __name__ == "__main__":

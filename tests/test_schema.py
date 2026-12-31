@@ -777,10 +777,11 @@ class SchemaSurfaceTest(unittest.TestCase):
                     found.add(node.module.split(".")[0])
             return found
 
+        # Both first-party helpers are themselves stdlib-only: no new dependency.
         self.assertEqual(imports(MODULE_PATH),
                          {"__future__", "json", "os", "sqlite3", "time", "collections",
-                          "datetime", "pathlib", "typing", "triage_platform",
-                          "triage_schema_v5_ddl"})
+                          "datetime", "pathlib", "typing", "triage_path_kind",
+                          "triage_platform", "triage_schema_v5_ddl"})
         self.assertEqual(imports(DDL_PATH), {"__future__", "sqlite3"})
 
 
