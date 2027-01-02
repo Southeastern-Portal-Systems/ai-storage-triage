@@ -12,9 +12,11 @@ import hashlib
 import http.client
 import json
 import os
+import socket
 import stat
 import tempfile
 import threading
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1682,6 +1684,40 @@ class ServerTestCase(unittest.TestCase):
         )
         self.assertEqual(status, 415)
         self.assertEqual(payload["error"], "unsupported_media_type")
+
+    def test_rejected_post_drains_request_body_before_closing(self) -> None:
+        self.add_file("drain.txt", content=b"drain")
+        self.start_server()
+        assert self.server is not None
+        body = b'{"verdict": "keep"}'
+        head = (
+            b"POST /api/decisions/1/override HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Origin: http://evil.example\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Content-Length: " + str(len(body)).encode("ascii") + b"\r\n"
+            b"Connection: close\r\n\r\n"
+        )
+        sock = socket.create_connection(
+            ("127.0.0.1", self.server.server_address[1]), timeout=5
+        )
+        try:
+            sock.sendall(head)
+            # Delay the body so the server rejects while it is still unread;
+            # an undrained close resets the connection and loses the 403.
+            time.sleep(0.05)
+            sock.sendall(body)
+            chunks = []
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        finally:
+            sock.close()
+        response = b"".join(chunks)
+        self.assertTrue(response.startswith(b"HTTP/1.1 403"), response[:80])
+        self.assertIn(b"forbidden_origin", response)
 
     def test_quarantine_batches_preview_then_restore(self) -> None:
         file_id, path = self.add_file(

@@ -1275,8 +1275,13 @@ class TriageRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     server: TriageHTTPServer
+    _body_drained = False
 
     # -- entry points ---------------------------------------------------- #
+
+    def parse_request(self) -> bool:
+        self._body_drained = False
+        return super().parse_request()
 
     def do_GET(self) -> None:  # noqa: N802 - http.server API
         try:
@@ -1377,6 +1382,7 @@ class TriageRequestHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             raise ApiError(413, "payload_too_large", "request body is too large")
         raw = self.rfile.read(length) if length else b""
+        self._body_drained = True
         if not raw:
             return {}
         try:
@@ -1388,14 +1394,25 @@ class TriageRequestHandler(BaseHTTPRequestHandler):
         return parsed
 
     def _discard_body(self) -> None:
-        """Consume a small rejected request body so keep-alive parsing stays sane."""
+        """Consume a small rejected request body so keep-alive parsing stays sane.
 
+        Closing a socket with unread request bytes makes Windows send a TCP reset
+        that can discard the error response we just wrote; draining the bounded
+        body first keeps the JSON error deliverable.
+        """
+
+        if self._body_drained:
+            return
+        self._body_drained = True
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             length = 0
         if 0 < length <= MAX_BODY_BYTES:
-            self.rfile.read(length)
+            try:
+                self.rfile.read(length)
+            except OSError:
+                return
         elif length > MAX_BODY_BYTES:
             self.close_connection = True
 
@@ -1602,6 +1619,8 @@ class TriageRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Security-Policy", _CSP)
 
     def _send_json(self, status: int, payload: Mapping[str, Any]) -> None:
+        if int(status) >= 400:
+            self._discard_body()
         body = json.dumps(
             lookup.redact_payload(payload),
             ensure_ascii=False,
