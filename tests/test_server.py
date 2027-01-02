@@ -528,7 +528,9 @@ class ServerTestCase(unittest.TestCase):
         first_id, first_path = self.add_file("alpha.bin", content=b"a" * 10)
         second_id, second_path = self.add_file("beta.bin", content=b"a" * 10)
         third_id, _third_path = self.add_file("gamma.bin", content=b"g" * 10)
-        winner_id = self.add_file_row(r"D:\Archive\gamma.bin")
+        fixture_drive = self.root.drive.rstrip(":\\").upper()
+        winner_drive = "Z" if fixture_drive != "Z" else "Y"
+        winner_id = self.add_file_row(f"{winner_drive}:\\Archive\\gamma.bin")
         group_id = self.add_duplicate_group([first_id, second_id], size=10)
         self.add_decision(first_id, group_id=group_id, verdict="quarantine", confidence=0.9)
         self.add_decision(second_id, group_id=group_id, verdict="review", confidence=0.2)
@@ -559,7 +561,9 @@ class ServerTestCase(unittest.TestCase):
         self.assertEqual(len(group["copies"]), 3)
         kept = [copy for copy in group["copies"] if copy["kept"]]
         self.assertEqual(len(kept), 1)
-        self.assertTrue(kept[0]["abs_path"].lower().startswith("d:\\archive"))
+        self.assertTrue(
+            kept[0]["abs_path"].lower().startswith(f"{winner_drive.lower()}:\\archive")
+        )
 
         status, _headers, by_category = self.json_call(
             "GET", "/api/queue?verdict=review&category=active_project"
@@ -568,7 +572,9 @@ class ServerTestCase(unittest.TestCase):
         self.assertEqual(by_category["total"], 1)
         self.assertEqual(by_category["items"][0]["filename"], "gamma.bin")
 
-        status, _headers, by_drive = self.json_call("GET", "/api/queue?drive=D")
+        status, _headers, by_drive = self.json_call(
+            "GET", f"/api/queue?drive={winner_drive}"
+        )
         self.assertEqual(status, 200)
         self.assertEqual(by_drive["total"], 1)
         self.assertEqual(by_drive["items"][0]["verdict"], "keep")
