@@ -66,23 +66,32 @@ executor API also fail closed on POSIX.
 umask 077
 python3 -m compileall -q .
 cp config/triage.config.linux.example.json config/triage.config.local.json
-# Edit roots and drive_priority patterns for your POSIX layout.
-python3 triage_cli.py scan --roots /srv/archive --fresh --no-progress
-python3 triage_cli.py analyze
-python3 triage_cli.py preview --group-by folder --limit 25
-python3 triage_cli.py find --q report --page-size 25
-python3 triage_cli.py export-sidecar --output .runtime/triage-sidecar.json
-python3 triage_server.py --db .runtime/triage.sqlite3 --port 8765
+# Edit config/triage.config.local.json for POSIX roots and drive_priority.
+# The base config auto-loads its sibling .local.json overlay; pass the base
+# config to --config, not the overlay itself.
+python3 triage_cli.py scan --config config/triage.config.json \
+  --roots /srv/archive --fresh --no-progress
+python3 triage_cli.py analyze --config config/triage.config.json
+python3 triage_cli.py preview --config config/triage.config.json \
+  --group-by folder --limit 25
+python3 triage_cli.py find --config config/triage.config.json \
+  --q report --page-size 25
+python3 triage_cli.py export-sidecar --config config/triage.config.json \
+  --output .runtime/triage-sidecar.json
+python3 triage_server.py --config config/triage.config.json \
+  --db .runtime/triage.sqlite3 --port 8765
 ```
 
 Back up existing databases first; do not perform in-place migration or
-mutations on Linux. Existing schema-v5 databases can be inspected without a WAL
-upgrade or schema migration: back up the database, then inspect the copy with
-`preview`, `find`, `export-sidecar`, `batches`, or the loopback console read
-routes. Any existing database that is not already complete schema v5 is refused
-before any write with a clear error and exit code 1; pre-v5 and Windows schema
-migration approval remains a separate decision. Use a fresh database under
-`.runtime/` for new `scan`/`analyze`/`triage` work. Secret values come from
+mutations on Linux. Existing complete schema-v5 databases are opened without a
+WAL upgrade or schema initialization: back up the database, then inspect the
+copy read-only with `preview`, `find`, `export-sidecar`, `batches`, or the
+loopback console read routes. `scan` is not refused by the Linux preview guard
+on an existing complete v5 database, but it writes inventory to that database;
+use a fresh database under `.runtime/` for new `scan`/`analyze`/`triage` work.
+Any existing database that is not already complete schema v5 is refused before
+any write with a clear error and exit code 1; pre-v5 and Windows schema
+migration approval remains a separate decision. Secret values come from
 Infisical or an explicitly injected process environment; `.env*` files are
 never read or opened. The sidecar writer creates a new output file only, with
 mode `0600` and LF newlines.
@@ -97,16 +106,21 @@ mode `0600` and LF newlines.
   `.` or space, or Windows reserved stems are rejected/skipped as invalid path
   form (fail closed).
 - **Config defaults.** `config/triage.config.json` keeps Windows drive-priority
-  patterns and `exclude_drive_letters: ["C"]`; provide the POSIX overlay shown
-  above for Linux roots and priority ranks.
+  patterns and `exclude_drive_letters: ["C"]`; copy the POSIX overlay shown
+  above to `config/triage.config.local.json`. It is auto-loaded as the sibling
+  overlay when the base config is passed to `--config`, not passed as `--config`
+  itself.
 - **Existing databases and schema v5.** The preview expects the v5 inventory
   schema. Back up existing databases first; do not perform in-place migration
   or mutations on Linux. Opening an existing database that is not already
   complete schema v5 fails closed before any WAL upgrade, migration write, or
-  pre-v5 backup rewrite. Existing schema-v5 databases can be inspected with the
-  read-only surface; pre-v5 or Windows databases require separate
-  migration/backup approval before any in-place upgrade. Use a fresh database
-  under `.runtime/` for new scans or triage.
+  pre-v5 backup rewrite. Existing complete schema-v5 databases are opened
+  without a WAL upgrade or schema initialization; inspect a backed-up copy with
+  `preview`, `find`, `export-sidecar`, `batches`, or the loopback console read
+  routes. `scan`, `analyze`, and `triage` are not refused on an existing v5
+  database by the preview guard, but they write to it; use a fresh database
+  under `.runtime/` for that work. Pre-v5 or Windows databases require separate
+  migration/backup approval before any in-place upgrade.
 - **CI.** The GitHub Actions workflow remains `windows-latest`; Linux preview
   checks are a native-Linux operator smoke run, not full-suite promotion.
 - **Loopback console.** No authentication and no `--host` option; do not expose
