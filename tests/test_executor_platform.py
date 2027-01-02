@@ -467,7 +467,7 @@ class PlatformReasonTest(GateTestCase):
         file_id = self.add_file()
         self.connection.execute("PRAGMA foreign_keys = OFF")
         self.connection.execute(
-            "UPDATE files SET scan_run_id = 424_242 WHERE file_id = ?", (file_id,)
+            "UPDATE files SET scan_run_id = ? WHERE file_id = ?", (424242, file_id)
         )
         self.connection.commit()
         self.connection.execute("PRAGMA foreign_keys = ON")

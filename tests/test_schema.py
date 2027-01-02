@@ -171,7 +171,7 @@ class SchemaCase(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(prefix="triage-v5-")
         self.addCleanup(self._tmp.cleanup)
-        self.root = Path(self._tmp.name)
+        self.root = Path(self._tmp.name).resolve()
 
     def path(self, name="triage.sqlite3"):
         return self.root / name
