@@ -2,7 +2,7 @@
 
 > **Release:** `v0.2.1`
 > **Linux archive:** `ai-storage-triage-v0.2.1-linux.tar.gz`
-> **SHA-256:** `fdbe21ceb551e042d0722db3bc1bb0e3036e3ffba5b36263db83f0e1849ece9c`
+> **SHA-256:** recorded in `SHA256SUMS.txt` and on the published release page
 >
 > Existing Windows and preview assets, including `ai-storage-triage-v0.1.1.zip`
 > and their `SHA256SUMS.txt` lines, are unchanged.
@@ -133,12 +133,11 @@ databases, logs, or `.env*` files.
 
 ## SHA256SUMS entry
 
-The manifest uses one lowercase 64-character SHA-256 digest, two spaces, then
-the asset filename (the same format `sha256sum -c` expects):
-
-```text
-fdbe21ceb551e042d0722db3bc1bb0e3036e3ffba5b36263db83f0e1849ece9c  ai-storage-triage-v0.2.1-linux.tar.gz
-```
+The manifest records one lowercase 64-character SHA-256 digest, two spaces,
+then the asset filename (the same format `sha256sum -c` expects). The exact
+digest for `ai-storage-triage-v0.2.1-linux.tar.gz` is published in
+`SHA256SUMS.txt` and on the release page; it is not embedded in the archive
+because that would change the archive's own hash.
 
 The existing Windows asset line (`ai-storage-triage-v0.1.1.zip`) and the
 existing preview line (`ai-storage-triage-v0.2.0-linux-preview.1-linux.tar.gz`)
