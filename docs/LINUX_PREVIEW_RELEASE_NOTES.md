@@ -1,9 +1,11 @@
-# Draft Release Notes — Linux Read-Only Preview
+# Release Notes - Linux Read-Only Preview v0.2.1
 
-> **Draft, not published.** Replace `<version>` and `<sha256>` only after the
-> release commit is tagged and the Linux archive is built. Leave existing
-> Windows assets (including `ai-storage-triage-v0.1.1.zip`) and their checksum
-> lines untouched.
+> **Release:** `v0.2.1`
+> **Linux archive:** `ai-storage-triage-v0.2.1-linux.tar.gz`
+> **SHA-256:** `fdbe21ceb551e042d0722db3bc1bb0e3036e3ffba5b36263db83f0e1849ece9c`
+>
+> Existing Windows and preview assets, including `ai-storage-triage-v0.1.1.zip`
+> and their `SHA256SUMS.txt` lines, are unchanged.
 
 ## Release summary
 
@@ -112,16 +114,16 @@ mode `0600` and LF newlines.
 
 ## Asset naming
 
-Publish the Linux build as a separate release asset, for example:
+The Linux build is published as a separate release asset:
 
 ```text
-ai-storage-triage-<version>-linux.tar.gz
+ai-storage-triage-v0.2.1-linux.tar.gz
 ```
 
-Download link shape:
+Download link:
 
 ```text
-https://github.com/Southeastern-Portal-Systems/ai-storage-triage/releases/download/<version>/ai-storage-triage-<version>-linux.tar.gz
+https://github.com/Southeastern-Portal-Systems/ai-storage-triage/releases/download/v0.2.1/ai-storage-triage-v0.2.1-linux.tar.gz
 ```
 
 The archive should contain the runtime `triage_*.py` modules, `frontend/`,
@@ -129,34 +131,22 @@ The archive should contain the runtime `triage_*.py` modules, `frontend/`,
 `README.md`, and `LICENSE`. Do not bundle `.runtime/`, `data/`, `keys/`,
 databases, logs, or `.env*` files.
 
-## SHA256SUMS entry format
+## SHA256SUMS entry
 
-The manifest format is one lowercase 64-character SHA-256 digest, two spaces,
-then the asset filename (the same format `sha256sum -c` expects):
-
-```text
-<sha256>  ai-storage-triage-<version>-linux.tar.gz
-```
-
-Example template only — replace both placeholders after building the archive:
+The manifest uses one lowercase 64-character SHA-256 digest, two spaces, then
+the asset filename (the same format `sha256sum -c` expects):
 
 ```text
-<64-lowercase-hex-sha256>  ai-storage-triage-vX.Y.Z-linux.tar.gz
+fdbe21ceb551e042d0722db3bc1bb0e3036e3ffba5b36263db83f0e1849ece9c  ai-storage-triage-v0.2.1-linux.tar.gz
 ```
 
-Generate and verify the line on Linux:
+The existing Windows asset line (`ai-storage-triage-v0.1.1.zip`) and the
+existing preview line (`ai-storage-triage-v0.2.0-linux-preview.1-linux.tar.gz`)
+are preserved unchanged. Verify the downloaded archive before extracting:
 
 ```bash
-sha256sum ai-storage-triage-vX.Y.Z-linux.tar.gz >> SHA256SUMS.txt
-grep ' ai-storage-triage-vX.Y.Z-linux.tar.gz$' SHA256SUMS.txt | sha256sum -c -
-```
-
-Append the new line alongside the existing Windows asset line; do not rewrite
-or remove existing entries. Verify the downloaded archive before extracting:
-
-```bash
-grep ' ai-storage-triage-vX.Y.Z-linux.tar.gz$' SHA256SUMS.txt | sha256sum -c -
-tar -xzf ai-storage-triage-vX.Y.Z-linux.tar.gz
+grep ' ai-storage-triage-v0.2.1-linux.tar.gz$' SHA256SUMS.txt | sha256sum -c -
+tar -xzf ai-storage-triage-v0.2.1-linux.tar.gz
 ```
 
 ## Verification checklist before publishing

@@ -251,7 +251,7 @@ tests/test_adversarial.py        consolidated Phase 7 adversarial and crash-regr
 tests/test_stress_release.py     release stress: resume/--fresh, stale bindings, fail-closed, journal, loopback
 docs/ACCEPTANCE.md               console API, acceptance checklist, live-drive onboarding
 docs/LIMITATIONS.md              platform, CI, LLM, console, and storage scope boundaries
-docs/LINUX_PREVIEW_RELEASE_NOTES.md  draft Linux preview release notes and checksum format
+docs/LINUX_PREVIEW_RELEASE_NOTES.md  Linux preview release notes and checksum format
 .github/workflows/ci.yml         windows-latest compileall + unittest workflow
 ```
 
